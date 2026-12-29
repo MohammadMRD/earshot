@@ -8,6 +8,7 @@ Needs the Xcode Command Line Tools, Node.js and [Rust](https://rustup.rs), from 
 macOS 26.5 SDK; with a newer SDK, SwiftUI needs the macro plugin that ships only with Xcode. `EARSHOT_SDK` names another SDK.
 
     ./build.sh         # build/Earshot.app, signed ad hoc
+    ./build.sh dmg     # build/Earshot-<version>.dmg, for a release
     ./build.sh core    # the EarshotCore module only
     ./build.sh test    # all tests, about 2 minutes
     Tests/run.sh call  # one test, after build.sh test

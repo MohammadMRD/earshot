@@ -9,7 +9,7 @@ if [[ ! -x "$bin" || "$(cat "$app.sum" 2>/dev/null)" != "$sum" ]]; then
   rm -rf "$app"; mkdir -p "$app/Contents/MacOS"
   swiftc -O -target arm64-apple-macos15.0 -sdk "$SDKROOT" -parse-as-library "$core/Devices.swift" "$here/TapTest.swift" -o "$bin"
   cat > "$app/Contents/Info.plist" <<P
-<?xml version="1.0" encoding="UTF-8"?><plist version="1.0"><dict><key>CFBundleIdentifier</key><string>local.earshot.mac.capture-tests</string><key>CFBundleName</key><string>EarshotCaptureTests</string><key>CFBundleExecutable</key><string>EarshotCaptureTests</string><key>CFBundlePackageType</key><string>APPL</string><key>LSUIElement</key><true/><key>NSAudioCaptureUsageDescription</key><string>Test only: records a clip that this test plays itself. No other app is recorded.</string></dict></plist>
+<?xml version="1.0" encoding="UTF-8"?><plist version="1.0"><dict><key>CFBundleIdentifier</key><string>io.github.mohammadmrd.earshot.capture-tests</string><key>CFBundleName</key><string>EarshotCaptureTests</string><key>CFBundleExecutable</key><string>EarshotCaptureTests</string><key>CFBundlePackageType</key><string>APPL</string><key>LSUIElement</key><true/><key>NSAudioCaptureUsageDescription</key><string>Test only: records a clip that this test plays itself. No other app is recorded.</string></dict></plist>
 P
   codesign --force --sign - "$app"; echo "$sum" > "$app.sum"
 fi

@@ -2,7 +2,7 @@
 
 <p align="center">
   <a href="https://mohammadmrd.github.io/earshot/"><b>Open the web app</b></a> ·
-  <a href="#earshot-for-mac">Mac app</a> ·
+  <a href="https://github.com/MohammadMRD/earshot/releases"><b>Download for Mac</b></a> ·
   <a href="docs/languages.md">Languages</a> ·
   <a href="docs/architecture.md">How it works</a>
 </p>
@@ -13,6 +13,8 @@
 </p>
 
 Earshot turns speech into text on your own device. Download a language once, 30 to 40 MB, and it works without a connection. There is no account and no server, and your audio is never uploaded.
+
+**Built on [TinyASR](https://huggingface.co/TelegramMessenger/TinyASR), Telegram's open speech recognition models** for 75 languages, small enough to run on a phone.
 
 | | Web | Mac |
 | --- | --- | --- |
@@ -62,7 +64,13 @@ A native SwiftUI app. It records your microphone as **Me** and the sound of the 
 
 <p align="center"><img src="docs/images/mac-dictation.png" width="420" alt="The floating dictation panel with live words, the time, Cancel and Finish"></p>
 
-The Mac app is young, so please [report](https://github.com/MohammadMRD/earshot/issues) what goes wrong. There is no download yet; build it from source:
+### Install
+
+1. Download the disk image from the [latest release](https://github.com/MohammadMRD/earshot/releases), open it and drag Earshot to Applications.
+2. Open Earshot. macOS will say that it cannot check the app, because it is not notarized by Apple.
+3. Go to **System Settings → Privacy & Security**, scroll down and click **Open Anyway**. You only do this once per version.
+
+The Mac app is young, so please [report](https://github.com/MohammadMRD/earshot/issues) what goes wrong. If you would rather build it yourself:
 
 ```sh
 git clone https://github.com/MohammadMRD/earshot.git
@@ -71,14 +79,14 @@ cd earshot/mac
 open build/Earshot.app
 ```
 
-You need the Xcode Command Line Tools, Node.js and Rust. [mac/README.md](mac/README.md) has the details, the permissions macOS asks for, and the limits.
+For that you need the Xcode Command Line Tools, Node.js and Rust. [mac/README.md](mac/README.md) has the details, the permissions macOS asks for, and the limits.
 
 > [!IMPORTANT]
 > Ask everyone in a call before you record it. In many places the law requires it.
 
 ## What to expect
 
-Recognition uses [TinyASR](https://huggingface.co/TelegramMessenger/TinyASR), a family of very small models. They are quick and good for their size, but they make mistakes and now and then skip a phrase, so check important text against the audio. One recording has one main language. Many models, Persian among them, also understand English said in between.
+Telegram's TinyASR models are very small. They are quick and good for their size, but they make mistakes and now and then skip a phrase, so check important text against the audio. One recording has one main language. Many models, Persian among them, also understand English said in between.
 
 ## Build and contribute
 

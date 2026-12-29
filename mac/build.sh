@@ -1,6 +1,6 @@
 #!/bin/bash
 set -euo pipefail
-# usage: build.sh [app | core | test]
+# usage: build.sh [app | dmg | core | test]
 cd "$(dirname "$0")"
 mkdir -p build
 [[ -n "${EARSHOT_LOCKED:-}" ]] || EARSHOT_LOCKED=1 exec lockf -k build/.lock "./$(basename "$0")" "$@"
@@ -33,7 +33,14 @@ case "${1:-app}" in
   core) ;;
   test) swiftc "${flags[@]}" -parse-as-library Tests/CoreTests.swift "${link[@]}" -o build/CoreTests
     bash Tests/run.sh ;;
-  app) swiftc "${flags[@]}" -parse-as-library Sources/App/*.swift "${link[@]}" -o "$app/MacOS/Earshot"
-    codesign --force --sign - --entitlements Earshot.entitlements build/Earshot.app ;;
+  app | dmg) swiftc "${flags[@]}" -parse-as-library Sources/App/*.swift "${link[@]}" -o "$app/MacOS/Earshot"
+    if [[ "${1:-app}" = dmg ]]; then strip -Sx "$app/MacOS/Earshot"; fi
+    codesign --force --sign - --entitlements Earshot.entitlements build/Earshot.app
+    if [[ "${1:-app}" = dmg ]]; then
+      version="$(/usr/libexec/PlistBuddy -c 'Print CFBundleShortVersionString' Info.plist)"
+      rm -rf build/dmg; mkdir build/dmg; ditto build/Earshot.app build/dmg/Earshot.app; ln -s /Applications build/dmg/Applications
+      hdiutil create -quiet -ov -volname Earshot -srcfolder build/dmg -format UDZO "build/Earshot-$version.dmg"; rm -rf build/dmg
+      (cd build && shasum -a 256 "Earshot-$version.dmg" | tee "Earshot-$version.dmg.sha256")
+    fi ;;
   *) exit 2 ;;
 esac
