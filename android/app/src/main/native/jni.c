@@ -59,6 +59,7 @@ FN(jlong, load, jstring asr, jstring vad, jbyteArray para, jint threads) {
     if (m == NULL) { fail(env, err); return 0; }
     tinyasr_set_threads(m, (uint32_t)threads);
     jbyte *p = para ? (*env)->GetByteArrayElements(env, para, NULL) : NULL;
+    if (para && !p) { tinyasr_free(m); return 0; }
     if (p) {
         // Optional: without it there are no paragraph breaks.
         tinyasr_set_para(m, (const uint8_t *)p, (size_t)(*env)->GetArrayLength(env, para), err, sizeof err);

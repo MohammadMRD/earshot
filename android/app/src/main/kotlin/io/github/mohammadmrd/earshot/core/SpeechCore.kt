@@ -35,7 +35,7 @@ class SpeechException(val problem: Problem, message: String? = null, cause: Thro
 
 interface Recording {
     val id: UUID
-    /** Every event of this recording, from the first; ends after stop() or cancel(). */
+    /** Every event of this recording, from the first; ends after stop() or cancel(). For one collector. */
     val events: Flow<SpeechEvent>
     /** Ends capture, transcribes what is left, and returns the audio (16 kHz mono WAV). Safe to call twice. */
     suspend fun stop(): File
@@ -52,7 +52,9 @@ interface SpeechCore {
     suspend fun remove(file: String)
     /** The caller holds the RECORD_AUDIO permission and, outside a visible activity or keyboard, a microphone foreground service. */
     suspend fun record(lang: String): Recording
+    /** As [record], for text that goes into another app: the audio is never offered again, and is gone when stop() returns. */
+    suspend fun dictate(lang: String): Recording = record(lang)
     fun transcribe(source: Uri, lang: String): Flow<SpeechEvent>
-    /** Audio left by a killed process. */
+    /** Audio left by a killed process. Delete its folder when it is dealt with. */
     suspend fun unfinished(): List<File>
 }
