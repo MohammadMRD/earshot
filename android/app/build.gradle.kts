@@ -8,7 +8,7 @@ plugins {
 
 android {
     namespace = "io.github.mohammadmrd.earshot"
-    compileSdk = 37
+    compileSdk { version = release(37) { minorApiLevel = 1 } }
     ndkVersion = "29.0.14206865"
     defaultConfig {
         applicationId = "io.github.mohammadmrd.earshot"
@@ -28,6 +28,8 @@ android {
             signingConfig = signingConfigs.getByName("debug")
         }
     }
+    // The recorded test sentences are shared with the Mac app.
+    sourceSets.getByName("androidTest").assets.directories.add("../../mac/Tests/fixtures")
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_17
         targetCompatibility = JavaVersion.VERSION_17
