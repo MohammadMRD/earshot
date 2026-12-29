@@ -1,0 +1,7 @@
+<accessibility-service xmlns:android="http://schemas.android.com/apk/res/android"
+    android:description="@string/floating_description"
+    android:settingsActivity="io.github.mohammadmrd.earshot.dictation.DictationSettings"
+    android:accessibilityEventTypes="typeViewFocused|typeWindowStateChanged"
+    android:accessibilityFeedbackType="feedbackGeneric"
+    android:accessibilityFlags="flagRequestAccessibilityButton|flagInputMethodEditor"
+    android:canRetrieveWindowContent="true" />

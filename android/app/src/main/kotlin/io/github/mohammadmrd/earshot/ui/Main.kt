@@ -252,6 +252,7 @@ private fun Header(app: AppModel, panes: Boolean) {
         }
         if (!panes) Tool(Icons.History, "Transcripts") { app.go(Screen.History) }
         Tool(Icons.Languages, "Languages") { app.go(Screen.Languages) }
+        Tool(Icons.Keyboard, "Dictation") { app.context.startActivity(android.content.Intent(app.context, io.github.mohammadmrd.earshot.dictation.DictationSettings::class.java).addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK)) }
         Tool(Icons.Info, "About") { app.go(Screen.About) }
     }
 }

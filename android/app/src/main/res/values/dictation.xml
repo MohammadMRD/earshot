@@ -1,0 +1,5 @@
+<resources>
+    <string name="voice_keyboard">Earshot voice keyboard</string>
+    <string name="floating_button">Earshot floating button</string>
+    <string name="floating_description">Speak into text fields using a movable button. Earshot checks the focused field to avoid passwords and insert your words. It never saves the contents of the field.</string>
+</resources>

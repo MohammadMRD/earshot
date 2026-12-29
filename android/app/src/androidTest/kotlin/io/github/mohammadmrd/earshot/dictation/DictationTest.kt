@@ -1,0 +1,355 @@
+package io.github.mohammadmrd.earshot.dictation
+
+import android.Manifest
+import android.app.UiAutomation
+import android.content.ClipboardManager
+import android.graphics.Bitmap
+import android.graphics.Rect
+import android.os.ParcelFileDescriptor
+import android.os.SystemClock
+import android.text.InputType
+import android.view.MotionEvent
+import android.view.InputDevice
+import android.view.accessibility.AccessibilityNodeInfo
+import android.accessibilityservice.AccessibilityServiceInfo
+import android.view.inputmethod.InputMethodManager
+import android.widget.EditText
+import android.widget.LinearLayout
+import android.widget.TextView
+import androidx.activity.ComponentActivity
+import androidx.activity.compose.setContent
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.padding
+import androidx.compose.ui.unit.dp
+import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.runtime.*
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
+import androidx.test.core.app.ActivityScenario
+import androidx.test.ext.junit.runners.AndroidJUnit4
+import androidx.test.platform.app.InstrumentationRegistry
+import io.github.mohammadmrd.earshot.App
+import io.github.mohammadmrd.earshot.core.*
+import io.github.mohammadmrd.earshot.ui.AppModel
+import io.github.mohammadmrd.earshot.ui.FakeCore
+import java.io.File
+import java.util.UUID
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.flow.receiveAsFlow
+import org.junit.Assert.*
+import org.junit.Test
+import org.junit.runner.RunWith
+
+/** Runs on an emulator. -e theme light or dark also saves screenshots. */
+@RunWith(AndroidJUnit4::class)
+class DictationTest {
+    private val test = InstrumentationRegistry.getInstrumentation()
+    private val args = InstrumentationRegistry.getArguments()
+    private val app = test.targetContext.applicationContext as App
+    private val ui by lazy { test.getUiAutomation(UiAutomation.FLAG_DONT_SUPPRESS_ACCESSIBILITY_SERVICES) }
+    private val root = File(app.cacheDir, "dictation-test/${UUID.randomUUID()}")
+    private val script = object : SpeechCore by FakeCore(root) {
+        @Volatile var starts = 0
+        @Volatile var stops = 0
+        @Volatile var cancelled = 0
+        @Volatile var busy = false
+        override suspend fun dictate(lang: String): Recording {
+            starts++
+            if (busy) throw SpeechException(Problem.MicBusy)
+            return object : Recording {
+                override val id = UUID.randomUUID()
+                private val queue = Channel<SpeechEvent>(Channel.UNLIMITED)
+                override val events = queue.receiveAsFlow()
+                init {
+                    queue.trySend(SpeechEvent.Started)
+                    queue.trySend(SpeechEvent.Level(.14f))
+                    queue.trySend(SpeechEvent.Partial(listOf(Word("Meet me by the lake", 0.0, 1.0)), emptyList()))
+                }
+                override suspend fun stop(): File {
+                    stops++
+                    queue.trySend(SpeechEvent.Commit(listOf(Word("Meet me", 0.0, 1.0))))
+                    queue.trySend(SpeechEvent.Replace(listOf(Word("Meet me", 0.0, 1.0),
+                        Word("\n", 1.0, 1.0, true), Word("by the lake", 1.0, 2.0))))
+                    queue.close()
+                    return root
+                }
+                override fun cancel() { cancelled++; queue.close() }
+            }
+        }
+    }
+
+    private fun shell(command: String) = ParcelFileDescriptor.AutoCloseInputStream(ui.executeShellCommand(command))
+        .bufferedReader().use { it.readText().trim() }
+
+    private fun waitFor(what: String, condition: () -> Boolean) {
+        val until = SystemClock.uptimeMillis() + 18000
+        while (!condition()) {
+            if (SystemClock.uptimeMillis() > until) throw AssertionError("Timed out waiting for $what")
+            Thread.sleep(100)
+        }
+    }
+    private fun locate(label: String): Rect? {
+        if (android.os.Build.VERSION.SDK_INT >= 33) ui.clearCache()
+        fun find(node: AccessibilityNodeInfo): Rect? {
+            if (node.contentDescription?.toString() == label || node.text?.toString() == label) return Rect().also { node.getBoundsInScreen(it) }
+            for (i in 0 until node.childCount) find(node.getChild(i) ?: continue)?.let { return it }
+            return null
+        }
+        for (window in ui.windows) {
+            if (window.type == android.view.accessibility.AccessibilityWindowInfo.TYPE_SYSTEM) continue
+            find(window.root ?: continue)?.let { return it }
+        }
+        return null
+    }
+    private fun press(label: String, hold: Boolean = false) {
+        var bounds: Rect? = null
+        waitFor(label) { bounds = locate(label); bounds != null }
+        // The keyboard can still be sliding up when it first appears in the accessibility tree.
+        Thread.sleep(450)
+        val point = locate(label) ?: bounds!!
+        val down = SystemClock.uptimeMillis()
+        for (action in listOf(MotionEvent.ACTION_DOWN, MotionEvent.ACTION_UP)) {
+            val event = MotionEvent.obtain(down, if (hold) SystemClock.uptimeMillis() else down, action, point.exactCenterX(), point.exactCenterY(), 0)
+            event.source = InputDevice.SOURCE_TOUCHSCREEN
+            ui.injectInputEvent(event, true)
+            event.recycle()
+            if (hold && action == MotionEvent.ACTION_DOWN) Thread.sleep(700)
+        }
+    }
+    private fun shot(name: String) {
+        val theme = args.getString("theme") ?: return
+        Thread.sleep(1800)
+        File(app.getExternalFilesDir(null), "dictation-$name-$theme.png").outputStream().use {
+            ui.takeScreenshot().compress(Bitmap.CompressFormat.PNG, 100, it)
+        }
+    }
+
+    @Test fun keyboard() = run(false)
+    @Test fun keyboardOptions() = run(false, options = true)
+    @Test fun keyboardChanges() = run(false, true)
+    @Test fun floatingChanges() = run(true, true)
+    @Test fun floating() = run(true)
+
+    private fun run(floating: Boolean, changes: Boolean = false, options: Boolean = false) {
+        org.junit.Assume.assumeTrue("Needs an Android emulator", shell("getprop ro.kernel.qemu") == "1" ||
+            shell("getprop ro.boot.qemu") == "1")
+        ui.serviceInfo = ui.serviceInfo.apply {
+            flags = flags or AccessibilityServiceInfo.FLAG_RETRIEVE_INTERACTIVE_WINDOWS
+        }
+        ui.grantRuntimePermission(app.packageName, Manifest.permission.RECORD_AUDIO)
+        test.runOnMainSync { Feedback.message = null; app.model = AppModel(app, script, root) }
+        app.options.edit().clear().commit()
+        val hardware = shell("settings get secure show_ime_with_hard_keyboard")
+        val previous = shell("settings get secure default_input_method")
+        val enabled = shell("settings get secure enabled_accessibility_services")
+        val keyboard = "${app.packageName}/.dictation.VoiceKeyboard"
+        val button = "${app.packageName}/.dictation.FloatingButton"
+        try {
+            shell("settings put secure show_ime_with_hard_keyboard 1")
+            if (options) {
+                shell("input keyevent HOME")
+                Thread.sleep(700)
+                app.options.edit().putBoolean("listen", true).putBoolean("return", true).commit()
+            }
+            if (floating) {
+                shell("settings put secure enabled_accessibility_services $button")
+                shell("settings put secure accessibility_enabled 1")
+            } else {
+                shell("ime enable $keyboard")
+                shell("ime set $keyboard")
+            }
+            Thread.sleep(1000)
+            if (!floating && args.getString("theme") != null) {
+                ActivityScenario.launch(DictationSettings::class.java).use { shot("settings") }
+            }
+            ActivityScenario.launch(ComponentActivity::class.java).use { scene ->
+                lateinit var fields: List<EditText>
+                scene.onActivity { activity ->
+                    val panel = LinearLayout(activity).apply {
+                        orientation = LinearLayout.VERTICAL
+                        setPadding(48, 160, 48, 0)
+                        setBackgroundColor(if (args.getString("theme") == "dark") 0xff14231f.toInt() else 0xfff5f8f6.toInt())
+                    }
+                    val ink = if (args.getString("theme") == "dark") 0xffeff6f1.toInt() else 0xff122a24.toInt()
+                    panel.addView(TextView(activity).apply { text = "New message"; textSize = 26f; setTextColor(ink) })
+                    fields = listOf("Subject", "Message", "Password").mapIndexed { index, name ->
+                        EditText(activity).apply {
+                            id = android.view.View.generateViewId()
+                            hint = name
+                            setHintTextColor(if (args.getString("theme") == "dark") 0xff93b3ad.toInt() else 0xff4a6561.toInt())
+                            setTextColor(ink)
+                            inputType = InputType.TYPE_CLASS_TEXT or when (index) {
+                                1 -> InputType.TYPE_TEXT_FLAG_MULTI_LINE
+                                2 -> InputType.TYPE_TEXT_VARIATION_PASSWORD
+                                else -> 0
+                            }
+                            if (index == 1) minLines = 3
+                            panel.addView(this)
+                        }
+                    }
+                    androidx.core.view.WindowCompat.getInsetsController(activity.window, panel).isAppearanceLightStatusBars = args.getString("theme") != "dark"
+                    activity.setContentView(panel)
+                }
+                fun focus(index: Int, text: String = "", start: Int = 0, end: Int = start) {
+                    scene.onActivity { activity ->
+                        fields[index].apply {
+                            requestFocus()
+                            if (this.text.toString() != text) setText(text)
+                            setSelection(start, end)
+                            post { activity.getSystemService(InputMethodManager::class.java).showSoftInput(this, 0) }
+                        }
+                    }
+                    Thread.sleep(700)
+                }
+                fun value(index: Int): String {
+                    var text = ""
+                    scene.onActivity { text = fields[index].text.toString() }
+                    return text
+                }
+                fun start() {
+                    val count = script.starts
+                    press("Dictate")
+                    waitFor("recording") { script.starts > count }
+                }
+                fun finish() { press("Stop dictation") }
+                fun copied(expected: String = "Meet me by the lake") {
+                    waitFor("copied text") {
+                        app.getSystemService(ClipboardManager::class.java).primaryClip?.getItemAt(0)?.text?.toString() == expected
+                    }
+                }
+                if (options) {
+                    focus(0)
+                    waitFor("automatic start") { script.starts == 1 }
+                    finish()
+                    waitFor("automatic insertion") { value(0) == "Meet me by the lake " }
+                    waitFor("previous keyboard") { shell("settings get secure default_input_method") == previous }
+                    app.options.edit().clear().commit()
+                    shell("ime set $keyboard")
+                    Thread.sleep(800)
+                    focus(0)
+                    start()
+                    shell("ime set $previous")
+                    copied()
+                    assertEquals("", value(0))
+                    shell("ime set $keyboard")
+                    Thread.sleep(800)
+                    focus(0)
+                    app.getSystemService(ClipboardManager::class.java).setPrimaryClip(clip("before rotation"))
+                    start()
+                    try {
+                        ui.setRotation(UiAutomation.ROTATION_FREEZE_90)
+                        waitFor("rotation") { script.stops == 3 }
+                        copied()
+                    } finally {
+                        ui.setRotation(UiAutomation.ROTATION_FREEZE_0)
+                        ui.setRotation(UiAutomation.ROTATION_UNFREEZE)
+                    }
+                    return@use
+                }
+                if (changes) {
+                    focus(0, "ab", 1)
+                    if (floating) {
+                        scene.onActivity { fields[0].filters = arrayOf(android.text.InputFilter.LengthFilter(4)) }
+                        fun field() = requireNotNull(ui.findFocus(AccessibilityNodeInfo.FOCUS_INPUT)).apply { refresh() }
+                        assertFalse(replaceText(field(), "long"))
+                        assertEquals("ab", value(0))
+                        assertTrue(replaceText(field(), "x"))
+                        waitFor("legacy insertion") { value(0) == "axb" }
+                    }
+                    val compose = mutableStateOf("")
+                    scene.onActivity { activity ->
+                        activity.setContent {
+                            val focus = remember { FocusRequester() }
+                            BasicTextField(compose.value, { compose.value = it }, Modifier.fillMaxWidth().padding(40.dp).focusRequester(focus))
+                            LaunchedEffect(Unit) { focus.requestFocus() }
+                        }
+                    }
+                    Thread.sleep(1100)
+                    start(); finish()
+                    waitFor("Compose text") { compose.value == "Meet me by the lake " }
+                    test.runOnMainSync { app.model.visible = true; app.model.record() }
+                    try {
+                        waitFor("app microphone") { app.model.mode == io.github.mohammadmrd.earshot.ui.Mode.Live }
+                        press("Dictate")
+                        waitFor("app busy notice") { locate("Microphone in use. Stop recording in Earshot first.") != null }
+                        assertEquals(1, script.starts)
+                    } finally { test.runOnMainSync { app.model.stop() } }
+                    waitFor("app finished") { !app.model.recordingNow }
+                    start()
+                    app.getSystemService(ClipboardManager::class.java).setPrimaryClip(clip("before app switch"))
+                    shell("am start -a android.settings.SETTINGS")
+                    waitFor("app switch") { script.stops == 2 }
+                    app.getSystemService(android.app.ActivityManager::class.java).appTasks.first().moveToFront()
+                    copied()
+                    assertEquals("Meet me by the lake ", compose.value)
+                    return@use
+                }
+                focus(0, "Hi, !", 4)
+                if (floating) { waitFor("button") { locate("Dictate") != null }; shot("floating") }
+                start()
+                if (!floating) shot("keyboard")
+                finish()
+                waitFor("insertion at cursor") { value(0) == "Hi, Meet me by the lake!" }
+                focus(1, "A day away", 2, 5)
+                press("Dictate", hold = true)
+                waitFor("replacement") { value(1) == "A Meet me by the lake away" }
+                app.options.edit().putBoolean("paragraphs", true).commit()
+                focus(1)
+                start(); finish()
+                waitFor("paragraphs") { value(1) == "Meet me\nby the lake " }
+                start()
+                focus(2)
+                copied("Meet me\nby the lake")
+                assertEquals("", value(2))
+                assertNull(locate("Dictate"))
+                focus(0)
+                start()
+                press("Cancel dictation")
+                waitFor("cancel") { script.cancelled > 0 }
+                assertEquals("", value(0))
+                script.busy = true
+                start()
+                waitFor("busy") { locate("Dictate") != null }
+                assertEquals("", value(0))
+                waitFor("busy notice") { locate("Microphone in use. Stop the other recording and try again.") != null }
+                script.busy = false
+                app.getSystemService(ClipboardManager::class.java).setPrimaryClip(clip("before focus"))
+                start()
+                focus(1)
+                copied()
+                assertEquals("", value(0))
+                assertEquals("", value(1))
+                app.getSystemService(ClipboardManager::class.java).setPrimaryClip(clip("before lock"))
+                focus(0)
+                start()
+                val stops = script.stops
+                try {
+                    shell("input keyevent KEYCODE_SLEEP")
+                    waitFor("screen lock") { script.stops > stops }
+                } finally {
+                    shell("input keyevent KEYCODE_WAKEUP")
+                    shell("wm dismiss-keyguard")
+                }
+                copied()
+                assertEquals("", value(0))
+                assertEquals(8, script.starts)
+                assertEquals(6, script.stops)
+                assertEquals(1, script.cancelled)
+                assertTrue(app.model.sessions.isEmpty())
+            }
+        } finally {
+            if (hardware == "null") shell("settings delete secure show_ime_with_hard_keyboard")
+            else shell("settings put secure show_ime_with_hard_keyboard $hardware")
+            if (floating) {
+                if (enabled == "null") shell("settings delete secure enabled_accessibility_services")
+                else shell("settings put secure enabled_accessibility_services $enabled")
+            }
+            else {
+                shell("ime set $previous")
+                shell("ime disable $keyboard")
+            }
+            app.options.edit().clear().commit()
+        }
+    }
+}
