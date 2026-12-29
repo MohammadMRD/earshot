@@ -1,44 +1,104 @@
-# TinyASR offline transcription
+<p align="center"><img src="docs/images/hero.png" alt="Earshot: speech to text that stays with you. A Mac window with a call transcript and a phone recording live."></p>
 
-Earshot is a static web app: speech to text in the browser, with no connection once the app and one language pack are installed. Microphone and file audio stay on the device.
+<p align="center">
+  <a href="https://mohammadmrd.github.io/earshot/"><b>Open the web app</b></a> ·
+  <a href="#earshot-for-mac">Mac app</a> ·
+  <a href="docs/languages.md">Languages</a> ·
+  <a href="docs/architecture.md">How it works</a>
+</p>
+
+<p align="center">
+  <a href="https://github.com/MohammadMRD/earshot/actions/workflows/web.yml"><img src="https://github.com/MohammadMRD/earshot/actions/workflows/web.yml/badge.svg" alt="Web build"></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-GPL--3.0-0d5a53" alt="License: GPL-3.0"></a>
+</p>
+
+Earshot turns speech into text on your own device. Download a language once, 30 to 40 MB, and it works without a connection. There is no account and no server, and your audio is never uploaded.
+
+| | Web | Mac |
+| --- | --- | --- |
+| Live dictation | ✓ | ✓ |
+| Audio and video files | ✓ | ✓ |
+| Calls in Teams, Mattermost, a browser or any other app | | ✓ |
+| Dictate into the text field of any app | | ✓ |
+| Works offline | ✓ | ✓ |
+| Runs on | Browsers with WebAssembly SIMD, tested in Chrome | Apple silicon, macOS 15 or later |
+
+## Earshot for the web
+
+**[mohammadmrd.github.io/earshot](https://mohammadmrd.github.io/earshot/)**
+
+Open it, download a language, and install it from the browser menu if you like. From then on it starts and works offline.
+
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/images/web-recording-dark.png">
+    <img src="docs/images/web-recording-light.png" width="720" alt="The web app while recording: live text above, a sound string running through the record key below.">
+  </picture>
+</p>
+<p align="center">
+  <img src="docs/images/phone-recording-dark.png" width="220" alt="Live recording on a phone">
+  <img src="docs/images/phone-persian-light.png" width="220" alt="A Persian transcript with an English word in it, set right to left">
+  <img src="docs/images/phone-languages-dark.png" width="220" alt="The list of languages with native names and sizes">
+</p>
+
+- Live text that settles as you speak, with punctuation and paragraphs
+- Tap a word to hear it; copy, share, save the text or the recording
+- Right-to-left scripts, light and dark, keyboard use, reduced motion
+
+On iPhone and iPad, add it to the Home Screen before downloading a language, because the browser may otherwise clear its storage. A recording stops after 30 minutes or when the page is hidden.
+
+## Earshot for Mac
+
+A native SwiftUI app. It records your microphone as **Me** and the sound of the app you choose as **Others**, and writes the conversation as it happens. No bot joins the call.
+
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/images/mac-call-dark.png">
+    <img src="docs/images/mac-call-light.png" width="720" alt="The Mac app recording a call: turns labelled Me and Others, and a string that carries both voices.">
+  </picture>
+</p>
+
+**Dictate anywhere.** Hold <kbd>⌃</kbd><kbd>⌥</kbd><kbd>Space</kbd> and speak, or press <kbd>⌃</kbd><kbd>⌥</kbd><kbd>D</kbd> to start and again to finish. The text appears at your cursor. Earshot never presses Return for you.
+
+<p align="center"><img src="docs/images/mac-dictation.png" width="420" alt="The floating dictation panel with live words, the time, Cancel and Finish"></p>
+
+The Mac app is young, so please [report](https://github.com/MohammadMRD/earshot/issues) what goes wrong. There is no download yet; build it from source:
 
 ```sh
-npm install
-npm run build   # type check, bundle to dist/, list and hash every file into dist/sw.js
-npm start       # http://127.0.0.1:8080/
+git clone https://github.com/MohammadMRD/earshot.git
+cd earshot/mac
+./build.sh
+open build/Earshot.app
 ```
 
-Node.js 22.12 or newer. `npm run dev` starts Vite with hot reload; it has no offline shell and no content security policy.
+You need the Xcode Command Line Tools, Node.js and Rust. [mac/README.md](mac/README.md) has the details, the permissions macOS asks for, and the limits.
 
-- `src/` is the interface: React, Tailwind, shadcn/ui and Motion. State and actions live in `src/lib/app.ts`, the record control in `src/components/dock.tsx` and `sound-string.tsx`.
-- `public/` is copied as it is: `engine.js`, `packs.js`, `workers/` and `vendor/` load each other by relative URL and are not bundled.
+> [!IMPORTANT]
+> Ask everyone in a call before you record it. In many places the law requires it.
 
-Deploy the contents of `dist/` to any HTTPS static host, including a GitHub Pages subdirectory. Serve JS, WASM and gzip files with their normal MIME types. Use the directory URL with a trailing slash. The service worker adds isolation headers for threaded WASM, which may cause one initial reload. Browsers without shared memory use a single thread.
+## What to expect
 
-`precache.mjs` writes the file list and a version, a hash of all file contents, into `dist/sw.js`, so there is nothing to bump. A new build installs whole next to the running one and takes over once old tabs are closed. Verified gzip packs live in a separate Cache Storage cache and survive updates. Once the shell and packs are installed, reopening, dictation and file recognition work offline. Auto-detection only selects installed packs and supports fewer languages than manual selection. The legacy English/Persian pack supplements the 37 models in the web demo.
+Recognition uses [TinyASR](https://huggingface.co/TelegramMessenger/TinyASR), a family of very small models. They are quick and good for their size, but they make mistakes and now and then skip a phrase, so check important text against the audio. One recording has one main language. Many models, Persian among them, also understand English said in between.
 
-Storage can be evicted, especially on iOS. Add to Home Screen before downloading packs on iOS and avoid clearing site data. Hiding the tab or losing the microphone stops dictation. File formats depend on browser audio decoding and long recordings need enough RAM.
+## Build and contribute
 
-On macOS with Google Chrome installed, run `npm run build`, then `npm test`, which tests `dist/`. Tests use `say`, `afconvert`, real WASM, and a verified English/Russian/Ukrainian pack cached in `.cache/`. Chrome tests run with simulated microphone input and stop the HTTP server before offline recognition.
+```
+web/    the web app: React, Tailwind, shadcn/ui, WebAssembly in workers
+mac/    the Mac app: SwiftUI, Core Audio, the same engine compiled natively
+docs/   how it works, privacy, languages
+```
 
-## Source and license
+```sh
+cd web
+npm ci
+npm run build
+npm start        # http://127.0.0.1:8080
+```
 
-[GPL-3.0](public/vendor/LICENSE) · [Upstream additional permission](public/vendor/LICENSE-EXCEPTION.md). Engine and workers adapted from [dkaraush/tinyasr at 8bdecc4d2bdd3eb53f3c7961372f8b102ea86dd0](https://github.com/dkaraush/tinyasr/tree/8bdecc4d2bdd3eb53f3c7961372f8b102ea86dd0), including [WASM build source](https://github.com/dkaraush/tinyasr/blob/8bdecc4d2bdd3eb53f3c7961372f8b102ea86dd0/web/build.sh). [TelegramMessenger/TinyASR models at fd84d0d9d53869464859e521b7e783ddae89f056](https://huggingface.co/TelegramMessenger/TinyASR/tree/fd84d0d9d53869464859e521b7e783ddae89f056/models).
+See [CONTRIBUTING.md](CONTRIBUTING.md), [how it works](docs/architecture.md) and [privacy](docs/privacy.md). The pictures here show the real interface with sample text.
 
-### Third-party parts of the interface
+## Credits and license
 
-The build writes the license text of every bundled package to `dist/licenses.txt` and fails on a license outside its list.
+Earshot is free software under the [GPL-3.0](LICENSE). The speech engine and models are [tinyasr](https://github.com/dkaraush/tinyasr) by dkaraush, published with [Telegram](https://huggingface.co/TelegramMessenger/TinyASR), under the GPL-3.0 with an [additional permission](web/public/vendor/LICENSE-EXCEPTION.md). Other parts and their licenses are listed in [web/README.md](web/README.md#third-party-parts-of-the-interface) and [mac/README.md](mac/README.md#licences).
 
-| Part | License |
-| --- | --- |
-| [React, React DOM, scheduler](https://github.com/facebook/react) | MIT |
-| [Motion](https://github.com/motiondivision/motion) | MIT |
-| [Radix Primitives](https://github.com/radix-ui/primitives), with Floating UI, react-remove-scroll, react-remove-scroll-bar, react-style-singleton, use-sidecar, use-callback-ref, get-nonce | MIT |
-| [shadcn/ui](https://github.com/shadcn-ui/ui) components and [cn](https://github.com/shadcn-ui/cn) | MIT |
-| [Magic UI](https://github.com/magicuidesign/magicui): number ticker, blur fade, shiny text | MIT |
-| [motion-primitives](https://github.com/ibelick/motion-primitives): text morph | MIT |
-| [Tailwind CSS](https://github.com/tailwindlabs/tailwindcss), tw-animate-css, clsx | MIT |
-| [Lucide](https://github.com/lucide-icons/lucide) icons | ISC, plus MIT for Feather-derived icons |
-| [class-variance-authority](https://github.com/joe-bell/cva) | Apache-2.0 |
-| tslib | 0BSD |
-| [Onest](https://fontsource.org/fonts/onest) and [Vazirmatn](https://fontsource.org/fonts/vazirmatn) fonts | OFL-1.1 |
+Earshot is an independent project, not affiliated with Telegram, Microsoft or Mattermost.

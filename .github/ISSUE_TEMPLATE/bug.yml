@@ -1,0 +1,16 @@
+name: Bug report
+description: Something does not work as it should
+labels: [bug]
+body:
+  - type: dropdown
+    id: app
+    attributes: { label: App, options: [Web, Mac] }
+    validations: { required: true }
+  - type: textarea
+    id: what
+    attributes: { label: What happened, description: "What you did, what you expected and what you saw. Please leave out private recordings and transcripts." }
+    validations: { required: true }
+  - type: input
+    id: system
+    attributes: { label: System, placeholder: "macOS 26.6, Chrome 159, Persian" }
+    validations: { required: true }
