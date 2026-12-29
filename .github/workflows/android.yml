@@ -2,7 +2,7 @@ name: Android
 on:
   push:
     branches: [main, "android*"]
-    paths: [android/**, mac/vendor/**, .github/workflows/android.yml]
+    paths: [android/**, mac/vendor/**, web/public/packs.js, web/public/vendor/**, .github/workflows/android.yml]
 permissions:
   contents: read
 concurrency:
@@ -11,6 +11,17 @@ concurrency:
 jobs:
   build:
     runs-on: ubuntu-latest
+    defaults: { run: { working-directory: android } }
     steps:
       - uses: actions/checkout@v7
-      - run: ls android
+      - uses: actions/setup-java@v6
+        with: { distribution: temurin, java-version: 17 }
+      - uses: gradle/actions/setup-gradle@v6
+        with: { cache-read-only: false }
+      - uses: actions/cache@v6
+        with:
+          path: android/build/cargo
+          key: cargo-${{ hashFiles('mac/vendor/tinyasr/**', 'android/app/src/main/native/build.sh') }}
+      - run: ./gradlew --stacktrace assembleDebug
+      - uses: actions/upload-artifact@v7
+        with: { name: debug-apk, path: android/app/build/outputs/apk/debug/*.apk, if-no-files-found: error }
