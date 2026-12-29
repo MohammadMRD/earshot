@@ -21,6 +21,8 @@ class MainActivity : ComponentActivity() {
         if (savedInstanceState == null && intent.flags and Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY == 0) receive(intent)
     }
     override fun onNewIntent(intent: Intent) { super.onNewIntent(intent); receive(intent) }
+    override fun onStart() { super.onStart(); app.visible = true }
+    override fun onStop() { super.onStop(); if (!isChangingConfigurations) app.visible = false }
     /** "Share to" and "open with". */
     private fun receive(intent: Intent) {
         val file = when (intent.action) {

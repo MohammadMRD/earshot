@@ -46,7 +46,7 @@ class Shots {
             shot("06-recording", 700)
             act { stop() }; idle(); shot("07-done", 250); shot("08-transcript", 2000)
             act { player.play(session!!.words[6].start) }; shot("09-playing", 700); act { player.pause() }
-            act { open(Uri.parse("content://nobody/interview.m4a")) }; shot("10-file", 2200); idle(); Thread.sleep(300)
+            act { open(Uri.parse("content://io.github.mohammadmrd.earshot.lender/file/1/interview.m4a")) }; shot("10-file", 2200); idle(); Thread.sleep(300)
             act { go(Screen.History) }; shot("11-history")
             act { delete(sessions.first()) }; shot("12-undo"); act { dismissToast(); back(); go(Screen.Languages); install("fr-de.tzf") }; shot("13-languages", 1500)
             act { back(); go(Screen.About) }; shot("14-about"); act { home() }

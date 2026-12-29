@@ -8,6 +8,7 @@ import android.app.Service
 import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
+import android.net.Uri
 import android.os.IBinder
 import android.os.PowerManager
 import android.os.SystemClock
@@ -24,7 +25,7 @@ import kotlinx.coroutines.launch
 /** Keeps the app at work with the screen off or another app in front, and says so in a notification that can end it. */
 class RecordingService : Service() {
     private enum class Job { Recording, Finishing, Transcribing, Downloading }
-    private data class Status(val job: Job, val title: String, val percent: Int?, val since: Long?)
+    private data class Status(val job: Job, val what: String, val title: String, val percent: Int?, val since: Long?)
 
     private val scope = MainScope()
     private val model get() = (application as App).model
@@ -35,10 +36,10 @@ class RecordingService : Service() {
 
     private fun status(): Status? = with(model) {
         when {
-            mode == Mode.Stopping -> Status(Job.Finishing, "Finishing the text", null, null)
-            recordingNow -> Status(Job.Recording, "Recording", null, startedAt)
-            mode == Mode.File -> Status(Job.Transcribing, "Transcribing ${isolate(session?.name ?: "")}", (progress * 100).toInt(), null)
-            else -> downloading?.let { (pack, i) -> Status(Job.Downloading, "Downloading ${pack.name}", (100 * i.done / i.total).toInt(), null) }
+            mode == Mode.Stopping -> Status(Job.Finishing, "run/$run", "Finishing the text", null, null)
+            recordingNow -> Status(Job.Recording, "run/$run", "Recording", null, startedAt)
+            mode == Mode.File -> Status(Job.Transcribing, "run/$run", "Transcribing ${isolate(session?.name ?: "")}", (progress * 100).toInt(), null)
+            else -> downloading?.let { (pack, i) -> Status(Job.Downloading, "pack/${pack.file}", "Downloading ${pack.name}", (100 * i.done / i.total).toInt(), null) }
         }
     }
 
@@ -51,18 +52,18 @@ class RecordingService : Service() {
     }
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         last = startId
-        if (intent?.action == STOP) model.run { if (mode == Mode.Idle) downloading?.let { cancelInstall(it.first.file) } else press() }
+        if (intent?.action == STOP) intent.data?.schemeSpecificPart?.let(model::end)
         update(status(), started = intent?.action != STOP)
         return START_NOT_STICKY
     }
     private fun update(now: Status?, started: Boolean) {
         val recording = now?.job == Job.Recording || now?.job == Job.Finishing
         val type = if (recording) ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE else ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC
-        val shown = notification(now ?: Status(Job.Finishing, "Earshot", null, null))
+        val shown = notification(now ?: Status(Job.Finishing, "", "Earshot", null, null))
         // Android wants every start answered in this way, even one that is over already. Anything more often would be
         // refused: in the background nobody may ask for the microphone again.
-        if (started || now != null && type != held) try { ServiceCompat.startForeground(this, 1, shown, type); held = type }
-        catch (_: SecurityException) { return stopSelf() } // The microphone was forbidden meanwhile.
+        if (started || now != null && type != held) try { ServiceCompat.startForeground(this, 1, shown, type); held = type; if (recording) model.guarded = true }
+        catch (_: SecurityException) { return stopSelf() } // The microphone was forbidden meanwhile. onDestroy tells the app.
         catch (_: IllegalStateException) { return stopSelf() }
         else if (now != null) getSystemService(NotificationManager::class.java).notify(1, shown)
         if (now != null) { if (!awake.isHeld) awake.acquire(12 * 3_600_000L) }
@@ -70,7 +71,7 @@ class RecordingService : Service() {
     }
     private fun notification(s: Status): Notification {
         val open = PendingIntent.getActivity(this, 0, Intent(this, MainActivity::class.java), PendingIntent.FLAG_IMMUTABLE)
-        val stop = PendingIntent.getService(this, 0, Intent(this, RecordingService::class.java).setAction(STOP), PendingIntent.FLAG_IMMUTABLE)
+        val stop = PendingIntent.getService(this, 0, Intent(this, RecordingService::class.java).setAction(STOP).setData(Uri.fromParts("earshot", s.what, null)), PendingIntent.FLAG_IMMUTABLE) // Each job has its own, so that a late press cannot end the next one.
         return NotificationCompat.Builder(this, CHANNEL).setSmallIcon(R.drawable.ic_notification).setColor(0xffcf3a14.toInt()).setContentTitle(s.title)
             .setContentIntent(open).setOngoing(true).setOnlyAlertOnce(true).setSilent(true).setCategory(NotificationCompat.CATEGORY_SERVICE)
             .setForegroundServiceBehavior(NotificationCompat.FOREGROUND_SERVICE_IMMEDIATE)
@@ -80,17 +81,18 @@ class RecordingService : Service() {
                 if (s.job != Job.Finishing) addAction(0, if (s.job == Job.Recording) "Stop" else "Cancel", stop)
             }.build()
     }
-    /** Android lets a long transcription in the background go on for some hours only. In the open app it goes on. */
+    /** Android lets a long transcription in the background go on for some hours only. In the open app it goes on. onDestroy tells the app. */
     override fun onTimeout(startId: Int, fgsType: Int) { stopSelf() }
-    override fun onDestroy() { scope.cancel(); if (awake.isHeld) awake.release(); super.onDestroy() }
+    override fun onDestroy() { scope.cancel(); if (status() != null) model.unprotected(); if (awake.isHeld) awake.release(); super.onDestroy() }
     override fun onBind(intent: Intent?): IBinder? = null
 
     companion object {
-        private const val CHANNEL = "work"
+        const val CHANNEL = "work"
         private const val STOP = "stop"
         fun start(context: Context) {
-            // Refused when the app is not in front. The work itself goes on for as long as Android lets it.
-            try { ContextCompat.startForegroundService(context, Intent(context, RecordingService::class.java)) } catch (_: IllegalStateException) {}
+            // Refused when the app is not in front. The work goes on while the app is open, and a recording ends when it is left.
+            val service = Intent(context, RecordingService::class.java)
+            try { ContextCompat.startForegroundService(context, service) } catch (_: IllegalStateException) {} catch (_: SecurityException) {}
         }
     }
 }

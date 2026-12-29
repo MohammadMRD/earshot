@@ -140,7 +140,7 @@ class LiveCoreTest {
         assertTrue(text(all), persian(text(all)) > 20)
         assertEquals(44L + clip.size * 2, wav.length())
         assertEquals(wav, rec.stop())
-        assertTrue(core.unfinished().isEmpty())
+        assertEquals(listOf(wav), core.unfinished())
     }
     @Test fun liveSpeed() = runBlocking {
         val sound = Fake(clip, realtime = false)

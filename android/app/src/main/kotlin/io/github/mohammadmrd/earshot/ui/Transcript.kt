@@ -36,6 +36,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Modifier
@@ -79,18 +80,31 @@ private const val LONG = 80
 private const val ENDS = ".!?؟。।"
 
 /** The engine marks pauses. Where it does not, a long text is parted after a sentence, so that it stays readable and cheap to draw. */
-fun blocks(words: List<Word>, lang: String?): List<Block> {
+fun blocks(words: List<Word>, lang: String?, start: Int = 0): List<Block> {
     val out = ArrayList<Block>()
-    var from = 0
+    var from = start
     fun cut(end: Int) {
         if (end > from) out += Block(from, words.subList(from, end).toList(), rightToLeft(words.subList(from, end), lang))
     }
-    words.forEachIndexed { i, w ->
+    for (i in start until words.size) {
+        val w = words[i]
         if (w.isBreak) { cut(i); from = i + 1 }
         else if (i + 1 - from >= LONG && (w.text.last() in ENDS || i + 1 - from >= 5 * LONG)) { cut(i + 1); from = i + 1 }
     }
     cut(words.size)
     return out
+}
+/** The paragraphs of a text that grows. Only the last one can change, so only that is read again. */
+internal class Blocks {
+    private var of = Words()
+    private var lang: String? = null
+    private var now = emptyList<Block>()
+    fun of(words: Words, lang: String?): List<Block> {
+        val last = now.lastOrNull()
+        now = if (last != null && lang == this.lang && words.continues(of)) now.dropLast(1) + blocks(words, lang, last.from) else blocks(words, lang)
+        of = words; this.lang = lang
+        return now
+    }
 }
 /** By what most words are written in: speech may change its language, and a Persian sentence may begin with an English name. */
 private fun rightToLeft(words: List<Word>, lang: String?): Boolean {
@@ -113,8 +127,9 @@ fun TranscriptText(app: AppModel, s: Session, live: Boolean, modifier: Modifier 
     val still = LocalStill.current
     val scope = rememberCoroutineScope()
     val haptics = LocalHapticFeedback.current
-    val list = remember(s.id) { LazyListState() }
-    val blocks = remember(s.words, s.lang) { blocks(s.words, s.lang) }
+    val list = rememberSaveable(s.id, saver = LazyListState.Saver) { LazyListState() }
+    val paragraphs = remember(s.id) { Blocks() }
+    val blocks = remember(s.words, s.lang) { paragraphs.of(s.words, s.lang) }
     val batches = remember(s.id) { mutableStateListOf<Batch>() }
     val seen = remember(s.id) { intArrayOf(s.words.size) }
     SideEffect {
@@ -281,10 +296,8 @@ private fun DrawScope.settle(l: TextLayoutResult, b: Block, spans: IntArray, fre
 private fun DrawScope.underline(l: TextLayoutResult, from: Int, to: Int, color: Color) {
     val dots = PathEffect.dashPathEffect(floatArrayOf(1.5.dp.toPx(), 2.5.dp.toPx()))
     for (line in l.getLineForOffset(from)..l.getLineForOffset(to - 1)) {
-        var left = Float.MAX_VALUE
-        var right = -Float.MAX_VALUE
-        for (i in maxOf(from, l.getLineStart(line)) until minOf(to, l.getLineEnd(line, true))) l.getBoundingBox(i).let { left = minOf(left, it.left); right = maxOf(right, it.right) }
         val y = (l.getLineTop(line) + l.getLineBottom(line)) / 2 + l.layoutInput.style.fontSize.toPx() * 0.72f
-        if (right > left) drawLine(color, Offset(left, y), Offset(right, y), 1.5.dp.toPx(), pathEffect = dots)
+        // Words of both directions can lie in several pieces of the line.
+        clipPath(l.getPathForRange(maxOf(from, l.getLineStart(line)), minOf(to, l.getLineEnd(line, true)))) { drawLine(color, Offset(0f, y), Offset(size.width, y), 1.5.dp.toPx(), pathEffect = dots) }
     }
 }

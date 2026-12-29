@@ -55,6 +55,6 @@ interface SpeechCore {
     /** As [record], for text that goes into another app: the audio is never offered again, and is gone when stop() returns. */
     suspend fun dictate(lang: String): Recording = record(lang)
     fun transcribe(source: Uri, lang: String): Flow<SpeechEvent>
-    /** Audio left by a killed process. Delete its folder when it is dealt with. */
+    /** Every recording on disk that is not being made now, ready to be read. The caller knows which of them have a transcript. */
     suspend fun unfinished(): List<File>
 }

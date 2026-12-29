@@ -1,6 +1,7 @@
 package io.github.mohammadmrd.earshot.ui
 
 import android.net.Uri
+import androidx.test.platform.app.InstrumentationRegistry
 import io.github.mohammadmrd.earshot.core.Pack
 import io.github.mohammadmrd.earshot.core.Problem
 import io.github.mohammadmrd.earshot.core.Recording
@@ -34,6 +35,13 @@ class FakeCore(private val root: File, private val persian: Boolean = false, ins
     /** The time of one step of a download. */
     @Volatile var pace = 15L
     var cancelled = 0
+    /** stop() fails, although the sound is on the disk. */
+    @Volatile var stopFails = false
+    /** The recording ends by itself after so many seconds. */
+    @Volatile var limit = Double.MAX_VALUE
+    /** What was really read for a transcription. */
+    @Volatile var read: Uri? = null
+    private val active = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
 
     override val packs = MutableStateFlow(list.map { it.copy(installed = installed && it.file in setOf("en-ru-uk.tzf", "fa.tzf")) })
     override fun suggestedPack() = "fa.tzf"
@@ -69,7 +77,7 @@ class FakeCore(private val root: File, private val persian: Boolean = false, ins
         delay(150)
         fail?.let { throw SpeechException(it) }
         return object : Recording {
-            override val id: UUID = UUID.randomUUID()
+            override val id: UUID = UUID.randomUUID().also { active += it.toString() }
             private val channel = Channel<SpeechEvent>(Channel.UNLIMITED)
             override val events: Flow<SpeechEvent> = channel.receiveAsFlow()
             private val from = System.nanoTime()
@@ -83,6 +91,7 @@ class FakeCore(private val root: File, private val persian: Boolean = false, ins
                     var beat = 0
                     while (isActive) {
                         val t = spoken
+                        if (t > limit) { channel.close(); return@launch }
                         val heard = line.filter { it.start < t }
                         channel.trySend(SpeechEvent.Level(if (heard.isNotEmpty() && heard.last().end > t) (0.03 + 0.1 * abs(sin(t * 9)) * abs(sin(t * 2.3))).toFloat() else 0.0002f))
                         if (beat++ % 6 == 0) {
@@ -102,12 +111,18 @@ class FakeCore(private val root: File, private val persian: Boolean = false, ins
                 delay(300)
                 if (missing > 0) channel.trySend(SpeechEvent.Behind(missing))
                 channel.close()
-                return wav(File(root, "Recordings/$id/audio.wav"), end)
+                val file = wav(File(root, "Recordings/$id/audio.wav"), end)
+                active -= id.toString()
+                if (stopFails) throw SpeechException(Problem.Engine, "The end could not be written.")
+                return file
             }
-            override fun cancel() { cancelled++; job.cancel(); channel.close() }
+            override fun cancel() { active -= id.toString(); cancelled++; job.cancel(); channel.close() }
         }
     }
     override fun transcribe(source: Uri, lang: String): Flow<SpeechEvent> = flow {
+        val from = InstrumentationRegistry.getInstrumentation().targetContext.contentResolver.openInputStream(source)
+        if (from?.use { it.read(ByteArray(100)) } != 100) throw SpeechException(Problem.Decode)
+        read = source
         emit(SpeechEvent.Language(if (persian) "fa" else "en", 0.95f))
         val all = words(2)
         all.forEachIndexed { i, line ->
@@ -116,7 +131,7 @@ class FakeCore(private val root: File, private val persian: Boolean = false, ins
             emit(SpeechEvent.Commit(line)); emit(SpeechEvent.Progress((i + 1f) / all.size))
         }
     }
-    override suspend fun unfinished() = File(root, "Recordings").listFiles().orEmpty().filter { File(it, "open").exists() }.map { File(it, "audio.wav") }
+    override suspend fun unfinished() = File(root, "Recordings").listFiles().orEmpty().filter { it.name !in active }.map { File(it, "audio.wav") }.filter { it.length() > 44 }
 
     private companion object {
         val list = listOf(

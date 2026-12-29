@@ -9,7 +9,6 @@ import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
 import android.os.SystemClock
-import android.provider.OpenableColumns
 import android.view.accessibility.AccessibilityManager
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableDoubleStateOf
@@ -19,6 +18,8 @@ import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
+import androidx.core.content.FileProvider
 import androidx.core.content.edit
 import io.github.mohammadmrd.earshot.RecordingService
 import io.github.mohammadmrd.earshot.core.Pack
@@ -33,10 +34,16 @@ import java.io.IOException
 import java.util.UUID
 import kotlin.math.abs
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.MainScope
+import kotlinx.coroutines.async
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.buffer
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.produceIn
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
@@ -50,13 +57,14 @@ data class Install(val done: Long = 0, val total: Long = 1, val job: Job? = null
 data class Guess(val open: List<Word> = emptyList(), val tail: List<Word> = emptyList())
 
 /** The state of the app. It lives as long as the process, so a recording outlives the window. For the main thread. */
-class AppModel(val context: Context, val core: SpeechCore, root: File) {
+class AppModel(val context: Context, val core: SpeechCore, root: File, largest: Long = 2_000_000_000L) {
     private val scope = MainScope()
     private val store = Transcripts(root)
     private val disk = Dispatchers.IO.limitedParallelism(1) // One after another, in order.
     private val prefs = context.getSharedPreferences("app", Context.MODE_PRIVATE)
     val string = StringMotion()
     val player = Player(context, scope) { say("The audio cannot be played. The file may have been moved or deleted.", true) }
+    private val imports = Imports(context, root, largest)
     val screens = mutableStateListOf(Screen.Main)
 
     var packs by mutableStateOf(core.packs.value)
@@ -97,22 +105,31 @@ class AppModel(val context: Context, val core: SpeechCore, root: File) {
         private set
     var toast by mutableStateOf<Toast?>(null)
         private set
+    /** The transcripts on the disk have been read. */
+    var loaded by mutableStateOf(false)
+        private set
+    /** The app's window can be seen. */
+    var visible = false
+        set(value) { field = value; keepSafe() }
+    /** Android lets the microphone run without a window. */
+    var guarded = false
+        set(value) { field = value; keepSafe() }
     /** The microphone permission has to be explained, and then asked for. */
     var asking by mutableStateOf(false)
         private set
 
     private var lag = 0.0 // The last Behind of this recording, exactly.
-    private var before: Session? = null // What was open, to go back to when nothing comes of a recording or file.
-    /** The transcript on disk while its sound is read again. Only a complete new text replaces it. */
-    private var old: Session? = null
+    private var before: UUID? = null // What was open, to go back to when nothing comes of a recording or file.
+    /** The sound of a finished transcript is read again. Only a complete new text replaces the one in the list. */
+    private var again = false
     private var recording: Recording? = null
     private var work: Job? = null
     private var saving: Job? = null
     private var toastJob: Job? = null
     private var toastGone: (() -> Unit)? = null
-    private var waiting: Uri? = null // A file that came before there was a language.
-    private val declined = HashSet<File>()
+    private var waiting: UUID? = null // A file that came before there was a language.
     private var begun = 0L
+    private var writing = 0L // How long the last transcript took to write.
 
     init {
         scope.launch {
@@ -123,9 +140,25 @@ class AppModel(val context: Context, val core: SpeechCore, root: File) {
             }
         }
         scope.launch {
-            val saved = withContext(disk) { store.load() }
-            sessions = (sessions + saved).distinctBy { it.id }.sortedByDescending { it.at }
-            offerUnfinished()
+            val (saved, bad) = withContext(disk) { store.load() }
+            val found = withContext(Dispatchers.IO) { adopt(saved, core.unfinished()) }
+            sessions = (sessions + found).distinctBy { it.id }.sortedByDescending { it.at }
+            loaded = true
+            if (bad > 0) say("${if (bad == 1) "One transcript" else "$bad transcripts"} could not be read. Recordings that belong to them are listed again.", true)
+            // What had no transcript gets one now.
+            found.filter { it.cut && it !in saved }.forEach { save(it) }
+            next()
+        }
+    }
+    /** Everything an earlier process did not finish: with its sound, and how much of that has no text. */
+    private fun adopt(saved: List<Session>, sound: List<File>): List<Session> {
+        val named = saved.mapNotNull { it.audio }.toSet()
+        val lost = sound.map { it to it.toRelativeString(store.root) }.filter { it.second !in named }
+            .map { (f, path) -> Session(at = f.lastModified(), kind = Kind.Dictation, audio = path, cut = true) }
+        return (saved + lost).map { s ->
+            if (!s.cut) return@map s
+            val length = if (s.ownsAudio && s.kind == Kind.Dictation) seconds(File(store.root, s.audio!!)) else 0.0
+            s.copy(seconds = length, missing = (length - (s.words.lastOrNull()?.end ?: 0.0)).coerceAtLeast(1.0))
         }
     }
 
@@ -160,7 +193,7 @@ class AppModel(val context: Context, val core: SpeechCore, root: File) {
         Problem.Engine, null -> "Something went wrong" + (e.message?.let { ": $it" } ?: ".")
     }
     fun say(text: String, bad: Boolean = false, actions: List<Action> = emptyList(), closed: () -> Unit = {}) { notice = Notice(text, bad, actions, closed) }
-    fun closeNotice(byUser: Boolean = true) { val n = notice; notice = null; if (byUser) n?.closed?.invoke() }
+    fun closeNotice(byUser: Boolean = true) { val n = notice; notice = null; if (byUser) { n?.closed?.invoke(); next() } }
     private fun fail(e: Throwable) = say(explain(e), true, when ((e as? SpeechException)?.problem) {
         Problem.MicDenied -> listOf(Action("Open settings") {
             context.startActivity(Intent(android.provider.Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.fromParts("package", context.packageName, null)).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
@@ -196,16 +229,16 @@ class AppModel(val context: Context, val core: SpeechCore, root: File) {
     fun install(file: String) {
         val pack = packs.firstOrNull { it.file == file } ?: return
         if (installs[file]?.job != null) return
-        val first = !ready
         installs[file] = Install(total = pack.bytes)
-        val job = scope.launch {
+        // From here at once: a job that is cancelled before it begins would never say so.
+        val job = scope.launch(start = CoroutineStart.UNDISPATCHED) {
             try {
                 core.install(file) { done, total -> scope.launch { installs[file]?.let { if (it.job != null) { installs[file] = it.copy(done = done, total = total.coerceAtLeast(1)); animateString() } } } }
                 packs = core.packs.value // Together, or the offer would show for a moment again.
                 installs -= file
-                if (first) { choose(pack.langs.singleOrNull() ?: "auto"); string.pluck() }
+                if (!prefs.contains("lang")) { choose(pack.langs.singleOrNull() ?: "auto"); string.pluck() }
                 toast("${pack.name} is ready for offline use.")
-                waiting?.let { waiting = null; closeNotice(); open(it) }
+                next()
             } catch (_: CancellationException) { installs[file] = Install(error = "Download cancelled.", soft = true)
             } catch (e: Exception) { installs[file] = Install(error = explain(e)) }
             animateString()
@@ -245,14 +278,33 @@ class AppModel(val context: Context, val core: SpeechCore, root: File) {
         if (mode != Mode.Idle || !ready) return
         if (!allowed) { asking = true; return }
         player.pause()
-        val s = Session(kind = Kind.Dictation, lang = lang.takeIf { it != "auto" })
-        begin(s, Mode.Starting)
+        begin(Session(kind = Kind.Dictation, lang = lang.takeIf { it != "auto" }), Mode.Starting)
+        val number = run
         work = scope.launch {
             val r = try { core.record(lang) } catch (e: CancellationException) { throw e } catch (e: Exception) { drop(); fail(e); return@launch }
             recording = r
-            session = session?.copy(recording = r.id)
+            session = session?.copy(audio = "Recordings/${r.id}/audio.wav")
             r.events.collect(::on)
+            // Nobody pressed Stop: it has reached its limit.
+            if (run == number && mode == Mode.Live) stop()
         }
+    }
+    /** From the notification: only the job it was made for. */
+    fun end(what: String) {
+        if (what == "run/$run") { if (mode == Mode.File) work?.cancel() else stop() }
+        else if (what.startsWith("pack/")) cancelInstall(what.removePrefix("pack/"))
+    }
+    /** Without a window or the service, Android would let the recording go on with silence. Better to end it and say so. */
+    private fun keepSafe() {
+        if (visible || guarded || mode != Mode.Live && mode != Mode.Starting) return
+        val live = mode == Mode.Live
+        stop()
+        say(if (live) "The recording was stopped and saved, because Android did not let it go on in the background." else "The recording did not start, because Earshot was left too early.", true)
+    }
+    /** Files and downloads have lost the service that keeps them going. */
+    fun unprotected() {
+        guarded = false
+        if (mode == Mode.File || downloading != null) say("Android has ended the work in the background. Keep Earshot open until it is done.")
     }
     fun asked(granted: Boolean) {
         asking = false
@@ -266,23 +318,31 @@ class AppModel(val context: Context, val core: SpeechCore, root: File) {
         } else if (mode == Mode.Live && r != null) {
             enter(Mode.Stopping)
             scope.launch {
-                val file = try { r.stop() } catch (e: Exception) { fail(e); null }
+                var failed: Exception? = null
+                val file = try { r.stop() } catch (e: Exception) {
+                    failed = e
+                    core.unfinished().firstOrNull { it.parentFile?.name == r.id.toString() } // Its sound is often there all the same.
+                }
                 work?.join() // The last events.
                 recording = null
-                session = session?.copy(audio = file?.toRelativeString(store.root), seconds = file?.let(::seconds) ?: 0.0, missing = lag.takeIf { it > 0 && file != null })
-                if (file == null && session?.words.isNullOrEmpty()) drop() else finish()
+                val length = if (file == null) 0.0 else withContext(Dispatchers.IO) { seconds(file) }
+                val spoken = session?.words?.lastOrNull()?.end ?: 0.0
+                session = session?.copy(audio = file?.toRelativeString(store.root), seconds = length,
+                    missing = if (file == null) null else if (failed != null) (length - spoken).coerceAtLeast(1.0) else lag.takeIf { it > 0 })
+                if (file == null && spoken == 0.0) drop() else finish()
+                failed?.let(::fail)
             }
         }
     }
-    private fun seconds(wav: File) = ((wav.length() - 44) / 32000.0).coerceAtLeast(0.0)
 
     private fun begin(s: Session, m: Mode) {
         closeNotice(byUser = false)
-        before = session; guess = Guess(); session = s; live = true; done = false; run++; behind = 0.0; lag = 0.0; progress = 0f
+        before = session?.id; guess = Guess(); session = s; live = true; done = false; run++; behind = 0.0; lag = 0.0; progress = 0f
         begun = SystemClock.elapsedRealtime()
         player.open(null)
         enter(m)
         home()
+        guarded = false
         RecordingService.start(context)
     }
     private fun finish() {
@@ -290,18 +350,25 @@ class AppModel(val context: Context, val core: SpeechCore, root: File) {
         saving?.cancel(); saving = null
         string.level(0f)
         enter(Mode.Idle)
+        again = false
+        session = session?.copy(cut = false)
         session?.let { keep(it); player.open(audioUri(it)) }
         string.pluck()
-        scope.launch { delay(1500); done = false; offerUnfinished() }
+        scope.launch { delay(1500); done = false; next() }
     }
     private fun drop() {
         // What was saved on the way belongs to nothing now.
-        session?.let { s -> if (s.id != before?.id && sessions.any { it.id == s.id }) { sessions = sessions.filter { it.id != s.id }; scope.launch(disk) { store.delete(s) } } }
-        guess = Guess(); live = false; startedAt = null; session = before
+        session?.let { s ->
+            sessions = sessions.filter { it.id != s.id }
+            discard(s)
+        }
+        again = false
+        guess = Guess(); live = false; startedAt = null
+        session = sessions.firstOrNull { it.id == before }
         saving?.cancel(); saving = null
         enter(Mode.Idle)
-        player.open(before?.let(::audioUri))
-        scope.launch { offerUnfinished() }
+        player.open(session?.let(::audioUri))
+        next()
     }
 
     private fun on(e: SpeechEvent) {
@@ -310,8 +377,8 @@ class AppModel(val context: Context, val core: SpeechCore, root: File) {
             is SpeechEvent.Level -> if (mode == Mode.Live) string.level(e.rms)
             is SpeechEvent.Partial -> guess = Guess(e.open, e.tail)
             is SpeechEvent.Commit -> edit { it + e.words }
-            is SpeechEvent.Replace -> edit { e.words }
-            SpeechEvent.Reset -> edit { emptyList() }
+            is SpeechEvent.Replace -> edit { Words(e.words) }
+            SpeechEvent.Reset -> edit { Words() }
             is SpeechEvent.Language -> session = session?.copy(lang = e.lang)
             is SpeechEvent.MissingPack -> packs.firstOrNull { it.file == e.file && !it.installed }?.let { p ->
                 say("This sounds like ${isolate(langName(e.lang))}, which is not downloaded yet.", actions = listOf(Action("Download ${megabytes(p.bytes)}") { go(Screen.Languages); install(p.file) }))
@@ -322,16 +389,16 @@ class AppModel(val context: Context, val core: SpeechCore, root: File) {
             is SpeechEvent.Warning -> if (mode != Mode.Stopping) say(e.message)
         }
     }
-    private fun edit(change: (List<Word>) -> List<Word>) {
+    private fun edit(change: (Words) -> Words) {
         val s = session ?: return
         guess = Guess()
         session = s.copy(words = change(s.words))
-        if (old != null || saving != null) return
+        if (again || saving != null) return
         saving = scope.launch {
-            delay(5000)
+            // Hours of text take a while to write: never more than a small part of the time.
+            delay(maxOf(5000, 20 * writing))
             saving = null
-            // Marked as cut short: that is what it is if the process ends here.
-            if (live) session?.takeIf { it.words.isNotEmpty() }?.let { keep(if (it.kind == Kind.File) it.copy(missing = 1.0) else it) }
+            if (live) session?.takeIf { it.words.isNotEmpty() }?.let { keep(it.copy(cut = true)) }
         }
     }
 
@@ -340,92 +407,78 @@ class AppModel(val context: Context, val core: SpeechCore, root: File) {
         if (uri.scheme != "content") return fail(SpeechException(Problem.Decode)) // Nothing else can be meant for us.
         home()
         if (mode != Mode.Idle) return say("Finish the current transcription first, then open the file.")
-        if (!ready) { waiting = uri; return say("Download a language first. Then this file is transcribed.", closed = { waiting = null }) }
-        begin(Session(kind = Kind.File, lang = lang.takeIf { it != "auto" }), Mode.File)
-        read("Transcription finished.") {
-            val (title, size) = withContext(Dispatchers.IO) { describe(uri) }
-            session = session?.copy(title = title)
-            val s = session!!
-            val lasting = try { context.contentResolver.takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION); true } catch (_: SecurityException) { false }
-            // Other apps lend a shared file only for a moment. A copy can be played later, too.
-            val own = if (lasting || size !in 1..COPIED) null else withContext(Dispatchers.IO) { copy(uri, "Files/${s.id}/${File(title ?: "audio").name}") }
-            session = session?.copy(audio = own ?: uri.toString())
+        val s = Session(kind = Kind.File, lang = lang.takeIf { it != "auto" })
+        // At once, and in a job of its own: access to it may end soon, and a stalled app must not hold up Cancel.
+        val file = scope.async(Dispatchers.IO) { imports.take(uri, s.id) }
+        if (ready) {
+            begin(s, Mode.File)
+            read("Transcription finished.") {
+                try { file.await() } catch (e: Throwable) { file.cancel(); throw e }.let { f ->
+                    session = session?.copy(title = f.title, audio = f.audio)
+                    session?.let { keep(it.copy(cut = true)) }
+                    if (f.audio == null) say("This file is too large to keep a copy, so it cannot be played here later.")
+                    f.source
+                }
+            }
+        } else {
+            say("Download a language first. Then this file is transcribed.")
+            scope.launch {
+                val f = try { file.await() } catch (e: Exception) { return@launch fail(e) }
+                val kept = s.copy(title = f.title, audio = f.audio ?: uri.toString(), cut = true, missing = 1.0)
+                keep(kept)
+                waiting = kept.id
+                next()
+            }
         }
     }
-    private fun describe(uri: Uri): Pair<String?, Long> = try {
-        context.contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME, OpenableColumns.SIZE), null, null, null)?.use {
-            if (it.moveToFirst()) (if (it.isNull(0)) null else it.getString(0)) to (if (it.isNull(1)) -1L else it.getLong(1)) else null
-        }
-    } catch (_: Exception) { null } ?: (uri.lastPathSegment to -1L)
-    private fun copy(from: Uri, to: String): String? {
-        val file = File(store.root, to)
-        return try {
-            file.parentFile!!.mkdirs()
-            context.contentResolver.openInputStream(from)!!.use { i -> file.outputStream().use { i.copyTo(it) } }
-            to
-        } catch (_: Exception) { file.parentFile?.deleteRecursively(); null }
-    }
-    private fun read(ended: String, prepare: suspend () -> Unit = {}) {
-        work = scope.launch {
+    private fun read(ended: String, prepare: suspend () -> Uri) {
+        // From here at once: a job that is cancelled before it begins would never leave this mode.
+        work = scope.launch(start = CoroutineStart.UNDISPATCHED) {
             try {
-                prepare()
-                val s = session!!
-                core.transcribe(audioUri(s)!!, s.lang ?: lang).collect(::on)
-                val was = old
-                if (was != null && session!!.words.isEmpty() && was.words.isNotEmpty()) { session = was; say("Nothing was recognized this time. The earlier text is kept.") } else toast(ended)
-                old = null
+                val source = prepare()
+                // In a job of its own, so that Cancel does not wait for a file that gives nothing.
+                val events = core.transcribe(source, session!!.lang ?: lang).buffer(Channel.UNLIMITED).produceIn(scope)
+                try { for (e in events) on(e) } finally { events.cancel() }
+                val was = current()
+                if (again && session!!.words.isEmpty() && was?.words?.isNotEmpty() == true) { session = was; say("Nothing was recognized this time. The earlier text is kept.") } else toast(ended)
                 finish()
             } catch (e: Exception) {
-                val was = old
-                if (was != null) session = was // The text there was is better than half of the new one.
-                old = null
-                val kept = was != null || !session?.words.isNullOrEmpty()
-                if (was == null && kept) session = session?.copy(missing = 1.0)
-                val s = session
-                if (kept) finish() else { drop(); if (s?.ownsAudio == true) withContext(kotlinx.coroutines.NonCancellable + disk) { store.delete(s) } }
-                if (e is CancellationException) toast(if (was != null) "Stopped. The earlier text is kept." else if (kept) "Stopped. The text so far is kept." else "Transcription cancelled.") else fail(e)
+                val was = again
+                if (was) session = current()?.let { it.copy(missing = it.missing ?: 1.0) } // The text there was is better than half of the new one.
+                val kept = was || !session?.words.isNullOrEmpty()
+                if (!was && kept) session = session?.copy(missing = 1.0)
+                if (kept) finish() else drop()
+                if (e is CancellationException) toast(if (was) "Stopped. The earlier text is kept." else if (kept) "Stopped. The text so far is kept." else "Transcription cancelled.") else fail(e)
             }
         }
     }
+    /** The open transcript as the list has it. */
+    private fun current() = sessions.firstOrNull { it.id == session?.id }
 
-    // ---- a recording cut short ----
-    private suspend fun offerUnfinished() {
-        val f = core.unfinished().firstOrNull { it !in declined } ?: return
-        if (mode != Mode.Idle || notice != null) return
-        say("A recording was cut short when Earshot closed: ${dayAndTime(context, f.lastModified())}. Its ${clock(seconds(f))} of audio is safe.", actions = listOf(
-            Action("Transcribe") { recover(f) },
-            Action("Discard") { scope.launch { withContext(disk) { f.parentFile?.deleteRecursively() }; offerUnfinished() } },
-        ), closed = { declined += f }) // Offered again at the next start.
-    }
-    private fun recover(f: File) {
-        if (mode != Mode.Idle) return
-        if (!ready) return go(Screen.Languages)
-        scope.launch {
-            val id = try { UUID.fromString(f.parentFile!!.name) } catch (_: IllegalArgumentException) { null }
-            val known = sessions.firstOrNull { id != null && it.recording == id }
-            val length = seconds(f)
-            val path = "Recordings/${UUID.randomUUID()}/${f.name}"
-            val s = (known ?: Session(kind = Kind.Dictation, at = f.lastModified(), recording = id))
-                .let { it.copy(audio = path, seconds = length, missing = (length - (it.words.lastOrNull()?.end ?: 0.0)).coerceAtLeast(1.0)) }
-            // To a folder of its own, where it is an ordinary recording with some text missing.
-            val moved = withContext(disk) {
-                val to = File(store.root, path)
-                to.parentFile!!.mkdirs()
-                f.renameTo(to).also { if (it) f.parentFile?.deleteRecursively() }
-            }
-            if (!moved) return@launch fail(IOException("The recording could not be moved."))
-            keep(s)
-            again(s, "Recording recovered.")
-        }
+    // ---- what was cut short ----
+    /** One at a time, whenever nothing else is going on: the file that waited for a language, then whatever an earlier process left. */
+    private fun next() {
+        if (mode != Mode.Idle || done || !loaded) return
+        waiting?.let { id -> if (!ready) return; waiting = null; closeNotice(byUser = false); sessions.firstOrNull { it.id == id }?.let { return again(it, "Transcription finished.") } }
+        if (notice != null) return
+        val s = sessions.firstOrNull { it.cut && it.id != waiting } ?: return
+        val id = s.id
+        val text = if (s.kind == Kind.File) "Earshot closed before it had read “${isolate(s.name)}” to its end." else "A recording was cut short when Earshot closed: ${dayAndTime(context, s.at)}. Its ${clock(s.seconds)} of audio is safe."
+        fun now() = sessions.firstOrNull { it.id == id }
+        say(text, actions = listOf(
+            Action("Transcribe") { if (!ready) go(Screen.Languages) else now()?.let { again(it, if (it.kind == Kind.File) "Transcription finished." else "Recording recovered.") } },
+            Action("Delete") { now()?.let(::delete); next() },
+        ), closed = { now()?.let { keep(it.copy(cut = false)) } }) // It stays in the list as incomplete.
     }
     private fun again(s: Session, ended: String) {
-        if (mode != Mode.Idle) return
-        begin(s.copy(words = emptyList(), missing = null), Mode.File)
-        old = s
-        read(ended)
+        val uri = audioUri(s)
+        if (mode != Mode.Idle || uri == null) return
+        begin(s.copy(words = Words(), missing = null, cut = false), Mode.File)
+        again = true
+        read(ended) { uri }
     }
     /** Reads the saved sound of an incomplete transcript from the start, and replaces its words. */
-    fun finishText() { val s = session; if (ready && s?.audio != null) again(s, "The text is complete.") }
+    fun finishText() { val s = session; if (ready && s != null) again(s, "The text is complete.") }
 
     // ---- history ----
     private fun keep(s: Session) {
@@ -433,34 +486,87 @@ class AppModel(val context: Context, val core: SpeechCore, root: File) {
         save(s)
     }
     private fun save(s: Session) {
+        // The list of words belongs to this thread and grows.
+        val copy = s.copy(words = Words(s.words))
         scope.launch {
-            val saved = withContext(disk) { try { store.save(s); true } catch (_: IOException) { false } }
-            unsaved = if (saved) unsaved - s.id else unsaved + s.id
+            val from = SystemClock.elapsedRealtime()
+            val saved = withContext(disk) { try { store.save(copy); true } catch (_: IOException) { false } }
+            writing = SystemClock.elapsedRealtime() - from
+            unsaved = if (saved || sessions.none { it.id == s.id }) unsaved - s.id else unsaved + s.id
         }
     }
     fun retrySaving() = sessions.filter { it.id in unsaved }.forEach(::save)
     fun show(s: Session?) {
         if (mode != Mode.Idle) return
-        session = s; live = false; guess = Guess()
-        player.open(s?.let(::audioUri))
-        if (s != null) home()
+        // The list may have moved on since this was drawn.
+        session = s?.let { old -> sessions.firstOrNull { it.id == old.id } }; live = false; guess = Guess()
+        player.open(session?.let(::audioUri))
+        if (session != null) home()
     }
-    fun rename(s: Session, name: String) {
-        val title = name.trim().ifEmpty { null }
-        if (session?.id == s.id) session = session?.copy(title = title)
-        sessions.firstOrNull { it.id == s.id }?.let { keep(it.copy(title = title)) }
+    fun rename(id: UUID, name: String) {
+        val title = title(name)
+        if (session?.id == id) session = session?.copy(title = title)
+        sessions.firstOrNull { it.id == id }?.let { keep(it.copy(title = title)) }
     }
     fun delete(s: Session) {
+        val now = sessions.firstOrNull { it.id == s.id } ?: return
         if (live && session?.id == s.id) return
         val open = session?.id == s.id
         if (open) { player.open(null); session = null }
         sessions = sessions.filter { it.id != s.id }
-        toast("“${isolate(s.name)}” deleted.", undo = { keep(s); if (open) show(s) }) { scope.launch(disk) { store.delete(s) } } // From the disk only once the undo is gone.
+        fun back() { if (sessions.none { it.id == now.id }) sessions = (sessions + now).sortedByDescending { it.at }; if (open) show(now) }
+        scope.launch {
+            // Settled on the disk before it is announced: a restart does not bring it back.
+            val gone = withContext(disk) { try { store.trash(now); true } catch (_: IOException) { false } }
+            if (!gone) { back(); return@launch say("“${isolate(now.name)}” could not be deleted. Try again.", true) }
+            toast("“${isolate(now.name)}” deleted.", undo = {
+                back()
+                scope.launch { if (!withContext(disk) { try { store.restore(now); true } catch (_: IOException) { false } }) unsaved = unsaved + now.id }
+            }) { discard(now) } // The sound goes once the undo is gone.
+        }
+    }
+    /** From the disk, with its sound. What fails now is done at the next start. */
+    private fun discard(s: Session) {
+        scope.launch(disk) {
+            try { store.trash(s) } catch (_: IOException) {}
+            try { store.purge(s) } catch (_: IOException) {}
+            imports.drop(s.id)
+        }
+        if (s.audio?.startsWith("content:") == true && sessions.none { it.audio == s.audio }) imports.release(Uri.parse(s.audio))
     }
 
     // ---- what to do with the text ----
-    fun copy(s: Session) = context.getSystemService(ClipboardManager::class.java).setPrimaryClip(ClipData.newPlainText(s.name, s.text))
-    fun export(s: Session, to: Uri, sound: Boolean) {
+    /** False, with a message, when Android cannot take it: the clipboard has little room. */
+    fun copy(s: Session): Boolean {
+        val copied = s.text.length <= PASSED && try {
+            context.getSystemService(ClipboardManager::class.java).setPrimaryClip(ClipData.newPlainText(s.name, s.text)); true
+        } catch (_: RuntimeException) { false }
+        if (!copied) say("This text is too long to copy. Use Save text or Share.", true)
+        return copied
+    }
+    fun share(s: Session) {
+        scope.launch {
+            try {
+                val send = Intent(Intent.ACTION_SEND).setType("text/plain").putExtra(Intent.EXTRA_SUBJECT, s.name)
+                if (s.text.length <= PASSED) send.putExtra(Intent.EXTRA_TEXT, s.text)
+                else { // As a file: a long text would not fit between two apps.
+                    val file = File(context.cacheDir, "Shared/${s.fileName}.txt")
+                    withContext(Dispatchers.IO) { file.parentFile!!.run { deleteRecursively(); mkdirs() }; file.writeText(s.text) }
+                    val uri = FileProvider.getUriForFile(context, "${context.packageName}.shared", file)
+                    send.putExtra(Intent.EXTRA_STREAM, uri).addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION).clipData = ClipData.newRawUri(null, uri)
+                }
+                context.startActivity(Intent.createChooser(send, null).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_GRANT_READ_URI_PERMISSION))
+            } catch (e: Exception) { say("The text could not be shared. Use Save text.", true) }
+        }
+    }
+    /** After the picker, which may have outlived the process. */
+    fun export(id: UUID, to: Uri, sound: Boolean) {
+        scope.launch {
+            snapshotFlow { loaded }.first { it }
+            sessions.firstOrNull { it.id == id }?.let { export(it, to, sound) }
+        }
+    }
+    private fun export(s: Session, to: Uri, sound: Boolean) {
         scope.launch {
             try {
                 withContext(Dispatchers.IO) {
@@ -473,5 +579,6 @@ class AppModel(val context: Context, val core: SpeechCore, root: File) {
             } catch (e: Exception) { fail(e) }
         }
     }
-    private companion object { const val COPIED = 300_000_000L }
+    /** Characters that surely fit through to another app. */
+    private companion object { const val PASSED = 100_000 }
 }

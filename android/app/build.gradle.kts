@@ -6,6 +6,9 @@ plugins {
     alias(libs.plugins.compose)
 }
 
+// -Pabis=arm64-v8a builds one alone.
+val architectures: List<String> = providers.gradleProperty("abis").getOrElse("arm64-v8a,armeabi-v7a,x86_64").split(",")
+
 android {
     namespace = "io.github.mohammadmrd.earshot"
     compileSdk { version = release(37) { minorApiLevel = 1 } }
@@ -16,6 +19,8 @@ android {
         targetSdk = 37
         versionCode = 1
         versionName = "0.1.0"
+        // Libraries bring more, but the recognizer is only built for these.
+        ndk { abiFilters += architectures }
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
     buildFeatures { compose = true }
@@ -108,8 +113,7 @@ val nativeLibraries = tasks.register<NativeLibraries>("nativeLibraries") {
     script = layout.projectDirectory.file("src/main/native/build.sh")
     sources.from(layout.projectDirectory.file("src/main/native/jni.c"))
     sources.from(fileTree(repo.dir("mac/vendor/tinyasr")) { include("src/**", "include/**", "Cargo.*") })
-    // -Pabis=arm64-v8a builds one alone.
-    abis = providers.gradleProperty("abis").orElse("arm64-v8a,armeabi-v7a,x86_64").map { it.split(",") }
+    abis = architectures
     minSdk = 26
     ndk = androidComponents.sdkComponents.ndkDirectory
     ndkVersion = "29.0.14206865"

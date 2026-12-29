@@ -40,6 +40,10 @@
                 <data android:mimeType="application/ogg" />
             </intent-filter>
         </activity>
+        <!-- Only for texts too long to hand over directly, and only while they are shared. -->
+        <provider android:name="androidx.core.content.FileProvider" android:authorities="${applicationId}.shared" android:exported="false" android:grantUriPermissions="true">
+            <meta-data android:name="android.support.FILE_PROVIDER_PATHS" android:resource="@xml/shared" />
+        </provider>
         <service android:name=".RecordingService" android:exported="false" android:foregroundServiceType="microphone|dataSync" />
     </application>
 </manifest>

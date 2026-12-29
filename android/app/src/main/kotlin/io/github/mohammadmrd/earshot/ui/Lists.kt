@@ -1,9 +1,5 @@
 package io.github.mohammadmrd.earshot.ui
 
-import android.content.Intent
-import android.net.Uri
-import androidx.activity.compose.rememberLauncherForActivityResult
-import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.animateContentSize
@@ -179,22 +175,20 @@ fun SessionMenu(app: AppModel, s: Session, share: Boolean) {
     val context = LocalContext.current
     var open by remember { mutableStateOf(false) }
     var renaming by rememberSaveable { mutableStateOf(false) }
-    val name = "${s.name.substringBeforeLast('.').replace('/', '-')} ${java.time.Instant.ofEpochMilli(s.at).atZone(java.time.ZoneId.systemDefault()).toLocalDate()}"
-    val text = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("text/plain")) { if (it != null) app.export(s, it, sound = false) }
-    val sound = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("audio/x-wav")) { if (it != null) app.export(s, it, sound = true) }
+    val pickers = LocalPickers.current
     Box {
         Tool(Icons.EllipsisVertical, "More for ${s.name}") { open = true }
         DropdownMenu(open, { open = false }, shape = RoundedCornerShape(20.dp)) {
             @Composable fun choice(icon: androidx.compose.ui.graphics.vector.ImageVector, label: String, act: () -> Unit) =
                 DropdownMenuItem({ Text(label, style = type(16)) }, { open = false; act() }, leadingIcon = { Icon(icon, null, Modifier.size(20.dp), c.muted) })
-            if (share && s.words.isNotEmpty()) { choice(Icons.Copy, "Copy") { app.copy(s) }; choice(Icons.Share2, "Share") { share(context, s) } }
+            if (share && s.words.isNotEmpty()) { choice(Icons.Copy, "Copy") { app.copy(s) }; choice(Icons.Share2, "Share") { app.share(s) } }
             choice(Icons.Pencil, "Rename") { renaming = true }
-            if (s.words.isNotEmpty()) choice(Icons.FileDown, "Save text") { text.launch("$name.txt") }
-            if (s.kind == Kind.Dictation && s.audio != null) choice(Icons.AudioLines, "Save audio") { sound.launch("$name.wav") }
+            if (s.words.isNotEmpty()) choice(Icons.FileDown, "Save text") { pickers.save(s, false) }
+            if (s.kind == Kind.Dictation && s.audio != null) choice(Icons.AudioLines, "Save audio") { pickers.save(s, true) }
             choice(Icons.Trash2, "Delete") { app.delete(s) }
         }
     }
-    if (renaming) Rename(s.name, { renaming = false }) { app.rename(s, it); renaming = false }
+    if (renaming) Rename(s.name, { renaming = false }) { app.rename(s.id, it); renaming = false }
 }
 @Composable
 private fun Rename(name: String, close: () -> Unit, save: (String) -> Unit) {
@@ -268,7 +262,7 @@ fun About(app: AppModel) = Page("About", app::back) {
         Mark(Modifier.size(96.dp, 57.6.dp))
         val body = type(16, line = 1.55)
         Text("Everything runs on this device. Your microphone, your files and the text they produce are never sent anywhere. The connection is only used to download the language packs you pick, from huggingface.co.", style = body)
-        Text("Recordings and transcripts are kept in the app until you delete them. They are not part of the device's backups, and removing the app removes them.", style = body)
+        Text("Recordings and transcripts are kept in the app until you delete them. They leave it only when you copy, share or save them. They are not part of the device's backups, and removing the app removes them.", style = body)
         Text(buildAnnotatedString {
             val look = TextLinkStyles(SpanStyle(c.string, fontWeight = FontWeight(500), textDecoration = TextDecoration.Underline))
             append("Earshot is free software under the GPL-3.0: ")

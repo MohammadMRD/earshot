@@ -2,6 +2,7 @@ package io.github.mohammadmrd.earshot.ui
 
 import android.Manifest
 import android.content.Intent
+import android.provider.Settings
 import android.os.Build
 import android.os.SystemClock
 import androidx.activity.compose.PredictiveBackHandler
@@ -77,6 +78,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -105,6 +107,10 @@ import androidx.compose.ui.unit.sp
 import androidx.navigation3.runtime.NavEntry
 import androidx.navigation3.ui.LocalNavAnimatedContentScope
 import androidx.navigation3.ui.NavDisplay
+import androidx.core.app.NotificationManagerCompat
+import androidx.lifecycle.compose.LifecycleResumeEffect
+import java.util.UUID
+import io.github.mohammadmrd.earshot.RecordingService
 import kotlin.math.min
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.delay
@@ -121,9 +127,26 @@ fun Modifier.sharedName(s: Session): Modifier {
     return with(scope) { this@sharedName.sharedElement(rememberSharedContentState(s.id), on, boundsTransform = { _, _ -> Springs.sink() }) }
 }
 
+/** The system's file pickers. Registered once at the root, so that an answer finds its way back whatever became of the screen that asked. */
+class Pickers(val open: () -> Unit, val save: (Session, Boolean) -> Unit)
+val LocalPickers = staticCompositionLocalOf<Pickers> { error("Only inside Root") }
+@Composable
+private fun pickers(app: AppModel): Pickers {
+    var id by rememberSaveable { mutableStateOf("") }
+    val open = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { if (it != null) app.open(it) }
+    val text = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("text/plain")) { if (it != null) app.export(UUID.fromString(id), it, sound = false) }
+    val sound = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("audio/x-wav")) { if (it != null) app.export(UUID.fromString(id), it, sound = true) }
+    return remember(app) {
+        Pickers({ open.launch(arrayOf("audio/*", "video/*", "application/ogg")) }) { s, wav -> id = s.id.toString(); if (wav) sound.launch("${s.fileName}.wav") else text.launch("${s.fileName}.txt") }
+    }
+}
+
+@Composable
+fun Root(app: AppModel) = CompositionLocalProvider(LocalPickers provides pickers(app)) { Window(app) }
+
 @OptIn(ExperimentalSharedTransitionApi::class)
 @Composable
-fun Root(app: AppModel) {
+private fun Window(app: AppModel) {
     val c = LocalPalette.current
     val haptics = LocalHapticFeedback.current
     LaunchedEffect(app) {
@@ -182,17 +205,26 @@ private fun Main(app: AppModel, panes: Boolean) {
             val blank = app.session == null
             val side = WindowInsets.safeDrawing.let { if (panes) it.only(WindowInsetsSides.Vertical + WindowInsetsSides.End) else it }
             if (h < 480.dp && w > h) Row(Modifier.fillMaxSize().windowInsetsPadding(side)) { // A phone on its side.
-                Column(Modifier.weight(1f)) { Header(app, panes); Notices(app); Content(app, Modifier.weight(1f)) }
+                Top(app, panes, Modifier.weight(1f))
                 Column(Modifier.width(min(340f, w.value * 0.42f).dp).fillMaxHeight(), Arrangement.Center) { Dock(app) }
             } else Column(Modifier.fillMaxSize().windowInsetsPadding(side)) {
-                Header(app, panes)
-                Notices(app)
-                Content(app, Modifier.weight(1f))
-                Dock(app)
+                // The dock is measured first: Stop has its place whatever else there is to say.
+                Top(app, panes, Modifier.weight(1f))
+                Dock(app, h < 420.dp)
                 // The dock sinks to the edge when text arrives.
                 Spacer(Modifier.height(animateDpAsState(if (blank) h * 0.09f else 0.dp, Springs.sink(), label = "sink").value.coerceAtLeast(0.dp)))
             }
         }
+    }
+}
+
+@Composable
+private fun Top(app: AppModel, panes: Boolean, modifier: Modifier) = BoxWithConstraints(modifier) {
+    val most = maxHeight * 0.5f
+    Column {
+        Header(app, panes)
+        Box(Modifier.heightIn(max = most).verticalScroll(rememberScrollState())) { Notices(app) }
+        Content(app, Modifier.weight(1f))
     }
 }
 
@@ -230,7 +262,8 @@ private fun Content(app: AppModel, modifier: Modifier) {
     // Back closes the transcript, and shows on the way what it is about to do.
     val back = remember(app.session?.id) { Animatable(0f) }
     PredictiveBackHandler(app.session != null && app.mode == Mode.Idle && app.screens.size == 1) { events ->
-        try { events.collect { back.snapTo(it.progress) }; app.show(null) } catch (e: CancellationException) { back.animateTo(0f, Springs.key()); throw e }
+        val id = app.session?.id
+        try { events.collect { back.snapTo(it.progress) }; if (app.session?.id == id) app.show(null) } catch (e: CancellationException) { back.animateTo(0f, Springs.key()); throw e }
     }
     AnimatedContent(app.session?.id, modifier.fillMaxWidth(), {
         fadeIn(tween(260, 60)) + slideInVertically(Springs.sink()) { it / 14 } togetherWith fadeOut(tween(160))
@@ -249,8 +282,8 @@ private fun Content(app: AppModel, modifier: Modifier) {
                 Modifier.padding(horizontal = 12.dp, vertical = 4.dp).align(Alignment.CenterHorizontally).widthIn(max = 712.dp).background(c.secondary, RoundedCornerShape(20.dp)).padding(start = 16.dp, end = 8.dp, top = 6.dp, bottom = 6.dp),
                 Arrangement.spacedBy(12.dp), Alignment.CenterVertically,
             ) {
-                Text(if (s.kind == Kind.File) "The text is incomplete. The file was not read to its end." else "The text is incomplete: ${clock(s.missing.coerceAtLeast(1.0))} of sound was not written yet. The recording is safe.", Modifier.weight(1f), style = type(14))
-                Button(app::finishText, enabled = app.ready) { Text("Finish the text", textAlign = TextAlign.Center) }
+                Text(if (s.kind == Kind.File) "The text is incomplete. " + if (s.audio == null) "Open the file again to read all of it." else "The file was not read to its end." else "The text is incomplete: ${clock(s.missing.coerceAtLeast(1.0))} of sound was not written yet. The recording is safe.", Modifier.weight(1f), style = type(14))
+                if (s.audio != null) Button(app::finishText, enabled = app.ready) { Text("Finish the text", textAlign = TextAlign.Center) }
             }
             Box(Modifier.weight(1f)) {
                 if (s.words.isEmpty() && !live) { if (s.missing == null) Text("No speech recognized.", Modifier.fillMaxWidth().padding(24.dp), c.muted, style = type(17), textAlign = TextAlign.Center) }
@@ -312,8 +345,8 @@ private fun SessionBar(app: AppModel, s: Session, live: Boolean) {
             if (!live) {
                 if (s.audio != null) app.player.playing.let { on -> Tool(if (on) Icons.Pause else Icons.Play, if (on) "Pause" else "Play") { app.player.toggle() } }
                 if (s.words.isNotEmpty()) {
-                    Tool(if (copied > 0) Icons.Check else Icons.Copy, if (copied > 0) "Copied" else "Copy", tint = if (copied > 0) c.string else c.muted) { app.copy(s); copied = SystemClock.uptimeMillis() }
-                    Tool(Icons.Share2, "Share") { share(context, s) }
+                    Tool(if (copied > 0) Icons.Check else Icons.Copy, if (copied > 0) "Copied" else "Copy", tint = if (copied > 0) c.string else c.muted) { if (app.copy(s)) copied = SystemClock.uptimeMillis() }
+                    Tool(Icons.Share2, "Share") { app.share(s) }
                 }
                 SessionMenu(app, s, share = false)
             }
@@ -321,12 +354,9 @@ private fun SessionBar(app: AppModel, s: Session, live: Boolean) {
     }
 }
 
-fun share(context: android.content.Context, s: Session) =
-    context.startActivity(Intent.createChooser(Intent(Intent.ACTION_SEND).setType("text/plain").putExtra(Intent.EXTRA_SUBJECT, s.name).putExtra(Intent.EXTRA_TEXT, s.text), null).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
-
 // ---- the dock ----
 @Composable
-fun Dock(app: AppModel) {
+fun Dock(app: AppModel, short: Boolean = false) {
     val c = LocalPalette.current
     val offer = app.offer
     val load = offer?.let { app.installs[it.file] }
@@ -336,7 +366,7 @@ fun Dock(app: AppModel) {
     val label = capsule?.let { if (loading) "Cancel download" else if (load?.error != null) "Try the download again" else it.text }
         ?: when (app.mode) { Mode.Idle -> "Record"; Mode.Starting -> "Cancel recording"; Mode.Live -> "Stop recording"; Mode.Stopping -> "Finishing"; Mode.File -> "Cancel transcription" }
     Column(Modifier.fillMaxWidth().padding(bottom = 10.dp), horizontalAlignment = Alignment.CenterHorizontally) {
-        Box(Modifier.fillMaxWidth().height(132.dp), Alignment.Center) {
+        Box(Modifier.fillMaxWidth().height(if (short) 96.dp else 132.dp), Alignment.Center) {
             SoundString(app.string, rings = offer == null, Modifier.fillMaxSize())
             RecordKey(face, label, capsule = capsule, action = listOf(app.mode, app.run, offer?.file, loading)) {
                 if (offer == null) app.press() else if (loading) app.cancelInstall(offer.file) else app.install(offer.file)
@@ -350,19 +380,19 @@ fun Dock(app: AppModel) {
 private fun Controls(app: AppModel) {
     val c = LocalPalette.current
     val idle = app.mode == Mode.Idle
-    val pick = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { if (it != null) app.open(it) }
+    val pickers = LocalPickers.current
     val large = LocalDensity.current.fontScale > 1.3f
     Row(Modifier.widthIn(max = 720.dp).fillMaxWidth().heightIn(min = 48.dp).padding(horizontal = 8.dp), verticalAlignment = Alignment.CenterVertically) {
         Box(Modifier.weight(1f), Alignment.CenterStart) { Fading(idle) { LanguageMenu(app, large) } }
-        Row(Modifier.clearAndSetSemantics {}, Arrangement.spacedBy(8.dp), Alignment.CenterVertically) {
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
             val big = type(17, 600, digits = true)
             Swap(when (app.mode) { Mode.Idle -> "Record"; Mode.Live -> "Stop"; Mode.Stopping -> "Finishing"; else -> "Cancel" }, big)
             if (app.mode == Mode.Live) Elapsed(app.startedAt)
-            if (app.mode == Mode.File) Text("${(app.progress * 100).toInt()}%", color = c.muted, style = type(17, digits = true))
+            if (app.mode == Mode.File) Text("${(app.progress * 100).toInt()}%", Modifier.semantics { contentDescription = "${(app.progress * 100).toInt()} percent transcribed" }, color = c.muted, style = type(17, digits = true))
         }
         Box(Modifier.weight(1f), Alignment.CenterEnd) {
             Fading(idle) {
-                TextButton({ pick.launch(arrayOf("audio/*", "video/*", "application/ogg")) }, Modifier.semantics { contentDescription = "Open an audio or video file" }, contentPadding = PaddingValues(12.dp), colors = ButtonDefaults.textButtonColors(contentColor = c.ink)) {
+                TextButton(pickers.open, Modifier.semantics { contentDescription = "Open an audio or video file" }, contentPadding = PaddingValues(12.dp), colors = ButtonDefaults.textButtonColors(contentColor = c.ink)) {
                     Icon(Icons.FileHeadphone, null, Modifier.size(20.dp))
                     if (!large) Text("Open file", Modifier.padding(start = 7.dp), maxLines = 1)
                 }
@@ -377,7 +407,8 @@ private fun Fading(on: Boolean, content: @Composable () -> Unit) = AnimatedVisib
 fun Elapsed(from: Long?) {
     var now by remember { mutableLongStateOf(SystemClock.elapsedRealtime()) }
     LaunchedEffect(from) { while (true) { now = SystemClock.elapsedRealtime(); delay(1000 - (now - (from ?: now)) % 1000) } }
-    Text(clock((now - (from ?: now)) / 1000.0), color = LocalPalette.current.muted, style = type(17, digits = true))
+    val time = clock((now - (from ?: now)) / 1000.0)
+    Text(time, Modifier.semantics { contentDescription = "Recorded $time" }, color = LocalPalette.current.muted, style = type(17, digits = true))
 }
 
 @Composable
@@ -419,6 +450,14 @@ private fun DownloadInfo(app: AppModel, name: String, load: Install?) {
 }
 
 // ---- messages ----
+@Composable
+private fun notificationsOn(): Boolean {
+    val manager = NotificationManagerCompat.from(LocalContext.current)
+    fun now() = manager.areNotificationsEnabled() && manager.getNotificationChannelCompat(RecordingService.CHANNEL)?.importance != NotificationManagerCompat.IMPORTANCE_NONE
+    var on by remember { mutableStateOf(now()) }
+    LifecycleResumeEffect(Unit) { on = now(); onPauseOrDispose {} }
+    return on
+}
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun Notices(app: AppModel) {
@@ -440,6 +479,12 @@ private fun Notices(app: AppModel) {
         val lost = app.sessions.filter { it.id in app.unsaved }
         if (lost.isNotEmpty()) row("${if (lost.size == 1) "One transcript" else "${lost.size} transcripts"} could not be saved on this device and will be lost when the app closes.", true,
             listOf(Action("Try again", app::retrySaving), Action("Copy the text") { app.copy(lost[0]) }), null)
+        // Quietly: the recording is fine, only its notification cannot be seen.
+        if (app.mode == Mode.Live && !notificationsOn()) Row(Modifier.widthIn(max = 712.dp).fillMaxWidth().padding(start = 24.dp, end = 12.dp), verticalAlignment = Alignment.CenterVertically) {
+            val context = LocalContext.current
+            Text("Notifications are off. To stop, come back here.", Modifier.weight(1f), c.muted, style = type(13.5))
+            TextButton({ context.startActivity(Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS).putExtra(Settings.EXTRA_APP_PACKAGE, context.packageName)) }) { Text("Turn on") }
+        }
         val last = remember { arrayOfNulls<Notice>(1) }
         app.notice?.let { last[0] = it }
         AnimatedVisibility(app.notice != null, enter = fadeIn() + expandVertically(Springs.row()), exit = fadeOut(tween(120)) + shrinkVertically(Springs.row())) {

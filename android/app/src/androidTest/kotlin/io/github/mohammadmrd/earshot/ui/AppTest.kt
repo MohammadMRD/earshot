@@ -2,6 +2,8 @@ package io.github.mohammadmrd.earshot.ui
 
 import android.Manifest
 import android.app.NotificationManager
+import android.content.ClipboardManager
+import android.content.Intent
 import android.net.Uri
 import androidx.compose.ui.semantics.getOrNull
 import androidx.compose.ui.test.SemanticsMatcher
@@ -24,10 +26,12 @@ import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
 import io.github.mohammadmrd.earshot.App
 import io.github.mohammadmrd.earshot.MainActivity
+import io.github.mohammadmrd.earshot.RecordingService
 import io.github.mohammadmrd.earshot.core.Problem
 import io.github.mohammadmrd.earshot.core.Word
 import java.io.File
 import java.util.UUID
+import org.json.JSONObject
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -67,13 +71,25 @@ class AppTest {
     }
     private fun see(text: String) = ui.waitUntil("shows $text", 10_000) { ui.onAllNodesWithText(text, substring = true).fetchSemanticsNodes().isNotEmpty() }
     private fun tap(label: String) = ui.onNodeWithContentDescription(label).performClick()
-    private fun disk() = Transcripts(root).load()
+    /** What a new process would find. Only read: loading would also clean up. */
+    private class Saved(json: JSONObject) {
+        val title: String? = json.optString("title").ifEmpty { null }
+        val words = json.getJSONArray("words").length()
+        val audio: String? = json.optString("audio").ifEmpty { null }
+        val missing: Double? = if (json.has("missing")) json.getDouble("missing") else null
+        val cut = json.getBoolean("cut")
+    }
+    private fun disk() = File(root, "Transcripts").listFiles().orEmpty().filter { it.extension == "json" }.map { Saved(JSONObject(it.readText())) }
+    private fun lent(kind: String, name: String = "voice.ogg") = Uri.parse("content://io.github.mohammadmrd.earshot.lender/$kind/${UUID.randomUUID()}/$name")
+    private fun act(f: AppModel.() -> Unit) = test.runOnMainSync { model.f() }
+    /** As after the process has ended. */
+    private fun restart() { act { player.pause() }; test.runOnMainSync { app.model = AppModel(app, core, root) }; window!!.recreate(); until("loaded") { model.loaded } }
     private fun record(words: Int = 9) {
         tap("Record")
-        until("words") { (model.session?.words?.size ?: 0) >= words }
+        until("words", 20_000) { (model.session?.words?.size ?: 0) >= words } // They are spoken in real time.
         tap("Stop recording")
         until("text") { model.mode == Mode.Idle && model.session?.audio != null }
-        until("saved") { disk().any { it.audio != null } }
+        until("saved") { disk().any { it.audio != null && !it.cut } }
     }
 
     // ---- first run ----
@@ -109,8 +125,9 @@ class AppTest {
         record()
         see("The new build went out"); see("English")
         val s = disk().single()
-        assertTrue(s.words.size >= 9); assertTrue(File(root, s.audio!!).exists()); assertNull(s.missing)
+        assertTrue(s.words >= 9); assertTrue(File(root, s.audio!!).exists()); assertNull(s.missing)
         ui.onNodeWithContentDescription("Copy").performClick(); ui.onNodeWithContentDescription("Copied").assertIsDisplayed()
+        test.runOnMainSync { assertEquals(model.session!!.text, app.getSystemService(ClipboardManager::class.java).primaryClip!!.getItemAt(0).text) }
     }
     @Test fun recordingGoesOnBehindOtherAppsAndStopsFromTheNotification() {
         launch()
@@ -118,10 +135,12 @@ class AppTest {
         val shown = app.getSystemService(NotificationManager::class.java)
         until("notification") { shown.activeNotifications.any { it.notification.extras.getString("android.title") == "Recording" } }
         test.uiAutomation.performGlobalAction(android.accessibilityservice.AccessibilityService.GLOBAL_ACTION_HOME)
+        until("out of sight") { !model.visible }
+        assertTrue(model.guarded)
         val before = model.session!!.words.size
         until("words in the background") { model.session!!.words.size > before + 4 }
         shown.activeNotifications.first().notification.actions.first { it.title == "Stop" }.actionIntent.send()
-        until("stopped") { model.mode == Mode.Idle && disk().any { it.audio != null } }
+        until("stopped") { model.mode == Mode.Idle && disk().any { it.audio != null && !it.cut } }
         until("no notification") { shown.activeNotifications.isEmpty() }
     }
     @Test fun rotationKeepsTheRecording() {
@@ -142,14 +161,15 @@ class AppTest {
         see("The text is incomplete: 0:12")
         ui.onNodeWithText("Finish the text").performClick()
         see("The text is complete.")
-        until("saved") { disk().single().let { it.missing == null && it.words.size > 60 } }
+        until("saved") { disk().single().let { it.missing == null && it.words > 60 } }
     }
     @Test fun tapOnAWordPlaysFromThere() {
         launch()
         record(20)
         val text = ui.onNode(SemanticsMatcher("text") { n -> n.config.getOrNull(androidx.compose.ui.semantics.SemanticsProperties.Text)?.any { it.text.startsWith("The new build") } == true })
         text.performTouchInput { click(androidx.compose.ui.geometry.Offset(width * 0.5f, 20f)) }
-        until("playing") { model.player.playing && model.player.time > 0.4 }
+        until("playing") { model.player.playing }
+        assertTrue("${model.player.time}", model.player.time > 1) // At once, not after playing up to there.
         tap("Pause"); assertFalse(model.player.playing)
     }
 
@@ -175,7 +195,7 @@ class AppTest {
         ui.onNodeWithText("Groceries").performClick(); see("milk and bread"); assertEquals(1, model.screens.size)
     }
     private fun store(title: String, text: String) =
-        Transcripts(root).save(Session(kind = Kind.File, title = title, words = text.split(' ').mapIndexed { i, w -> Word(w, i * 0.5, i * 0.5 + 0.4) }))
+        Transcripts(root).save(Session(kind = Kind.File, title = title, words = Words(text.split(' ').mapIndexed { i, w -> Word(w, i * 0.5, i * 0.5 + 0.4) })))
     private fun reload() { test.runOnMainSync { app.model = AppModel(app, core, root) }; window!!.recreate(); until("loaded") { model.sessions.isNotEmpty() } }
 
     // ---- what goes wrong ----
@@ -187,7 +207,10 @@ class AppTest {
         tap("Record"); see("Microphone access is off."); ui.onNodeWithText("Open settings").assertHasClickAction()
         tap("Dismiss message")
         core.fail = Problem.Decode
-        test.runOnMainSync { model.open(Uri.parse("content://nobody/file.mp3")) }
+        act { open(lent("broken")) }
+        see("could not be read as audio"); assertTrue(disk().isEmpty())
+        act { open(lent("file")) }
+        until("read") { model.session?.words?.isNotEmpty() == true }
         see("could not be read as audio"); see("The new build") // The text so far is kept.
         until("saved") { disk().single().missing != null }
     }
@@ -198,14 +221,135 @@ class AppTest {
         launch()
         see("Its 1:05 of audio is safe."); ui.onNodeWithText("Transcribe").performClick()
         see("Recording recovered."); see("The new build")
-        until("saved") { disk().singleOrNull()?.let { it.missing == null && File(root, it.audio!!).exists() } == true }
-        assertFalse(dir.exists())
+        until("saved") { disk().singleOrNull()?.let { it.missing == null && !it.cut && it.audio == "Recordings/${dir.name}/audio.wav" } == true }
+        assertTrue(File(dir, "audio.wav").exists()) // It never moves.
     }
     @Test fun sharedFileWaitsForTheFirstLanguage() {
         launch(installed = false)
-        test.runOnMainSync { model.open(Uri.parse("content://nobody/voice.ogg")) }
-        see("Then this file is transcribed."); tap("Download 35.8 MB")
+        act { open(lent("once")) }
+        see("Then this file is transcribed.")
+        until("copied") { disk().any { it.audio != null } } // Before the download: it is not lent for ever.
+        tap("Download 35.8 MB")
         see("The new build"); until("done") { model.mode == Mode.Idle }
         assertEquals("voice.ogg", model.session?.title)
+        assertEquals("file", core.read!!.scheme)
+        act { player.play(0.0) }; until("playing the copy") { model.player.time >= 0 }
+    }
+
+    // ---- nothing is lost, nothing gets stuck ----
+    @Test fun endedProcessLeavesNothingBehind() {
+        core = FakeCore(root)
+        val shelf = Transcripts(root)
+        fun sound(id: UUID, folder: String = "Recordings") = "$folder/$id/audio".let { if (folder == "Files") it else "$it.wav" }.also { core.wav(File(root, it), 10.0) }
+        // Stopped, but the transcript was never written; ended while recording; deleted, and the undo still open; a copy nobody came to need.
+        val (bare, half, gone, spare) = List(4) { UUID.randomUUID() }
+        sound(bare)
+        shelf.save(Session(at = 1, kind = Kind.Dictation, audio = sound(half), words = Words(listOf(Word("Half", 0.0, 2.0))), cut = true))
+        Session(kind = Kind.Dictation, title = "Gone", audio = sound(gone)).let { shelf.save(it); shelf.trash(it) }
+        sound(spare, "Files")
+        File(root, "Transcripts/${UUID.randomUUID()}.part").writeText("{")
+        launch()
+        until("loaded") { model.loaded }
+        assertEquals(2, model.sessions.size)
+        assertEquals(8.0, model.sessions.last().missing!!, 0.1)
+        until("clean") { !File(root, "Recordings/$gone").exists() && !File(root, "Files/$spare").exists() && File(root, "Transcripts").list()!!.all { it.endsWith(".json") } }
+        repeat(2) { i ->
+            see("of audio is safe."); ui.onNodeWithText("Transcribe").performClick()
+            until("recovered $i") { model.mode == Mode.Idle && model.sessions.count { it.cut } == 1 - i }
+        }
+        until("saved") { disk().size == 2 && disk().none { it.cut || it.missing != null } }
+        assertEquals(setOf("Recordings/$bare/audio.wav", "Recordings/$half/audio.wav"), disk().map { it.audio }.toSet())
+    }
+    @Test fun failedStopKeepsSoundAndText() {
+        launch { stopFails = true }
+        tap("Record"); until("words") { (model.session?.words?.size ?: 0) >= 9 }; tap("Stop recording")
+        see("The end could not be written."); see("The new build"); see("The text is incomplete")
+        until("saved") { disk().single().let { it.missing != null && !it.cut && File(root, it.audio!!).exists() } }
+        ui.onNodeWithText("Finish the text").performClick(); see("The text is complete.")
+    }
+    @Test fun recordingThatEndsByItselfIsSaved() {
+        launch { limit = 3.0 }
+        tap("Record"); until("ended") { model.mode == Mode.Idle && model.session?.audio != null }
+        see("The new build"); until("saved") { disk().single().let { !it.cut && it.audio != null } }
+    }
+    @Test fun cancelAlwaysEnds() {
+        launch()
+        act { open(lent("stall")); press() }; assertEquals(Mode.File, model.mode) // In the same breath.
+        until("cancelled") { model.mode == Mode.Idle }
+        act { open(lent("stall")) }; tap("Cancel transcription")
+        until("cancelled", 1500) { model.mode == Mode.Idle }
+        until("nothing left") { File(root, "Files").list().isNullOrEmpty() && disk().isEmpty() }
+    }
+    @Test fun badFilesTouchNothingElse() {
+        launch()
+        act { open(lent("once", "")) }; until("first") { model.mode == Mode.Idle && disk().size == 1 }
+        act { open(lent("broken", "")) }; see("could not be read as audio")
+        assertTrue(File(root, disk().single().audio!!).exists())
+        Transcripts(root).purge(Session(kind = Kind.File, audio = "Files/"))
+        Transcripts(root).purge(Session(kind = Kind.File, audio = "Files/../Transcripts/audio"))
+        assertTrue(File(root, disk().single().audio!!).exists())
+    }
+    @Test fun tooLargeAFileIsReadButNotKept() {
+        launch()
+        test.runOnMainSync { app.model = AppModel(app, core, root, largest = 100_000) }; window!!.recreate(); until("loaded") { model.loaded }
+        act { open(lent("endless")) }
+        until("read") { model.mode == Mode.Idle && disk().any { !it.cut } }
+        assertNull(disk().single().audio); assertTrue(disk().single().words > 60)
+        assertTrue(File(root, "Files").list().isNullOrEmpty())
+    }
+    @Test fun oldNotificationCannotEndTheNextRecording() {
+        launch()
+        val shown = app.getSystemService(NotificationManager::class.java)
+        fun stop() = shown.activeNotifications.firstNotNullOf { n -> n.notification.actions?.firstOrNull { it.title == "Stop" } }.actionIntent
+        act { record() }; until("live") { model.mode == Mode.Live && shown.activeNotifications.any { it.notification.actions?.any { a -> a.title == "Stop" } == true } }
+        val old = stop()
+        old.send(); until("stopped") { model.mode == Mode.Idle }
+        act { record() }; until("live") { model.mode == Mode.Live }
+        old.send(); Thread.sleep(1000)
+        assertEquals(Mode.Live, model.mode)
+    }
+    @Test fun leavingWithoutTheServiceSavesTheRecording() {
+        launch()
+        tap("Record"); until("words") { model.guarded && (model.session?.words?.size ?: 0) >= 4 }
+        app.stopService(Intent(app, RecordingService::class.java)); until("unguarded") { !model.guarded }
+        assertEquals(Mode.Live, model.mode)
+        test.uiAutomation.performGlobalAction(android.accessibilityservice.AccessibilityService.GLOBAL_ACTION_HOME)
+        until("saved") { model.mode == Mode.Idle && disk().any { it.audio != null && !it.cut } }
+        assertTrue(model.notice!!.text.startsWith("The recording was stopped and saved"))
+    }
+    @Test fun deletedStaysDeletedAfterARestart() {
+        launch(); record()
+        val sound = File(root, disk().single().audio!!)
+        act { delete(session!!) }; see("deleted."); assertTrue(disk().isEmpty()); assertTrue(sound.exists())
+        ui.onNodeWithText("Undo").performClick(); until("back") { disk().size == 1 }; assertTrue(sound.exists())
+        act { delete(session!!) }; until("gone") { disk().isEmpty() }
+        restart()
+        assertTrue(model.sessions.isEmpty()); until("no sound") { !sound.exists() }
+    }
+    @Test fun unwrittenTranscriptsAreSaidAndTriedAgain() {
+        launch(); store("Meeting", "the release"); restart()
+        val folder = File(root, "Transcripts").apply { setWritable(false) }
+        try {
+            act { rename(sessions[0].id, "Release") }; see("could not be saved")
+            assertEquals("Meeting", disk().single().title)
+        } finally { folder.setWritable(true) }
+        ui.onNodeWithText("Try again").performClick(); until("saved") { disk().single().title == "Release" && model.unsaved.isEmpty() }
+    }
+    @Test fun veryLongTextCanBeSharedButNotCopied() {
+        launch(); store("Long", "word ".repeat(150_000).trim()); restart()
+        act { show(sessions[0]) }
+        tap("Copy"); see("too long to copy")
+        act { share(session!!) }
+        val file = File(app.cacheDir, "Shared")
+        until("file") { file.listFiles().orEmpty().any { it.length() == 749_999L } }
+        until("share sheet") { !model.visible || test.uiAutomation.rootInActiveWindow?.packageName != app.packageName }
+        test.uiAutomation.performGlobalAction(android.accessibilityservice.AccessibilityService.GLOBAL_ACTION_BACK)
+    }
+    @Test fun growingTextKeepsItsParagraphs() {
+        val all = List(1000) { i -> if (i % 230 == 229) Word("\n\n", i * 1.0, i * 1.0, true) else Word(if (i % 9 == 8) "end." else "word", i * 1.0, i + 0.5) }
+        val growing = Blocks()
+        var words = Words()
+        for (part in all.chunked(7)) { words += part; assertEquals(blocks(words, "en"), growing.of(words, "en")) }
+        assertEquals(blocks(all.take(500), "en"), growing.of(Words(all.take(500)), "en")) // After a Replace.
     }
 }

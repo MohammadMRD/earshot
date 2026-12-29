@@ -67,7 +67,7 @@ internal class DiskRecording(
 ) : Recording, Sound.Listener {
     override val id: UUID = UUID.randomUUID()
     private val dir = File(folder, id.toString())
-    /** There until stop() has finished. */
+    /** There until the header of the finished file is right. */
     private val marker = File(dir, "open")
     val track: Track
     // Queue every transcript edit, but at most one unread meter and preview each.
@@ -239,11 +239,14 @@ internal class DiskRecording(
         stopping.start()
     }
     companion object {
-        /** Recordings of this process. Any other with a marker was left by a killed one. */
+        /** Recordings being made. Any other with a marker was cut short, and its header may be wrong. */
         private val active = HashSet<String>()
         fun unfinished(store: Store): List<File> = (store.recordings.listFiles() ?: emptyArray()).mapNotNull { dir ->
-            if (synchronized(active) { dir.name in active } || !File(dir, "open").exists()) return@mapNotNull null
-            File(dir, "audio.wav").takeIf { try { Track.repair(it) } catch (_: IOException) { false } }
+            if (synchronized(active) { dir.name in active }) return@mapNotNull null
+            val open = File(dir, "open")
+            File(dir, "audio.wav").takeIf {
+                if (open.exists()) try { Track.repair(it) && (open.delete() || true) } catch (_: IOException) { false } else it.length() > Track.HEADER
+            }
         }
     }
 }
