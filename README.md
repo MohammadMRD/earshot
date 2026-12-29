@@ -1,7 +1,7 @@
 <p align="center"><img src="docs/images/hero.png" alt="Earshot: speech to text that stays with you. A Mac window with a call transcript and a phone recording live."></p>
 
 <p align="center">
-  <a href="https://mohammadmrd.github.io/earshot/"><b>Open the web app</b></a> ·
+  <a href="https://mohammadmrd.github.io/earshot/"><b>Open demo</b></a> ·
   <a href="https://github.com/MohammadMRD/earshot/releases"><b>Download for Mac</b></a> ·
   <a href="docs/languages.md">Languages</a> ·
   <a href="docs/architecture.md">How it works</a>
@@ -27,7 +27,7 @@ Earshot turns speech into text on your own device. Download a language once, 30 
 
 ## Earshot for the web
 
-**[mohammadmrd.github.io/earshot](https://mohammadmrd.github.io/earshot/)**
+**[Open demo →](https://mohammadmrd.github.io/earshot/)**
 
 Open it, download a language, and install it from the browser menu if you like. From then on it starts and works offline.
 
