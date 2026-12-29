@@ -1,15 +1,16 @@
 name: Android
 on:
   push:
-    branches: [android]
+    branches: [main, "android*"]
+    paths: [android/**, mac/vendor/**, .github/workflows/android.yml]
 permissions:
   contents: read
+concurrency:
+  group: android-${{ github.ref }}
+  cancel-in-progress: true
 jobs:
-  probe:
+  build:
     runs-on: ubuntu-latest
     steps:
-      - run: |
-          M=https://dl.google.com/dl/android/maven2
-          ver() { curl -fsSL "$M/$1/maven-metadata.xml" | grep -oP '(?<=<version>)[^<]+' | grep -viE 'alpha|beta|rc|dev' | sort -V | tail -1; }
-          for a in com/android/tools/build/gradle androidx/compose/compose-bom androidx/activity/activity-compose androidx/lifecycle/lifecycle-runtime-compose androidx/core/core-ktx androidx/datastore/datastore-preferences androidx/navigation3/navigation3-ui androidx/test/runner androidx/compose/material3/material3 androidx/graphics/graphics-shapes; do echo "VER $a $(ver $a)"; done
-          echo "NDK $(ls $ANDROID_HOME/ndk | tr '\n' ' ')"; echo "PLATFORMS $(ls $ANDROID_HOME/platforms | tr '\n' ' ')"; echo "TOOLS $(ls $ANDROID_HOME/build-tools | tr '\n' ' ')"; rustc --version; java -version 2>&1 | head -1; env | grep JAVA_HOME; ls -l /dev/kvm
+      - uses: actions/checkout@v7
+      - run: ls android
