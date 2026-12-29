@@ -1,0 +1,22 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' 'wasm-unsafe-eval' blob:; worker-src 'self' blob:; connect-src 'self' blob: https://huggingface.co https://*.huggingface.co https://*.hf.co; media-src blob:; img-src 'self' data: blob:; style-src 'self'; object-src 'none'; base-uri 'none'; form-action 'none'">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Earshot: offline speech to text</title>
+<meta name="description" content="Speech to text that runs on your device, with no connection.">
+<meta name="color-scheme" content="light dark">
+<meta name="theme-color" content="#eff4f2" media="(prefers-color-scheme: light)">
+<meta name="theme-color" content="#071614" media="(prefers-color-scheme: dark)">
+<meta name="apple-mobile-web-app-title" content="Earshot">
+<link rel="manifest" href="./manifest.webmanifest">
+<link rel="icon" type="image/png" href="./icons/icon-192.png">
+<link rel="apple-touch-icon" href="./icons/apple-touch-icon.png">
+</head>
+<body>
+<div id="root"></div>
+<noscript>Earshot needs JavaScript to run speech recognition on your device.</noscript>
+<script type="module" src="/src/main.tsx"></script>
+</body>
+</html>

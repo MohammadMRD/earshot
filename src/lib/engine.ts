@@ -1,0 +1,52 @@
+// engine.js, its workers and the wasm files are static files next to index.html, not bundled:
+// they load each other by relative URL.
+export type Pack = { file: string; name: string; langs: string[]; bytes: number; installed: boolean };
+export type Word = { text: string; start: number; join?: boolean };
+export type EngineEvent =
+  | { type: "partial"; open?: Word[]; tail?: Word[] }
+  | { type: "commit" | "replace"; words: Word[] }
+  | { type: "reset" }
+  | { type: "lang"; lang: string; p: number | null }
+  | { type: "missing-pack"; lang: string; file: string }
+  | { type: "level"; rms: number }
+  | { type: "progress"; done: number }
+  | { type: "error"; message: string };
+type Choice = { file?: string; lang: string; onEvent(e: EngineEvent): void };
+export type LiveSession = { stop(): Promise<{ wav: Blob }> };
+export type Engine = {
+  registerServiceWorker(): Promise<unknown>;
+  listPacks(): Promise<Pack[]>;
+  langName(code: string): string;
+  suggestPack(): string;
+  installPack(file: string, o: { onProgress(done: number, total?: number): void; signal: AbortSignal }): Promise<void>;
+  removePack(file: string): Promise<void>;
+  storageInfo(): Promise<{ usage: number; quota: number; persisted: boolean }>;
+  requestPersistence(): Promise<boolean>;
+  init(): Promise<unknown>;
+  startLive(o: Choice): Promise<LiveSession>;
+  transcribeFile(f: Blob, o: Choice & { signal: AbortSignal }): Promise<{ lang?: string }>;
+};
+
+export let engine: Engine;
+export async function loadEngine() {
+  engine = await import(/* @vite-ignore */ new URL("engine.js", document.baseURI).href);
+}
+
+// ---- language tags ----
+const TAGS: Record<string, string> = { "ku-Sorani": "ckb", "ku-Kurmanji": "kmr", "no-Bokmål": "nb", "no-Nynorsk": "nn", sr_latn: "sr-Latn", "uz-Latin-Russian": "uz-Latn" };
+export function htmlLang(code: string) {
+  if (TAGS[code]) return TAGS[code];
+  try { return Intl.getCanonicalLocales(code)[0]; } catch { return code.split(/[-_]/)[0]; }
+}
+export const dirOf = (code: string | null) => !code ? "auto" : /^(ar|fa|he|ur|ckb)\b/.test(htmlLang(code)) ? "rtl" : "ltr";
+
+/** Each language once: "العربية" stands for its dialects. */
+export function nativeNames(p: Pack) {
+  const seen = new Map<string, string>();
+  for (const c of p.langs) {
+    const n = engine.langName(c).replace(/\s*\(.*\)$/, "");
+    if (!seen.has(n)) seen.set(n, c);
+  }
+  return [...seen].map(([name, code]) => ({ name, code }));
+}
+export const mb = (n: number) => `${(n / 1e6).toFixed(n < 1e8 ? 1 : 0)} MB`;
