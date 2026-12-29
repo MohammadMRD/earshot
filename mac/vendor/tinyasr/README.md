@@ -1,0 +1,1 @@
+Unmodified source of [dkaraush/tinyasr](https://github.com/dkaraush/tinyasr) at commit 8bdecc4d2bdd3eb53f3c7961372f8b102ea86dd0: the library only, without its models, web demo and training code. GPL-3.0-or-later, see LICENSE and LICENSE-EXCEPTION.md.

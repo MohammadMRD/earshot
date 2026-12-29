@@ -1,0 +1,661 @@
+import AVFoundation
+import CoreAudio
+import Foundation
+@testable import EarshotCore
+
+struct Failure: Error, CustomStringConvertible {
+    let description: String
+    init(_ s: String) { description = s }
+}
+func require(_ value: Bool, _ why: String) throws { if !value { throw Failure(why) } }
+let cwd = URL(fileURLWithPath: FileManager.default.currentDirectoryPath)
+func local(_ path: String) -> URL { cwd.appendingPathComponent(path).standardizedFileURL }
+let env = ProcessInfo.processInfo.environment
+let clip = URL(fileURLWithPath: env["EARSHOT_CLIP"] ?? local("Tests/fixtures/persian-english.wav").path)
+let english = URL(fileURLWithPath: env["EARSHOT_EN_CLIP"] ?? local("../web/.cache/voice.wav").path)
+let fm = FileManager.default
+final class Box<T>: @unchecked Sendable {
+    private let lock = NSLock()
+    private var value: T
+    init(_ value: T) { self.value = value }
+    func update<R>(_ body: (inout T) -> R) -> R { lock.withLock { body(&value) } }
+    var get: T { update { $0 } }
+}
+final class Log: @unchecked Sendable {
+    let words = Box([Speaker: [Word]]()), starts = Box(0), resets = Box(0), warnings = Box([String]()), behind = Box(0.0)
+    func emit(_ e: CoreEvent) {
+        switch e {
+        case .started: starts.update { $0 += 1 }
+        case .replace(let s, let w): words.update { $0[s] = w }
+        case .reset(let s): words.update { $0[s] = [] }; resets.update { $0 += 1 }
+        case .warning(let text): warnings.update { $0.append(text) }
+        case .behind(let s): behind.update { $0 = s }
+        case .commit(let s, let w): words.update { $0[s, default: []].append(contentsOf: w) }
+        default: break
+        }
+    }
+    func text(_ s: Speaker) -> String { words.get[s, default: []].map(\.text).joined(separator: " ") }
+}
+
+func fileTest(_ core: LiveCore, lang: String, url: URL) async throws {
+    let log = Log()
+    let actual = try await core.transcribe(url, lang: lang) { log.emit($0) }
+    let text = log.text(.me)
+    print("FILE", lang, "=>", actual, text)
+    if lang == "en" {
+        try require(text.range(of: "hello.*world.*speech.*today", options: [.regularExpression, .caseInsensitive]) != nil, "English recognition")
+    } else {
+        try require(actual == "fa" && text.unicodeScalars.filter { (0x0600...0x06ff).contains($0.value) }.count > 20, "Persian recognition")
+    }
+}
+
+func testTurns() throws {
+    func w(_ t: String, _ a: Double, _ b: Double) -> Word { Word(text: t, start: a, end: b) }
+    let me = [w("I", 0, 0.1), w("think", 0.2, 0.5), w("we", 0.6, 0.8), w("should", 1.1, 1.4), w("go.", 1.5, 1.8), w("Now", 4, 4.2), w("then", 4.3, 4.5)]
+    let others = [w("Yeah.", 0.7, 1.0), w("Good.", 2.5, 2.9), w("Bye", 6, 6.2)]
+    let all = turns(me: me, others: others)
+    try require(all.map { $0.words.map(\.text).joined(separator: " ") } == ["I think we should go.", "Yeah. Good.", "Now then", "Bye"], "A yeah split the sentence: \(all)")
+    // However the two lists grow, words already shown keep their order.
+    var seed: UInt64 = 7
+    func random(_ n: Int) -> Int { seed = seed &* 6364136223846793005 &+ 1442695040888963407; return Int((seed >> 33) % UInt64(n)) }
+    func talk(_ tag: String) -> [Word] {
+        var t = 0.0
+        return (0..<120).map { i in t += Double(random(12)) / 10; let a = t; t += 0.1 + Double(random(5)) / 10; return w(tag + String(i) + (random(6) == 0 ? "." : ""), a, t) }
+    }
+    for _ in 0..<200 {
+        let a = talk("a"), b = talk("b")
+        var i = 0, j = 0, shown = [Word]()
+        while i < a.count || j < b.count {
+            i = min(a.count, i + random(9)); j = min(b.count, j + random(9))
+            let now = turns(me: Array(a.prefix(i)), others: Array(b.prefix(j))).flatMap(\.words), old = Set(shown)
+            try require(now.count == i + j && now.filter(old.contains) == shown, "Appended words reordered earlier ones")
+            shown = now
+        }
+    }
+    try require(turns(me: [], others: []).isEmpty, "Empty turns")
+    print("PASS turns: a yeah does not split a sentence, 200 random conversations keep their order while growing")
+}
+
+func downloads(_ root: URL) async throws {
+    let resources = root.appendingPathComponent("http")
+    try fm.createDirectory(at: resources, withIntermediateDirectories: true)
+    let server = Process(), portFile = resources.appendingPathComponent("port")
+    server.executableURL = URL(fileURLWithPath: "/usr/bin/python3")
+    server.arguments = [local("Tests/pack-server.py").path, portFile.path]
+    try server.run()
+    defer { server.terminate(); server.waitUntilExit() }
+    for _ in 0..<100 where !fm.fileExists(atPath: portFile.path) { try await Task.sleep(nanoseconds: 20_000_000) }
+    let port = try String(contentsOf: portFile, encoding: .utf8)
+    let models: [[String: Any]] = ["bad","slow","long"].map { ["name": $0, "file": $0 + ".tzf", "langs": ["en"], "bytes": $0 == "slow" ? 8388608 : 7, "sha256": String(repeating: "0", count: 64)] }
+    try JSONSerialization.data(withJSONObject: ["base":"http://127.0.0.1:" + port, "models": models]).write(to: resources.appendingPathComponent("packs.json"))
+    let core = LiveCore(root: resources, resources: resources)
+    for file in ["bad.tzf", "long.tzf"] {
+        do { try await core.install(file) { _,_ in }; throw Failure("Accepted " + file) } catch CoreError.integrity {}
+    }
+    do { try await core.install("gone.tzf") { _,_ in }; throw Failure("Unknown pack") } catch CoreError.noPack {}
+    let received = Box(0)
+    let download = Task { try await core.install("slow.tzf") { n,_ in received.update { $0 = n } } }
+    for _ in 0..<100 where received.get == 0 { try await Task.sleep(nanoseconds: 20_000_000) }
+    download.cancel()
+    do { try await download.value; throw Failure("Published cancelled download") } catch CoreError.aborted {}
+    let returned = Box(0), many = 1500
+    for i in 0..<many {
+        let t = Task { _ = try? await core.install("slow.tzf") { _, _ in }; returned.update { $0 += 1 } }
+        if i % 2 == 1 { usleep(UInt32(i % 300)) }
+        t.cancel()
+    }
+    for _ in 0..<250 where returned.get < many { try await Task.sleep(nanoseconds: 20_000_000) }
+    try require(returned.get == many, "\(many - returned.get) of \(many) cancelled downloads hang")
+    let left = try fm.contentsOfDirectory(atPath: core.store.folder.path)
+    try require(received.get > 0 && left.isEmpty, "Download left something behind: \(left)")
+    server.terminate(); server.waitUntilExit()
+    do { try await core.install("bad.tzf") { _,_ in }; throw Failure("Installed offline") } catch CoreError.offline {}
+    print("PASS downloads: damaged, oversized, offline, cancelled after", received.get, "bytes, 1500 times cancelled at once; nothing left behind")
+}
+
+func tone(_ hz: Double, _ rate: Double, from: Int, count: Int) -> [Float] { (0..<count).map { Float(0.5 * sin(2 * .pi * hz * Double(from + $0) / rate)) } }
+
+/// Hours of blocks on a fake clock. Real crystals are off by up to 100 ppm; 1500 ppm over 12 minutes drifts as far as
+/// 100 ppm over 3 hours.
+func drift(_ store: Store) throws {
+    let origin = 100.0, seconds = 720.0
+    let journal = try Journal(store, call: true, origin: origin), result = Box([Speaker: String]())
+    defer { try? fm.removeItem(at: journal.dir) }
+    var errors = [Error?](repeating: nil, count: 2)
+    errors.withUnsafeMutableBufferPointer { errors in
+        nonisolated(unsafe) let errors = errors
+        DispatchQueue.concurrentPerform(iterations: 2) { lane in
+            let side = Speaker.allCases[lane], track = journal.tracks[side]!, nominal = [48000.0, 44100.0][lane]
+            let real = nominal * (lane == 0 ? 1.0015 : 0.9985), n = 512
+            // A 1 kHz tone in real time, timestamps with half a millisecond of jitter.
+            for k in 0..<Int(seconds * real) / n {
+                let x = tone(1000, real, from: k * n, count: n)
+                track.append(x, rate: nominal, at: origin + Double(k * n) / real + 0.0005 * sin(Double(k) * 1.7))
+            }
+            do {
+                let end = track.state.count, skew = Double(end) - seconds * 16000
+                try require(abs(skew) < 600, "\(side) ended \(skew) frames off")
+                // Clicks and holes would break the tone: every short window must keep its energy, and its phase to the common clock.
+                var worst = 0.0, quietest = 1.0
+                for at in stride(from: 32000, to: end - 1600, by: 80000) {
+                    let y = try track.read(from: at, count: 1600)
+                    var re = 0.0, im = 0.0, e = 0.0
+                    for (i, v) in y.enumerated() { let a = 2 * .pi * 1000 * Double(at + i) / 16000; re += Double(v) * sin(a); im += Double(v) * cos(a); e += Double(v * v) }
+                    worst = max(worst, abs(atan2(im, re)) / (2 * .pi)); quietest = min(quietest, (re * re + im * im).squareRoot() / 800 / 0.5)
+                    try require(abs((e / 1600).squareRoot() - 0.3535) < 0.01, "\(side) lost sound at \(at / 16000) s")
+                }
+                try require(worst < 0.35 && quietest > 0.97, "\(side) off by \(worst) ms, tone \(quietest)")
+                result.update { $0[side] = String(format: "%.2f ms", worst) }
+            } catch { errors[lane] = error }
+        }
+    }
+    for e in errors { if let e { throw e } }
+    print("PASS drift: 1500 ppm clocks with jitter for 12 minutes (as 100 ppm for 3 hours), largest error", result.get.map { "\($0) \($1)" }.sorted().joined(separator: ", "))
+}
+
+func gaps(_ store: Store) throws {
+    let journal = try Journal(store, call: true, origin: 100)
+    defer { try? fm.removeItem(at: journal.dir) }
+    let me = journal.tracks[.me]!, other = journal.tracks[.others]!
+    // Ten hours, a sound each minute; one side changes from 48 to 44.1 to 16 kHz (Bluetooth) and is padded while away.
+    for minute in 0...600 {
+        let at = Double(minute * 60), rate = [48000.0, 44100, 16000][minute / 201]
+        me.append(tone(500, 48000, from: 0, count: 4800), rate: 48000, at: 100 + at)
+        if minute % 7 == 0 { other.pad(to: Int((at - 1) * 16000)) }
+        other.append(tone(500, rate, from: 0, count: Int(rate / 10)), rate: rate, at: 100 + at)
+    }
+    for minute in [0, 200, 201, 402, 600] {
+        for t in [me, other] {
+            let f = minute * 60 * 16000, x = try t.read(from: f, count: 1500), loud = x.map { $0 * $0 }.reduce(0, +) / 1500
+            try require(abs(loud.squareRoot() - 0.3535) < 0.02, "\(t.side) sound missing at minute \(minute): \(loud.squareRoot())")
+            if minute < 600 { try require(try t.read(from: f + 2000, count: 16000).allSatisfy { $0 == 0 }, "Gap is not silent") }
+        }
+    }
+    print("PASS gaps: 10-hour timeline over 48, 44.1 and 16 kHz, silence filled in, one", Track.length(me.url) * 2 / 1_000_000, "MB file")
+}
+
+func child(_ args: [String]) throws -> Process {
+    let p = Process(); p.executableURL = Bundle.main.executableURL; p.arguments = args; try p.run(); return p
+}
+/// Records in another process and kills it outright.
+func crash(_ core: LiveCore) async throws {
+    let mark = core.store.root.appendingPathComponent("recorded"), p = try child(["crash", core.store.root.path, mark.path])
+    for _ in 0..<500 where !fm.fileExists(atPath: mark.path) && p.isRunning { try await Task.sleep(nanoseconds: 20_000_000) }
+    let dir = try String(contentsOf: mark, encoding: .utf8)
+    func found() async -> RecordingFiles? { await core.unfinished().first { $0.me.path.contains(dir) } }
+    let early = await found()
+    try require(early == nil, "A running recording was offered as unfinished")
+    kill(p.processIdentifier, SIGKILL); p.waitUntilExit()
+    guard let files = await found(), let others = files.others else { throw Failure("The killed recording was not found") }
+    let log = Log()
+    _ = try await core.transcribe(others, lang: "en") { log.emit($0) }
+    try require(log.text(.me).lowercased().contains("speech"), "Killed recording transcribes to: " + log.text(.me))
+    try require(try AVAudioPlayer(contentsOf: files.me).duration > 5, "Killed recording does not play")
+    print("PASS crash: killed with SIGKILL while recording,", files.duration, "s found, playable and transcribed")
+}
+func crashing(_ root: URL, _ mark: URL) async throws {
+    let core = LiveCore(root: root, resources: local("build/Earshot.app/Contents/Resources")), now = Box(100.0)
+    let rec = try DiskRecording(pool: core.pool, sides: Speaker.allCases, lang: "en", clock: { now.get }) { _ in }
+    let x = try pcm(english)
+    for side in Speaker.allCases { let t = rec.journal.tracks[side]!; t.writer.sync { t.append(x, rate: 16000, at: 100) } }
+    try rec.id.uuidString.write(to: mark, atomically: true, encoding: .utf8)
+    try await Task.sleep(nanoseconds: 60_000_000_000)
+}
+/// A file size limit stands in for a full disk.
+func full(_ root: URL) throws {
+    signal(SIGXFSZ, SIG_IGN)
+    let journal = try Journal(Store(root: root, resources: root), call: false, origin: 0), t = journal.tracks[.me]!
+    defer { try? fm.removeItem(at: journal.dir) }
+    let faults = Box([Bool]()); t.onFault = { _, e in faults.update { $0.append(e != nil) } }
+    var limit = rlimit(rlim_cur: 100_000, rlim_max: rlim_t(Int64.max))
+    setrlimit(RLIMIT_FSIZE, &limit)
+    func add(_ k: Int) { t.append(tone(500, 16000, from: 0, count: 1600), rate: 16000, at: Double(k) / 10) }
+    for k in 0..<60 { add(k) }
+    let stuck = t.state
+    try require(stuck.error != nil && stuck.count >= 40000, "A failed write went unnoticed")
+    limit.rlim_cur = rlim_t(Int64.max); setrlimit(RLIMIT_FSIZE, &limit)
+    for k in 60..<80 { add(k) }
+    let kept = try t.read(from: 20000, count: 160), gap = try t.read(from: 80000, count: 160), after = try t.read(from: 100000, count: 160)
+    try require(faults.get == [true, false], "Reported \(faults.get)")
+    try require(t.state.error == nil && kept.contains { $0 != 0 } && gap.allSatisfy { $0 == 0 } && after.contains { $0 != 0 }, "Did not go on after the disk had room")
+    print("PASS full disk: failure seen, recording goes on at the right time once there is room")
+}
+
+/// Sessions are renewed in long recordings: nothing lost or doubled, times go on.
+func segments(_ core: LiveCore) throws {
+    let x = try pcm(english) + [Float](repeating: 0, count: 16000), log = Log()
+    let d = try LiveDecoder(core.pool, "en", .me, segment: 8 * 16000) { log.emit($0) }
+    for _ in 0..<5 { for i in stride(from: 0, to: x.count, by: 1600) { try d.push(Array(x[i..<min(x.count, i + 1600)])) } }
+    try d.finish()
+    let words = log.words.get[.me]!.filter { $0.text != "\n" && $0.text != "\n\n" }, n = words.filter { $0.text.lowercased().hasPrefix("speech") }.count
+    try require(n == 5 && zip(words, words.dropFirst()).allSatisfy { $0.start <= $1.start } && words.last!.end > Double(4 * x.count) / 16000, "Renewed sessions: " + log.text(.me))
+    print("PASS long recording: sessions renewed in pauses,", words.count, "words in order")
+}
+/// Persian after 70 s of quiet, with English assumed at first.
+func lateSpeech(_ core: LiveCore) throws {
+    core.store.save("language", "en")
+    let log = Log(), said = Box(""), d = try LiveDecoder(core.pool, "auto", .others) { e in
+        log.emit(e); if case .language(_, let l, _) = e { said.update { $0 = l } }
+    }
+    let quiet = [Float](repeating: 0, count: 4096)
+    for _ in 0..<(70 * 16000 / 4096) { try d.push(quiet) }
+    let x = try pcm(clip)
+    for i in stride(from: 0, to: x.count, by: 4096) { try d.push(Array(x[i..<min(x.count, i + 4096)])) }
+    try d.finish()
+    try require(said.get == "fa" && log.resets.get == 1 && (log.words.get[.others]!.first?.start ?? 0) > 69, "Late speech: \(said.get), resets \(log.resets.get), " + log.text(.others))
+    var sparse = (0..<62 * 16000).map { _ in Float.random(in: -0.001...0.001) }
+    for i in 0..<12000 { sparse[32000 + i] += x[45000 + i] }
+    func cost(_ lang: String) throws -> Double {
+        let d = try LiveDecoder(core.pool, lang, .me) { _ in }, before = usage().0
+        for i in stride(from: 0, to: sparse.count, by: 4096) { try d.push(Array(sparse[i..<min(sparse.count, i + 4096)])) }
+        return usage().0 - before
+    }
+    let plainCost = try cost("fa"), autoCost = try cost("auto")
+    try require(autoCost < plainCost + 1.5, "Detection on sparse speech costs \(autoCost - plainCost) s of CPU")
+    print(String(format: "PASS sparse speech: 62 s cost %.1f s of CPU, with detection %.1f s", plainCost, autoCost))
+    print("PASS auto-detect live: Persian first heard after 70 s, replayed from", log.words.get[.others]!.first!.start, "s")
+}
+/// Recognition fails once and recovers; fails for good on the other side and the audio is still delivered.
+func failing(_ core: LiveCore) async throws {
+    let log = Log(), failed = Box(false), now = Box(100.0), x = try pcm(english)
+    let rec = try DiskRecording(pool: core.pool, sides: Speaker.allCases, lang: "en", read: { t, at, n in
+        if t.side == .others, at > 30000 { throw CoreError.engine("test") }
+        if t.side == .me, at > 50000, failed.update({ defer { $0 = true }; return !$0 }) { throw CoreError.engine("test") }
+        return try t.read(from: at, count: n)
+    }, clock: { now.get }) { log.emit($0) }
+    for side in Speaker.allCases { let t = rec.journal.tracks[side]!; t.writer.sync { t.append(x, rate: 16000, at: 100) } }
+    now.update { $0 = 106 }
+    let files = try await rec.stop()
+    try require(log.text(.me).lowercased().contains("speech") && log.resets.get == 2, "No recovery: \(log.resets.get) " + log.text(.me))
+    try require(files.duration == 6 && Track.length(files.others!) == 96000, "Audio lost with the engine")
+    print("PASS engine failure: restarted from disk; a lasting failure still delivers the audio")
+}
+
+func pcm(_ url: URL) throws -> [Float] {
+    let f = try AVAudioFile(forReading: url)
+    guard let b = AVAudioPCMBuffer(pcmFormat: f.processingFormat, frameCapacity: AVAudioFrameCount(f.length)) else { throw Failure("PCM format") }
+    try f.read(into: b)
+    return Array(UnsafeBufferPointer(start: b.floatChannelData![0], count: Int(b.frameLength)))
+}
+
+func simulated(_ core: LiveCore) async throws {
+    let now = Box(100.0), log = Log()
+    let rec = try DiskRecording(pool: core.pool, sides: Speaker.allCases, lang: "en", clock: { now.get }) { log.emit($0) }
+    let x = try pcm(english)
+    let me = rec.journal.tracks[.me]!, other = rec.journal.tracks[.others]!
+    for i in stride(from: 0, to: x.count, by: 1024) {
+        let a = Array(x[i..<min(x.count, i + 1024)]), time = 100 + Double(i) / 16000
+        me.writer.sync { me.append(a, rate: 16000, at: time) }
+        if i == 0 { try require(log.starts.get == 0, "Started with microphone alone") }
+        let factor = i < x.count / 2 ? 3 : 2
+        let up = a.flatMap { [Float](repeating: $0, count: factor) }
+        other.writer.sync { other.append(up, rate: Double(16000 * factor), at: time + 0.02) }
+    }
+    now.update { $0 = 100 + Double(x.count) / 16000 + 0.02 }
+    async let a = rec.stop(), b = rec.stop()
+    let files = try await (a,b)
+    try require(files.0 == files.1 && log.starts.get == 1, "Non-idempotent stop or startup")
+    let first = try other.read(from: 0, count: 320)
+    try require(first.allSatisfy { $0 == 0 } && me.state.count == other.state.count, "Two-track alignment")
+    for s in Speaker.allCases { try require(log.text(s).lowercased().contains("speech"), "Live transcript for \(s): \(log.text(s))") }
+    try require(!fm.fileExists(atPath: rec.journal.marker.path), "Finished recording still marked open")
+    print("PASS simultaneous speakers, injected 48→32 kHz device change, disk backlog drained,", files.0.duration, "seconds")
+}
+
+/// A few seconds of dictation in Persian while an English call is being recorded, both at real speed.
+func dictation(_ core: LiveCore) async throws {
+    let clock: @Sendable () -> Double = { ProcessInfo.processInfo.systemUptime }
+    let voice = try pcm(english), voiceLoop = voice + voice, persian = Array(try pcm(clip)[38000..<110000])
+    /// Blocks of 10 ms at the moment they would arrive.
+    @Sendable func play(_ x: [Float], _ tracks: [Track]) async throws {
+        let start = clock()
+        for i in stride(from: 0, to: x.count, by: 160) {
+            let left = start + Double(i) / 16000 - clock()
+            if left > 0 { try await Task.sleep(nanoseconds: UInt64(left * 1e9)) }
+            for t in tracks { let block = Array(x[i..<min(x.count, i + 160)]); t.writer.async { t.append(block, rate: 16000, at: start + Double(i) / 16000) } }
+        }
+    }
+    let callLog = Log(), call = try DiskRecording(pool: core.pool, sides: Speaker.allCases, lang: "en", clock: clock) { callLog.emit($0) }
+    let playing = Task { try await play(voiceLoop, Array(call.journal.tracks.values)) }
+    var report = [String]()
+    for (name, lang) in [("first use", "fa"), ("again", "fa"), ("auto", "auto")] {
+        let log = Log(), began = Box(0.0), t0 = clock()
+        let rec = try DiskRecording(pool: core.pool, sides: [.me], lang: lang, clock: clock) { e in
+            if case .started = e { began.update { $0 = clock() - t0 } }
+            log.emit(e)
+        }
+        try await play(name == "again" ? persian : Array(persian.prefix(48000)), [rec.journal.tracks[.me]!])
+        let t1 = clock(), files = try await rec.stop(), took = clock() - t1
+        report.append(String(format: "%@: started %.0f ms, stop %.0f ms", name, began.get * 1000, took * 1000))
+        let letters = log.text(.me).unicodeScalars.filter { (0x0600...0x06ff).contains($0.value) }.count
+        try require(letters > (name == "again" ? 25 : 8), "Dictation \(name): " + log.text(.me))
+        try require(began.get < 0.3 && took < 1.5, "Too slow. " + report.last!)
+        try fm.removeItem(at: files.me.deletingLastPathComponent())
+        let left = await core.unfinished()
+        try require(left.isEmpty, "A deleted dictation is offered as unfinished")
+    }
+    try await playing.value
+    let files = try await call.stop()
+    // The call's own files must hold exactly what was played, without a gap.
+    for t in call.journal.tracks.values {
+        let y = try t.read(from: 0, count: Track.length(t.url))
+        var best = Double.infinity, shift = 0
+        for s in 0..<4000 where s + voiceLoop.count - 400 <= y.count {
+            var e = 0.0
+            for i in stride(from: 8000, to: 40000, by: 37) { let d = Double(y[i + s] - voiceLoop[i]); e += d * d }
+            if e < best { best = e; shift = s }
+        }
+        var e = 0.0, p = 0.0
+        for i in 400..<(voiceLoop.count - 400) { let d = Double(y[i + shift] - voiceLoop[i]); e += d * d; p += Double(voiceLoop[i] * voiceLoop[i]) }
+        try require(e / p < 0.05, "The call's \(t.side) changed during the dictation: \(e / p)")
+    }
+    for s in Speaker.allCases { try require(callLog.text(s).lowercased().components(separatedBy: "speech").count == 3, "Call words lost: " + callLog.text(s)) }
+    print("PASS dictation in Persian during an English call of \(String(format: "%.1f", files.duration)) s, call unchanged;", report.joined(separator: "; "))
+}
+/// Models outlive a recording, and go when idle.
+func idleModels(_ core: LiveCore) async throws {
+    let pool = ModelPool(core.store, idle: 1), pack = try core.store.entry("fa.tzf"), before = ProcessInfo.processInfo.systemUptime
+    var d: LiveDecoder? = try LiveDecoder(pool, "fa", .me) { _ in }
+    let cold = ProcessInfo.processInfo.systemUptime - before
+    try await Task.sleep(nanoseconds: 1_500_000_000)
+    try require(pool.loaded == 1 && d != nil, "A model in use was dropped")
+    d = nil
+    let again = ProcessInfo.processInfo.systemUptime
+    _ = try pool.model(pack)
+    let warm = ProcessInfo.processInfo.systemUptime - again
+    try await Task.sleep(nanoseconds: 1_500_000_000)
+    try require(pool.loaded == 0, "An idle model was kept")
+    print(String(format: "PASS models: loaded in %.0f ms, kept while used (then %.2f ms), dropped when idle", cold * 1000, warm * 1000))
+}
+
+/// 45 s of speech with known words and hardly a pause, made by macOS into a file.
+let story = "Yesterday morning our little team packed seven boxes of old books and carried them down the narrow stairs. Nobody expected rain but dark clouds gathered over the harbour before noon. Maria called a taxi while Peter searched every room for his missing keys. The driver laughed because the keys were hanging from the front door. After lunch we visited a museum with paintings of ships and mountains and one enormous wooden horse. Children were running between the statues until a tired guard asked them to sit. Later the train to the northern coast was cancelled so everyone walked back along the river. We bought bread cheese and two green apples from a friendly farmer. In the evening my brother cooked soup and told stories about his first job at the airport."
+func nonstop(_ root: URL) throws -> [Float] {
+    let file = root.appendingPathComponent("story.wav"), p = Process()
+    p.executableURL = URL(fileURLWithPath: "/usr/bin/say")
+    p.arguments = ["-v", "Samantha", "-o", file.path, "--data-format=LEI16@16000", story]
+    try p.run(); p.waitUntilExit()
+    // Without the pauses: at most 80 ms of quiet in a row.
+    var out = [Float](), quiet = 0
+    let x = try pcm(file)
+    for i in stride(from: 0, to: x.count - 160, by: 160) {
+        let e = x[i..<i + 160].reduce(Float(0)) { $0 + $1 * $1 } / 160
+        quiet = e < 1e-5 ? quiet + 1 : 0
+        if quiet <= 8 { out += x[i..<i + 160] }
+    }
+    return out
+}
+func plain(_ s: String) -> [String] { s.lowercased().split { !$0.isLetter && $0 != "'" }.map(String.init) }
+/// Words of `a` not in `b` and the reverse, by longest common subsequence.
+func differ(_ a: [String], _ b: [String]) -> (missing: [String], extra: [String]) {
+    var t = [[Int]](repeating: [Int](repeating: 0, count: b.count + 1), count: a.count + 1)
+    for i in a.indices.reversed() { for j in b.indices.reversed() { t[i][j] = a[i] == b[j] ? t[i + 1][j + 1] + 1 : max(t[i + 1][j], t[i][j + 1]) } }
+    var i = 0, j = 0, missing = [String](), extra = [String]()
+    while i < a.count || j < b.count {
+        if i < a.count, j < b.count, a[i] == b[j] { i += 1; j += 1 }
+        else if j == b.count || (i < a.count && t[i + 1][j] >= t[i][j + 1]) { missing.append(a[i]); i += 1 } else { extra.append(b[j]); j += 1 }
+    }
+    return (missing, extra)
+}
+/// Renews the session at many places of nonstop speech and compares with one session for all of it.
+func renewals(_ core: LiveCore, _ places: Int) throws {
+    let x = try nonstop(core.store.root)
+    func text(_ segment: Int) throws -> [String] {
+        let log = Log(), d = try LiveDecoder(core.pool, "en", .me, segment: segment) { log.emit($0) }
+        for i in stride(from: 0, to: x.count, by: 1600) { try d.push(Array(x[i..<min(x.count, i + 1600)])) }
+        try d.finish()
+        let w = log.words.get[.me, default: []]
+        try require(zip(w, w.dropFirst()).allSatisfy { $0.start <= $1.start + 0.3 }, "Times go back")
+        return plain(log.text(.me))
+    }
+    if env["VERBOSE"] != nil {
+        let url = core.store.root.appendingPathComponent("three.caf"), three = x + x + x, log = Log()
+        let f = try AVAudioFile(forWriting: url, settings: [AVFormatIDKey: kAudioFormatLinearPCM, AVSampleRateKey: 16000, AVNumberOfChannelsKey: 1, AVLinearPCMBitDepthKey: 16]), b = AVAudioPCMBuffer(pcmFormat: f.processingFormat, frameCapacity: UInt32(three.count))!
+        b.frameLength = b.frameCapacity; three.withUnsafeBufferPointer { b.floatChannelData![0].update(from: $0.baseAddress!, count: three.count) }; try f.write(from: b); f.close()
+        let done = DispatchSemaphore(value: 0); Task { _ = try? await core.transcribe(url, lang: "en") { log.emit($0) }; done.signal() }; done.wait()
+        print("file, three times over:", differ(plain(story + " " + story + " " + story), plain(log.text(.me))))
+    }
+    let whole = try text(.max / 2), base = differ(plain(story), whole)
+    let results = Box([(Double, [String], [String])]())
+    DispatchQueue.concurrentPerform(iterations: places) { k in
+        let at = env["AT"].flatMap(Double.init) ?? 6 + 24 * Double(k) / Double(places)
+        guard let words = try? text(Int(at * 16000)) else { return results.update { $0.append((at, ["failed"], [])) } }
+        let d = differ(plain(story), words)
+        results.update { $0.append((at, d.missing, d.extra)) }
+    }
+    let all = results.get.sorted { $0.0 < $1.0 }
+    if env["VERBOSE"] != nil { print("whole: missing", base.missing, "extra", base.extra); for r in all { print(String(format: "%.1f", r.0), "missing", r.1, "extra", r.2) } }
+    let worst = all.map { max($0.1.count - base.missing.count, $0.2.count - base.extra.count) }.max()!
+    let mean = all.map { Double($0.1.count) }.reduce(0, +) / Double(all.count)
+    try require(worst <= 3, "A renewal lost or doubled words: worst \(worst)")
+    print(String(format: "PASS renewals: %d places in %.0f s of nonstop speech; %d of %d words wrong without a renewal, %.1f on average with, never more than %d extra", places, Double(x.count) / 16000, base.missing.count, plain(story).count, mean, worst))
+}
+
+/// Stands in for the devices: sound only from some sides.
+final class Partly: SoundSource, @unchecked Sendable {
+    let tracks: [Track], stopped = Box(false)
+    init(_ journal: Journal, _ sides: [Speaker]) { tracks = sides.compactMap { journal.tracks[$0] } }
+    func start() throws {
+        let begin = captureTime()
+        for t in tracks { DispatchQueue.global().async { [stopped] in
+            for k in 0... { if stopped.get { return }; t.writer.async { t.append(tone(300, 16000, from: 0, count: 160), rate: 16000, at: begin + Double(k) / 100) }; usleep(10000) }
+        } }
+    }
+    func stop() { stopped.update { $0 = true } }
+}
+func missingSide(_ core: LiveCore) async throws {
+    for works in Speaker.allCases {
+        let log = Log(), t0 = captureTime()
+        let rec = try DiskRecording(pool: core.pool, sides: Speaker.allCases, lang: "en", wait: 0.5, emit: { log.emit($0) }) { Partly($0, [works]) }
+        try require(log.starts.get == 1 && log.warnings.get.count == 1 && captureTime() - t0 < 1.5, "\(works) alone: started \(log.starts.get), \(log.warnings.get)")
+        try await Task.sleep(nanoseconds: 300_000_000)
+        let files = try await rec.stop()
+        try require(files.duration > 0.7 && Track.length(files.me) == Track.length(files.others!) && log.starts.get == 1, "Recording with \(works) alone")
+        try fm.removeItem(at: files.me.deletingLastPathComponent())
+    }
+    let log = Log()
+    do { _ = try DiskRecording(pool: core.pool, sides: Speaker.allCases, lang: "en", wait: 0.3, emit: { log.emit($0) }) { Partly($0, []) }; throw Failure("Began without any sound") } catch CoreError.engine {}
+    try require(log.starts.get == 0 && (try fm.contentsOfDirectory(atPath: core.store.recordings.path)).isEmpty, "A recording without sound left something behind")
+    // Cancelled while it waits for sound: the devices are closed at once and nothing is left.
+    let silent = Box<Partly?>(nil), t1 = captureTime()
+    let task = Task.detached { try DiskRecording(pool: core.pool, sides: Speaker.allCases, lang: "en", wait: 20, emit: { log.emit($0) }) { j in let p = Partly(j, [.me]); silent.update { $0 = p }; return p } }
+    try await Task.sleep(nanoseconds: 300_000_000); task.cancel()
+    do { _ = try await task.value; throw Failure("A cancelled start still returned a recording") } catch is CancellationError {}
+    try require(captureTime() - t1 < 1 && silent.get?.stopped.get == true && (try fm.contentsOfDirectory(atPath: core.store.recordings.path)).isEmpty, "A cancelled start kept its device or its folder")
+    print("PASS missing side: one side alone starts with a warning and stops normally; none at all is an error and leaves nothing")
+}
+func ring() throws {
+    let ring = Ring(size: 1 << 12), n = 100
+    /// Two buffers, one with two channels: 3 channels that average to the frame's number.
+    let a = UnsafeMutablePointer<Float>.allocate(capacity: 2 * n), b = UnsafeMutablePointer<Float>.allocate(capacity: n), list = AudioBufferList.allocate(maximumBuffers: 2)
+    list[0] = AudioBuffer(mNumberChannels: 2, mDataByteSize: UInt32(8 * n), mData: a); list[1] = AudioBuffer(mNumberChannels: 1, mDataByteSize: UInt32(4 * n), mData: b)
+    func push(_ k: Int) { for i in 0..<n { let v = Float((k * n + i) % 1000); a[2 * i] = v - 3; a[2 * i + 1] = v + 1; b[i] = v + 2 }; ring.push(list.unsafePointer, at: UInt64(k)) }
+    let total = 200_000, seen = Box((blocks: 0, bad: 0, order: -1)), finished = Box(false)
+    let reading = DispatchQueue.global(), done = DispatchSemaphore(value: 0)
+    func take() -> Bool {
+        guard let (x, host) = ring.pop() else { return false }
+        seen.update { s in
+            s.blocks += 1
+            if Int(host) <= s.order || x.count != n || x.indices.contains(where: { abs(x[$0] - Float((Int(host) * n + $0) % 1000)) > 0.01 }) { s.bad += 1 }
+            s.order = Int(host)
+        }
+        return true
+    }
+    reading.async { while !finished.get { while take() {}; }; while take() {}; done.signal() }
+    for k in 0..<total { push(k) }
+    finished.update { $0 = true }; done.wait()
+    let lost = ring.takeLost()
+    try require(seen.get.bad == 0 && seen.get.blocks + lost == total, "Ring: \(seen.get), lost \(lost)")
+    // Nobody reads: never waits, keeps the oldest, counts the rest.
+    for k in 0..<60 { push(total + k) }
+    try require(ring.takeLost() == 20, "Full ring dropped the wrong number"); var left = 0; while take() { left += 1 }
+    try require(left == 40 && seen.get.bad == 0 && ring.takeLost() == 0, "Full ring kept \(left)")
+    print("PASS ring: \(seen.get.blocks) blocks across threads intact and in order, \(lost) dropped at full speed and all counted")
+}
+func owners() throws {
+    // 1 launchd, 10 a terminal, 20 a browser started from it, 21 its helper, 30 a system helper of 40, 50 found by its path
+    let parents: [pid_t: pid_t] = [10: 1, 20: 10, 21: 20, 30: 1, 40: 1, 50: 1], apps: [pid_t: String] = [10: "terminal", 20: "browser", 40: "safari"]
+    func who(_ p: pid_t) -> String? { ProcessList.owner(p, apps, parent: { parents[$0] ?? 0 }, responsible: { [20: 10, 21: 10, 30: 40, 50: 10][$0] ?? $0 }, named: { p == 50 ? "teams" : nil }) }
+    try require([10, 20, 21, 30, 50, 60].map(who) == ["terminal", "browser", "browser", "safari", "teams", nil], "Owners: \([10, 20, 21, 30, 50, 60].map(who))")
+    print("PASS owners: helpers of an app started from a terminal belong to the app")
+}
+/// How soon a new audio process is noticed. Its volume is 0; nothing is captured.
+func noticed() async throws {
+    let queue = DispatchQueue(label: "watch"), at = Box(0.0), pid = Box(pid_t(0)), id = Box(AudioObjectID(0))
+    let watch = Watch(kAudioHardwarePropertyProcessObjectList, on: queue) {
+        guard at.get == 0, pid.get != 0 else { return }
+        let object = audioObject(pid: pid.get)
+        if object != 0 { _ = ProcessList(); at.update { $0 = captureTime() }; id.update { $0 = object } }
+    }
+    let p = Process(); p.executableURL = URL(fileURLWithPath: "/usr/bin/afplay"); p.arguments = ["-v", "0", english.path]
+    try p.run(); pid.update { $0 = p.processIdentifier }
+    defer { p.terminate() }
+    var playing = 0.0
+    for _ in 0..<4000 where playing == 0 || at.get == 0 {
+        let object = audioObject(pid: p.processIdentifier)
+        if playing == 0, object != 0, property(object, kAudioProcessPropertyIsRunningOutput, UInt32(0)) != 0 { playing = captureTime() }
+        try await Task.sleep(nanoseconds: 500_000)
+    }
+    withExtendedLifetime(watch) {}
+    try require(at.get > 0 && playing > 0 && at.get - playing < 0.1, "New process noticed \(at.get - playing) s after it played")
+    print(String(format: "PASS new process: known, with its app, %.0f ms %@ it began to play", abs(at.get - playing) * 1000, at.get < playing ? "before" : "after"))
+}
+func patience(_ core: LiveCore) async throws {
+    // An error late in a recording goes back to the last renewal, not to the beginning.
+    let v = try pcm(english), x = (0..<10).flatMap { _ in v }, log = Log(), now = Box(100.0), reads = Box([Int]()), failed = Box(false)
+    let rec = try DiskRecording(pool: core.pool, sides: [.me], lang: "en", segment: 12 * 16000, read: { t, at, n in
+        if at > 700_000, failed.update({ defer { $0 = true }; return !$0 }) { throw CoreError.engine("test") }
+        reads.update { $0.append(at) }
+        return try t.read(from: at, count: n)
+    }, clock: { now.get }) { log.emit($0) }
+    let t = rec.journal.tracks[.me]!; t.writer.sync { t.append(x, rate: 16000, at: 100) }
+    now.update { $0 = 100 + Double(x.count) / 16000 }
+    _ = try await rec.stop()
+    let back = zip(reads.get, reads.get.dropFirst()).first { $1 < $0 }!.1, n = plain(log.text(.me)).filter { $0 == "speech" }.count
+    try require(back > 400_000 && n == 10 && log.behind.get == 0, "Went back to \(back / 16000) s, \(n) of 10 sentences, behind \(log.behind.get)")
+    // stop() gives up on the text in time, says so, and sends nothing afterwards.
+    now.update { $0 = 100 }
+    let late = Log(), long = try DiskRecording(pool: core.pool, sides: [.me], lang: "en", patience: 1.5, clock: { now.get }) { late.emit($0) }
+    let y = long.journal.tracks[.me]!
+    y.writer.sync { for k in 0..<5 { y.append(x, rate: 16000, at: 100 + Double(k * x.count) / 16000) } }
+    let t0 = captureTime(), files = try await long.stop(), took = captureTime() - t0, words = late.words.get[.me]!.count
+    try await Task.sleep(nanoseconds: 500_000_000)
+    try require(took < 4 && late.behind.get > 60 && late.warnings.get.count == 1 && words > 5 && words == late.words.get[.me]!.count, "Gave up after \(took) s, behind \(late.behind.get), \(words) words, \(late.warnings.get)")
+    let again = Log(); _ = try await core.transcribe(files.me, lang: "en") { again.emit($0) }
+    // The engine skips a few of fifty identical sentences.
+    try require(plain(again.text(.me)).filter { $0 == "speech" }.count > 40 && again.words.get[.me]!.last!.end > 260, "The text could not be completed from the file: \(plain(again.text(.me)).filter { $0 == "speech" }.count) of 50 sentences, to \(again.words.get[.me]!.last!.end) s")
+    print(String(format: "PASS patience: an error at 44 s went back to %d s; stop() with %.0f s to go returned after %.1f s, and transcribe() completed the text", back / 16000, files.duration, took))
+}
+func removedPack(_ core: LiveCore) async throws {
+    // A copy, because the other tests use the pack too.
+    let root = core.store.root.appendingPathComponent("removed"), own = LiveCore(root: root, resources: core.store.resources), v = try pcm(english), log = Log()
+    try fm.createDirectory(at: own.store.folder, withIntermediateDirectories: true)
+    try fm.copyItem(at: core.store.path("en-ru-uk.tzf").resolvingSymlinksInPath(), to: own.store.path("en-ru-uk.tzf"))
+    let d = try LiveDecoder(own.pool, "en", .me, segment: 6 * 16000) { log.emit($0) }
+    try await own.remove("en-ru-uk.tzf")
+    for _ in 0..<4 { for i in stride(from: 0, to: v.count, by: 4096) { try d.push(Array(v[i..<min(v.count, i + 4096)])) } }
+    try d.restart(); try d.finish()
+    try require(plain(log.text(.me)).filter { $0 == "speech" }.count >= 3 && own.store.installed.isEmpty, "Removed pack: " + log.text(.me))
+    print("PASS removed pack: the recording that uses it goes on through renewals and a restart")
+}
+func racing(_ store: Store) async throws {
+    let stop = Box(false), looking = Thread { while !stop.get { _ = Journal.unfinished(store) } }
+    looking.start()
+    for _ in 0..<2000 { let j = try Journal(store, call: false, origin: 0); try fm.removeItem(at: j.dir) }
+    stop.update { $0 = true }
+    print("PASS race: 2000 recordings begun while unfinished() was looking")
+}
+
+func usage() -> (Double, Int) {
+    var r = rusage()
+    getrusage(RUSAGE_SELF, &r)
+    let seconds = Double(r.ru_utime.tv_sec + r.ru_stime.tv_sec) + Double(r.ru_utime.tv_usec + r.ru_stime.tv_usec) / 1e6
+    return (seconds, Int(r.ru_maxrss))
+}
+
+func benchmark(_ core: LiveCore) async throws {
+    let audio = [try pcm(english), try pcm(english), try pcm(english)].flatMap { $0 }, log = Log()
+    let decoders = try Speaker.allCases.map { try LiveDecoder(core.pool, "en", $0) { log.emit($0) } }
+    let before = usage(), start = ProcessInfo.processInfo.systemUptime
+    try await withThrowingTaskGroup(of: Void.self) { group in
+        for decoder in decoders {
+            group.addTask(priority: .userInitiated) {
+                for i in stride(from: 0, to: audio.count, by: 512) {
+                    let end = min(i + 512, audio.count)
+                    try decoder.push(Array(audio[i..<end]))
+                    let left = start + Double(end)/16000 - ProcessInfo.processInfo.systemUptime
+                    if left > 0 { try await Task.sleep(nanoseconds: UInt64(left * 1e9)) }
+                }
+                try decoder.finish()
+            }
+        }
+        try await group.waitForAll()
+    }
+    let after = usage(), wall = ProcessInfo.processInfo.systemUptime - start
+    try require(Speaker.allCases.allSatisfy { log.text($0).lowercased().contains("speech") }, "Benchmark failed to recognize both sides")
+    print(String(format: "BENCH two concurrent English live sessions: %.3f s wall, %.3f s CPU, %.1f%% of one core, %.1f MiB process peak RSS", wall, after.0 - before.0, 100*(after.0 - before.0)/wall, Double(after.1)/1048576))
+}
+
+@main struct CoreTests {
+    static func main() async {
+        setvbuf(stdout, nil, _IOLBF, 0)
+        let args = CommandLine.arguments, root = URL(fileURLWithPath: args[2])
+        do {
+            let core = LiveCore(root: root, resources: local("build/Earshot.app/Contents/Resources"))
+            switch args[1] {
+            case "packs":
+                try await withThrowingTaskGroup(of: Void.self) { group in
+                    for (file, path) in [("en-ru-uk.tzf", env["EARSHOT_EN_PACK"] ?? local("../web/.cache/en-ru-uk.tzf.gz").path), ("fa.tzf", env["EARSHOT_FA_PACK"] ?? local("../web/.cache/fa.tzf.gz").path)] {
+                        group.addTask { try core.store.unpack(URL(fileURLWithPath: path), core.store.entry(file)) }
+                    }
+                    try await group.waitForAll()
+                }
+            case "crash": try await crashing(root, URL(fileURLWithPath: args[3]))
+            case "bench": try await benchmark(core)
+            case "memory":  // by hand: 40 minutes of speech on both sides, as fast as it goes
+                let x = try pcm(english)
+                let ds = try Speaker.allCases.map { try LiveDecoder(core.pool, "en", $0) { _ in } }
+                for part in 1...4 {
+                    await withTaskGroup(of: Void.self) { g in
+                        for d in ds { g.addTask { for _ in 0..<112 { try? d.push(x) } } }
+                    }
+                    print("after", part * 10, "min:", usage().1 / 1_048_576, "MiB peak")
+                }
+            case "apps":  // by hand: which helpers belong to which app; captures nothing
+                let list = ProcessList()
+                for (owner, all) in Dictionary(grouping: list.entries, by: { $0.owner ?? "none" }).sorted(by: { $0.key < $1.key }) { print(owner, all.count) }
+            case "turns": try testTurns()
+            case "downloads": try await downloads(root)
+            case "drift": try drift(core.store)
+            case "gaps": try gaps(core.store)
+            case "full": try full(root)
+            case "files":
+                try await fileTest(core, lang: "en", url: english)
+                try await fileTest(core, lang: "fa", url: clip)
+                try await fileTest(core, lang: "auto", url: clip)
+            case "tapped": try await fileTest(core, lang: "fa", url: URL(fileURLWithPath: args[3]))
+            case "call": try await simulated(core)
+            case "dictation": try await dictation(core)
+            case "download":  // by hand: the smallest real pack, 30 MB from the real server
+                let calls = Box(0)
+                try await core.install("en-km.tzf") { _, _ in calls.update { $0 += 1 } }
+                print("PASS real download,", calls.get, "progress reports, installed:", core.store.installed.contains { $0.file == "en-km.tzf" })
+                try await core.remove("en-km.tzf")
+            case "idle": try await idleModels(core)
+            case "crashed": try await crash(core)
+            case "renewals": try renewals(core, Int(env["PLACES"] ?? "") ?? 6)
+            case "missing": try await missingSide(core)
+            case "ring": try ring()
+            case "owners": try owners()
+            case "noticed": try await noticed()
+            case "patience": try await patience(core)
+            case "removed": try await removedPack(core)
+            case "race": try await racing(core.store)
+            case "long": try segments(core)
+            case "late": try lateSpeech(core)
+            case "failing": try await failing(core)
+            default: throw Failure("Unknown test " + args[1])
+            }
+        } catch { print("FAIL", args[1], error); exit(1) }
+    }
+}

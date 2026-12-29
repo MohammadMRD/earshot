@@ -1,0 +1,1 @@
+`persian-english.wav`: one Persian sentence from the test split of [FLEURS](https://huggingface.co/datasets/google/fleurs) (Google, [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/)), levelled, followed by a sentence made with the macOS `say` voice Samantha.

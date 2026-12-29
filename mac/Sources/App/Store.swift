@@ -1,0 +1,63 @@
+import Foundation
+import EarshotCore
+
+/// One transcript. Words of a dictation or a file are all `me`.
+struct Session: Identifiable, Codable, Equatable {
+  enum Kind: String, Codable { case dictation, call, file }
+  var id = UUID()
+  var at = Date()
+  var kind: Kind
+  var title: String? = nil
+  var app: String? = nil
+  var lang: String? = nil
+  var langOthers: String? = nil
+  var me: [Word] = []
+  var others: [Word] = []
+  var files: RecordingFiles? = nil
+  /// Core's name for the recording folder; ties a crashed recording to the text saved before the crash.
+  var recording: UUID? = nil
+  /// Seconds of sound that got no text, because recognition had not caught up when the recording ended.
+  var missing: Double? = nil
+
+  var isEmpty: Bool { me.isEmpty && others.isEmpty }
+  var name: String { title ?? (kind == .call ? (app.map { "Call in \($0)" } ?? "Call") : kind == .file ? "File" : "Dictation") }
+  var turns: [Turn] { kind == .call ? EarshotCore.turns(me: me, others: others) : me.isEmpty ? [] : [Turn(speaker: .me, words: me)] }
+  func lang(_ s: Speaker) -> String? { s == .me ? lang : langOthers ?? lang }
+  var duration: Double { files?.duration ?? max(me.last?.end ?? 0, others.last?.end ?? 0) }
+
+  /// For the clipboard and sharing.
+  var text: String { kind == .call ? turns.map { "\($0.speaker.label): \(plain($0.words))" }.joined(separator: "\n\n") : plain(me) }
+  /// The exported file: who said it, and when.
+  var export: String {
+    let head = "\(name)\n\(at.formatted(date: .long, time: .shortened))\n\n"
+    return head + (kind == .call ? turns.map { "[\(clock($0.words[0].start))] \($0.speaker.label): \(plain($0.words))" }.joined(separator: "\n\n") : plain(me)) + "\n"
+  }
+}
+extension Speaker { var label: String { self == .me ? "Me" : "Others" } }
+
+/// Transcripts as one JSON file each in Application Support, so a write can never damage another transcript.
+struct Store: Sendable {
+  let folder: URL
+  init(root: URL) throws {
+    folder = root.appending(path: "Transcripts")
+    try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+  }
+  private func file(_ id: UUID) -> URL { folder.appending(path: "\(id.uuidString).json") }
+  func load() -> [Session] {
+    let files = (try? FileManager.default.contentsOfDirectory(at: folder, includingPropertiesForKeys: nil)) ?? []
+    return files.filter { $0.pathExtension == "json" }.compactMap { try? JSONDecoder().decode(Session.self, from: Data(contentsOf: $0)) }.sorted { $0.at > $1.at }
+  }
+  /// For the checks: what is really on disk.
+  static func read(_ root: URL) -> [Session] { (try? Store(root: root))?.load() ?? [] }
+  func save(_ s: Session) throws { try JSONEncoder().encode(s).write(to: file(s.id), options: .atomic) }
+  /// To the Trash, with the audio Earshot recorded. A file the user opened is theirs and stays.
+  func trash(_ s: Session) {
+    throwAway(file(s.id))
+    if s.kind != .file, let dir = s.files?.me.deletingLastPathComponent(), dir.deletingLastPathComponent().lastPathComponent == "Recordings" { throwAway(dir) }
+  }
+}
+/// To the Trash; test data under /tmp or the temporary folder is simply removed.
+func throwAway(_ url: URL) {
+  let p = url.path
+  if p.contains("/tmp/") || p.contains("/earshot-fake-") { try? FileManager.default.removeItem(at: url) } else { try? FileManager.default.trashItem(at: url, resultingItemURL: nil) }
+}

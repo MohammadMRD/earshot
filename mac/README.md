@@ -1,0 +1,60 @@
+# Earshot for Mac
+
+Transcribes calls in any app, dictation and files, entirely on this Mac. Your microphone is **Me**, the call's sound is **Others**.
+
+## Build
+
+Needs the Xcode Command Line Tools, Node.js and [Rust](https://rustup.rs), from your `PATH` or in `.toolchain/`. Xcode itself is not needed with the
+macOS 26.5 SDK; with a newer SDK, SwiftUI needs the macro plugin that ships only with Xcode. `EARSHOT_SDK` names another SDK.
+
+    ./build.sh         # build/Earshot.app, signed ad hoc
+    ./build.sh core    # the EarshotCore module only
+    ./build.sh test    # all tests, about 2 minutes
+    Tests/run.sh call  # one test, after build.sh test
+
+Runs on Apple silicon with macOS 15 or later. The list of language packs (names, sizes, SHA-256, address) is generated from
+`../web/public/packs.js` at each build, and the small models come from `../web/public/vendor/`.
+
+The first test run downloads two language packs (69 MB) to `../web/.cache/`. `EARSHOT_CLIP`, `EARSHOT_EN_CLIP`, `EARSHOT_EN_PACK` and
+`EARSHOT_FA_PACK` name other files. The tap test records only a player that it starts and mutes itself. No test opens the microphone.
+
+## Permissions
+
+- **Microphone**, asked for at the first recording.
+- **System Audio Recording**, asked for at the first call recording. Capture waits until you answer.
+
+macOS ties both to this exact build, because an ad-hoc signature has no identity behind it. After a rebuild it asks again. If a
+switch is on in System Settings but only silence arrives, remove Earshot from the list there and allow it anew. The tap test
+is rebuilt, and asks again, only when `Devices.swift` or `TapTest.swift` changed.
+
+## How it works
+
+- `Devices.swift` reads the microphone and a Core Audio process tap. The audio thread only copies into a ring with room for 21 s. The call stays audible and unchanged, and no voice
+  processing is used. An app's helper processes join and leave the running tap. A new device, another sample rate or waking up reopens it.
+- `Tracks.swift` puts both sides on one clock, fills gaps with silence and writes 16 kHz, 16-bit CAF files to
+  `~/Library/Application Support/Earshot/Recordings/<id>/`. They can be played even if the app is killed. A file named
+  `open` marks a recording that was not finished; delete the folder to discard it.
+- `Engine.swift` reads behind the writer. A slow engine delays text and never loses audio. Every 15 minutes a new engine session
+  takes over in a pause, and hears again everything after the last finished word.
+- If a side delivers nothing for four seconds after the start, the recording begins with the other one and a warning.
+- `stop()` waits up to 30 seconds for the text to catch up. If that is not enough, the last `.behind` stays above 0; transcribe the
+  returned files to complete the text.
+- Models stay loaded for ten minutes after their last use, so the next recording has text sooner.
+
+## Limits
+
+- Each side takes 115 MB an hour.
+- Sound of the call that reaches the microphone through speakers is transcribed on both sides. Use headphones.
+- Time stands still in a recording while the Mac sleeps.
+- Live recognition of nonstop speech runs at about four times real time for each side, files at about forty times. After an engine error the
+  text of up to the last 20 minutes is made again.
+- Automatic detection chooses a language once for each side, from the first minute after speech begins.
+- Whether system audio is allowed is asked through a private macOS function (`TCCAccessPreflight`), and helper processes are
+  matched to apps through another (`responsibility_get_pid_responsible_for_pid`), because there is no public one. Without them
+  Earshot falls back to a hint after ten seconds of silence while an app plays, and to process parents, paths and bundle ids.
+- The only network use is downloading language packs from huggingface.co.
+
+## Licences
+
+Earshot and [tinyasr](https://github.com/dkaraush/tinyasr) with its models: GPL-3.0-or-later, with tinyasr's additional permission for app stores (texts in
+`Contents/Resources/Licenses`). tinyasr has no other dependencies. Fonts Onest and Vazirmatn: SIL Open Font License 1.1 (texts next to the fonts).
