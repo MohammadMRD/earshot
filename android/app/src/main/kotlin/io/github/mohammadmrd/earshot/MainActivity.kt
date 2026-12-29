@@ -1,15 +1,33 @@
 package io.github.mohammadmrd.earshot
 
+import android.content.Intent
+import android.net.Uri
 import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
-import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.Surface
-import androidx.compose.material3.Text
+import androidx.activity.enableEdgeToEdge
+import androidx.core.content.IntentCompat
+import io.github.mohammadmrd.earshot.ui.EarshotTheme
+import io.github.mohammadmrd.earshot.ui.Root
 
 class MainActivity : ComponentActivity() {
+    private val app get() = (application as App).model
     override fun onCreate(savedInstanceState: Bundle?) {
+        enableEdgeToEdge()
         super.onCreate(savedInstanceState)
-        setContent { MaterialTheme { Surface { Text("Earshot") } } }
+        val app = app
+        setContent { EarshotTheme { Root(app) } }
+        // Not again after a rotation, or from the list of recent apps.
+        if (savedInstanceState == null && intent.flags and Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY == 0) receive(intent)
+    }
+    override fun onNewIntent(intent: Intent) { super.onNewIntent(intent); receive(intent) }
+    /** "Share to" and "open with". */
+    private fun receive(intent: Intent) {
+        val file = when (intent.action) {
+            Intent.ACTION_SEND -> IntentCompat.getParcelableExtra(intent, Intent.EXTRA_STREAM, Uri::class.java)
+            Intent.ACTION_VIEW -> intent.data
+            else -> null
+        }
+        if (file != null) app.open(file)
     }
 }
