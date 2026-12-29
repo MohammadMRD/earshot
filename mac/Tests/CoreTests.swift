@@ -255,6 +255,24 @@ func lateSpeech(_ core: LiveCore) throws {
     print(String(format: "PASS sparse speech: 62 s cost %.1f s of CPU, with detection %.1f s", plainCost, autoCost))
     print("PASS auto-detect live: Persian first heard after 70 s, replayed from", log.words.get[.others]!.first!.start, "s")
 }
+/// The engine holds all sound of a session until somebody speaks. A muted recording must not keep one session for ever,
+/// also while the language is still to be detected.
+func muted(_ core: LiveCore) throws {
+    core.store.save("language", "en")
+    let log = Log(), said = Box(""), segment = 10 * 16000, d = try LiveDecoder(core.pool, "auto", .me, segment: segment) { e in
+        log.emit(e); if case .language(_, let l, _) = e { said.update { $0 = l } }
+    }
+    let quiet = [Float](repeating: 0, count: 4096)
+    var heard = 0, longest = 0
+    for _ in 0..<(65 * 16000 / 4096) { try d.push(quiet); heard += quiet.count; longest = max(longest, heard - d.offset) }
+    try require(longest < segment + 4096, "One session heard \(longest / 16000) s of silence")
+    let x = try pcm(clip)
+    for i in stride(from: 0, to: x.count, by: 4096) { try d.push(Array(x[i..<min(x.count, i + 4096)])) }
+    try d.finish()
+    let letters = log.text(.me).unicodeScalars.filter { (0x0600...0x06ff).contains($0.value) }.count
+    try require(said.get == "fa" && log.resets.get == 1 && letters > 50 && (log.words.get[.me]!.first?.start ?? 0) > 64, "After the silence: \(said.get), resets \(log.resets.get), " + log.text(.me))
+    print("PASS muted: 65 s of silence in sessions of at most", longest / 16000, "s, then Persian detected with all its words")
+}
 /// Recognition fails once and recovers; fails for good on the other side and the audio is still delivered.
 func failing(_ core: LiveCore) async throws {
     let log = Log(), failed = Box(false), now = Box(100.0), x = try pcm(english)
@@ -653,6 +671,7 @@ func benchmark(_ core: LiveCore) async throws {
             case "race": try await racing(core.store)
             case "long": try segments(core)
             case "late": try lateSpeech(core)
+            case "muted": try muted(core)
             case "failing": try await failing(core)
             default: throw Failure("Unknown test " + args[1])
             }

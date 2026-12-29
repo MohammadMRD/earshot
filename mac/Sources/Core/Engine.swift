@@ -248,7 +248,14 @@ final class LiveDecoder {
         let since = lastEnd.map { Int($0 * 16000) } ?? offset, needed = frames - (nextStart != nil ? since : max(since, frames - 5 * 16000))
         if recent.count > needed + 16000 { recent.removeFirst(recent.count - max(0, needed)) }
         // The engine keeps a session's words to format them, so a long recording takes several.
-        if !choice.listening, frames - offset >= segment { try renew() }
+        guard frames - offset >= segment else { return }
+        if !choice.listening { try renew() } else if !heard {
+            // Nothing said yet: a new session, with the last second for speech that begins just now.
+            let lead = Array(kept.suffix(16000))
+            offset = frames - lead.count
+            try begin()
+            try feed(lead)
+        }
     }
     /// Ends the session after its last committed word, in a pause if one comes soon enough, and gives the next one all sound since then.
     private func renew() throws {
