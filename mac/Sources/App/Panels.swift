@@ -29,6 +29,7 @@ struct Panels: View {
           case .history: HistoryList()
           case .languages: LanguageList()
           case .dictation: DictationSettings(dictation: app.dictation)
+          case .general: General(updates: app.updates)
           case .about: ViewThatFits(in: .vertical) { About(updates: app.updates); ScrollView { About(updates: app.updates) }.modifier(NoEdgeEffect()) }
           case .primer(let call): Primer(call: call)
           }
@@ -47,7 +48,7 @@ struct Panels: View {
       else { withAnimation(Theme.panel) { out = false }; Task { try? await Task.sleep(for: .seconds(0.6)); if app.panel == nil { card = nil } } }
     }
   }
-  private func title(_ p: Panel) -> String { switch p { case .history: "Transcripts"; case .languages: "Languages"; case .about: "About"; case .dictation: "Dictation"; case .primer(let call): call ? "Before your first call" : "Before you record" } }
+  private func title(_ p: Panel) -> String { switch p { case .history: "Transcripts"; case .languages: "Languages"; case .about: "About"; case .general: "General"; case .dictation: "Dictation"; case .primer(let call): call ? "Before your first call" : "Before you record" } }
 }
 
 /// Right under the title bar, macOS 26 gives a scroll view an edge effect that hides the head of the panel with its close button.
@@ -94,6 +95,8 @@ struct TranscriptTitle: View {
   @State private var over = false
   @FocusState private var typing: Bool
 
+  /// What an empty name gives.
+  private var automatic: String { var s = session; s.title = nil; return s.name }
   private func save() {
     guard editing else { return }
     editing = false
@@ -102,13 +105,22 @@ struct TranscriptTitle: View {
   var body: some View {
     Group {
       if editing {
-        TextField("Name", text: $name).textFieldStyle(.plain).focused($typing)
-          .background(Theme.secondary.color, in: RoundedRectangle(cornerRadius: 5))
-          .onAppear { name = session.name; typing = true }
-          .background(OutsideClick { save() })
-          .onSubmit { save() }.onExitCommand { editing = false }
-          .onChange(of: typing) { if !typing { save() } }
-          .onDisappear { save() }
+        HStack(spacing: 4) {
+          TextField("Name", text: $name, prompt: Text(automatic).foregroundStyle(Theme.muted.color)).textFieldStyle(.plain).focused($typing)
+            .padding(.horizontal, 10).frame(height: 30)
+            .background(Theme.background.color, in: RoundedRectangle(cornerRadius: 9)).overlay(RoundedRectangle(cornerRadius: 9).strokeBorder(Theme.string.color, lineWidth: 2))
+            .onAppear { name = session.name; typing = true }  // the whole name is selected, so typing replaces it
+            .onSubmit { save() }.onExitCommand { editing = false }
+            .onChange(of: typing) { if !typing { save() } }
+          Group {
+            Button { save() } label: { Image(systemName: "checkmark") }.help("Save (Return)").accessibilityLabel("Save name")
+            Button { editing = false } label: { Image(systemName: "xmark") }.help("Cancel (Escape)").accessibilityLabel("Cancel renaming")
+          }
+          .font(.system(size: 13, weight: .semibold)).buttonStyle(Pill(icon: true))
+        }
+        .frame(maxWidth: 440).environment(\.layoutDirection, .leftToRight)
+        .background(OutsideClick { save() })
+        .onDisappear { save() }
       } else {
         HStack(spacing: 4) {
           Text(session.name).lineLimit(1).truncationMode(.middle)
@@ -132,14 +144,28 @@ struct HistoryList: View {
     let q = fold(query), shown = q.isEmpty ? app.sessions : app.sessions.filter { fold($0.name + " " + plain($0.me) + " " + plain($0.others)).contains(q) }
     SearchField(hint: "Search transcripts", text: $query)
     ScrollView {
-      LazyVStack(spacing: 2) {
-        ForEach(shown) { s in Row(s: s, renaming: $renaming).transition(.opacity.combined(with: .scale(scale: 0.97))) }
+      LazyVStack(alignment: .leading, spacing: 2) {
+        ForEach(Self.days(shown), id: \.name) { day in
+          Text(day.name).font(.ui(13, 600)).foregroundStyle(Theme.muted.color).padding(.horizontal, 12).padding(.top, 16).padding(.bottom, 4).accessibilityAddTraits(.isHeader)
+          ForEach(day.sessions) { s in Row(s: s, renaming: $renaming).transition(.opacity.combined(with: .scale(scale: 0.97))) }
+        }
         if shown.isEmpty {
-          Text(q.isEmpty ? "Your calls, dictations and files will be kept here, on this Mac." : "Nothing matches.").font(.ui(15)).foregroundStyle(Theme.muted.color).multilineTextAlignment(.center).frame(maxWidth: 260).padding(.top, 60)
+          Text(q.isEmpty ? "Your calls, dictations and files will be kept here, on this Mac." : "Nothing matches.").font(.ui(15)).foregroundStyle(Theme.muted.color).multilineTextAlignment(.center).frame(maxWidth: 260).frame(maxWidth: .infinity).padding(.top, 60)
         }
       }
       .padding(.horizontal, 10).padding(.bottom, 16)
     }
+  }
+  /// Newest first, as the sessions are: Today, Yesterday, the days of this week, then months.
+  static func days(_ sessions: [Session], now: Date = Date()) -> [(name: String, sessions: [Session])] {
+    let c = Calendar.current, today = c.startOfDay(for: now)
+    var out = [(name: String, sessions: [Session])]()
+    for s in sessions {
+      let ago = c.dateComponents([.day], from: c.startOfDay(for: s.at), to: today).day ?? 0
+      let name = ago <= 0 ? "Today" : ago == 1 ? "Yesterday" : ago < 7 ? s.at.formatted(.dateTime.weekday(.wide)) : s.at.formatted(.dateTime.month(.wide).year())
+      if out.last?.name == name { out[out.count - 1].sessions.append(s) } else { out.append((name, [s])) }
+    }
+    return out
   }
   struct Row: View {
     @EnvironmentObject var app: AppModel
@@ -147,34 +173,74 @@ struct HistoryList: View {
     @Binding var renaming: UUID?
     @State private var over = false
     @FocusState private var here: Bool
-    var body: some View {
-      let live = app.page.live && app.page.session?.id == s.id
-      HStack(alignment: .top, spacing: 8) {
-        VStack(alignment: .leading, spacing: 2) {
-          if renaming == s.id {
-            TranscriptTitle(session: s, editing: Binding(get: { renaming == s.id }, set: { renaming = $0 ? s.id : nil }))
-          } else { Text(s.name).font(.ui(15, 600)).lineLimit(1).truncationMode(.middle) }
-          Text("\(s.at.formatted(date: .abbreviated, time: .shortened))\(s.duration > 0 ? ", \(clock(s.duration))" : "")").font(.ui(12.5, tabular: true)).foregroundStyle(Theme.muted.color)
-          let first = s.turns.first.map { plain(Array($0.words.prefix(24))) } ?? "No speech recognized."
-          Text(first).font(.ui(13.5)).foregroundStyle(Theme.muted.color).lineLimit(2).multilineTextAlignment(hasArabic(first) ? .trailing : .leading)
-            .frame(maxWidth: .infinity, alignment: hasArabic(first) ? .trailing : .leading).padding(.top, 3)
-        }
-        if over || here || renaming == s.id, !live {
-          HStack(spacing: 0) {
-            Button { renaming = s.id } label: { Image(systemName: "pencil") }.help("Rename").accessibilityLabel("Rename \(s.name)")
-            Button { app.delete(s) } label: { Image(systemName: "trash") }.help("Delete").accessibilityLabel("Delete \(s.name)")
-          }
-          .font(.system(size: 13, weight: .medium)).buttonStyle(Pill(tint: Theme.muted.color, icon: true)).padding(.top, -4).transition(.opacity)
+    /// In words, so that nobody takes it for a time of day.
+    static func length(_ seconds: Double) -> String {
+      let t = Int(seconds.rounded()), h = t / 3600, m = t % 3600 / 60
+      return h > 0 ? m > 0 ? "\(h) h \(m) min" : "\(h) h" : m > 0 ? "\(m) min" : "\(max(1, t)) s"
+    }
+    private var preview: String {
+      // the beginning is enough, and a long call has many thousand words
+      let start = s.kind == .call ? turns(me: Array(s.me.prefix(30)), others: Array(s.others.prefix(30))).map { plain($0.words) }.joined(separator: " ") : plain(Array(s.me.prefix(30)))
+      return start.isEmpty ? "No speech recognized." : start.replacing("\n", with: " ")
+    }
+    private var tile: some View {
+      Group {
+        if s.kind == .call, let icon = s.app.flatMap({ name in AppIcon.named(name, app.apps) }) { Image(nsImage: icon).resizable().frame(width: 32, height: 32) }
+        else {
+          Image(systemName: s.kind == .call ? "phone.fill" : s.kind == .file ? "waveform" : "mic.fill").font(.system(size: 14, weight: .medium)).foregroundStyle(Theme.string.color)
+            .frame(width: 30, height: 30).background(app.page.session?.id == s.id ? Theme.card.color : Theme.secondary.color, in: RoundedRectangle(cornerRadius: 9)).frame(width: 32, height: 32)
         }
       }
-      .padding(12).background(over || here || app.page.session?.id == s.id ? Theme.accent.color : .clear, in: RoundedRectangle(cornerRadius: 16)).contentShape(RoundedRectangle(cornerRadius: 16))
+      .accessibilityHidden(true)
+    }
+    var body: some View {
+      let live = app.page.live && app.page.session?.id == s.id, open = app.page.session?.id == s.id, tools = (over || here) && renaming != s.id && !live
+      HStack(alignment: .top, spacing: 12) {
+        tile.padding(.top, 1)
+        VStack(alignment: .leading, spacing: 3) {
+          HStack(spacing: 10) {
+            if renaming == s.id {
+              TranscriptTitle(session: s, editing: Binding(get: { renaming == s.id }, set: { renaming = $0 ? s.id : nil }))
+            } else { Text(s.name).lineLimit(1).truncationMode(.middle) }
+            Spacer(minLength: 0)
+            Text(Date().timeIntervalSince(s.at) < 6 * 86400 ? s.at.formatted(date: .omitted, time: .shortened) : s.at.formatted(.dateTime.month(.abbreviated).day())).font(.ui(12.5, tabular: true)).foregroundStyle(Theme.muted.color).fixedSize().opacity(tools ? 0 : 1).frame(width: renaming == s.id ? 0 : nil).clipped()
+          }
+          .font(.ui(15, 600))
+          HStack(spacing: 10) {
+            if live { Text("Recording").fontWeight(.semibold).foregroundStyle(Theme.danger.color) }
+            else {
+              if s.duration > 0 { Text(Self.length(s.duration)) }
+              if let l = s.lang ?? s.langOthers { Text(langName(l)) }
+              if s.missing != nil { Text("Text incomplete").foregroundStyle(Theme.danger.color) }
+            }
+          }
+          .font(.ui(12.5, 500, tabular: true)).foregroundStyle(Theme.muted.color).lineLimit(1)
+          let text = preview, rtl = hasArabic(text)
+          Text(text).font(.ui(13.5)).foregroundStyle(Theme.muted.color).lineLimit(1).frame(maxWidth: .infinity, alignment: rtl ? .trailing : .leading)
+            .environment(\.layoutDirection, .leftToRight)
+        }
+      }
+      .overlay(alignment: .topTrailing) {
+        if tools {
+          HStack(spacing: 0) {
+            Button { renaming = s.id } label: { Image(systemName: "pencil") }.help("Rename").accessibilityLabel("Rename \(s.name)")
+            Button { app.deleting = s } label: { Image(systemName: "trash") }.help("Delete").accessibilityLabel("Delete \(s.name)")
+          }
+          .font(.system(size: 13, weight: .medium)).buttonStyle(Pill(tint: Theme.ink.color, icon: true))
+          .background(Theme.secondary.color, in: Capsule()).padding(.top, -7).padding(.trailing, -4).transition(.opacity)
+        }
+      }
+      .padding(.horizontal, 12).padding(.vertical, 10)
+      .background(Theme.accent.color.opacity(open ? 1 : over ? 0.5 : 0), in: RoundedRectangle(cornerRadius: 16))
+      .overlay(RoundedRectangle(cornerRadius: 16).strokeBorder(Theme.string.color, lineWidth: 2).opacity(here && renaming != s.id ? 1 : 0))
+      .contentShape(RoundedRectangle(cornerRadius: 16)).focusEffectDisabled()
       .onHover { over = $0 }.animation(.easeOut(duration: 0.15), value: over)
       .onTapGesture { if renaming == nil { app.show(s) } }
       .focusable(renaming != s.id).focused($here)  // arrows or Tab move here; Return opens, Delete deletes
       .onKeyPress(keys: [.return, .space]) { _ in app.show(s); return .handled }
-      .onKeyPress(keys: [.delete]) { k in guard !live, k.modifiers.isEmpty else { return .ignored }; app.delete(s); return .handled }
+      .onKeyPress(keys: [.delete]) { k in guard !live, k.modifiers.isEmpty else { return .ignored }; app.deleting = s; return .handled }
       .accessibilityElement(children: .combine).accessibilityAddTraits(.isButton)
-      .accessibilityAction { app.show(s) }.accessibilityAction(named: "Rename") { renaming = s.id }.accessibilityAction(named: "Delete") { app.delete(s) }
+      .accessibilityAction { app.show(s) }.accessibilityAction(named: "Rename") { renaming = s.id }.accessibilityAction(named: "Delete") { app.deleting = s }
       .contextMenu {
         Button("Open") { app.show(s) }.disabled(app.mode != .idle)
         Button("Rename") { renaming = s.id }
@@ -182,7 +248,7 @@ struct HistoryList: View {
         Button("Save Text…") { app.export(s) }
         if s.files != nil { Button("Show Audio in Finder") { app.reveal(s) } }
         Divider()
-        Button("Delete", role: .destructive) { app.delete(s) }.disabled(live)
+        Button("Delete…", role: .destructive) { app.deleting = s }.disabled(live)
       }
     }
   }
@@ -266,6 +332,29 @@ struct Primer: View {
   }
 }
 
+struct General: View {
+  @EnvironmentObject var app: AppModel
+  @ObservedObject var updates: Updates
+  var body: some View {
+    VStack(alignment: .leading, spacing: 22) {
+      HStack(spacing: 12) {
+        Text("Appearance").font(.ui(15.5, 600)); Spacer(minLength: 0)
+        Picker("Appearance", selection: $app.look) { ForEach(AppModel.Look.allCases, id: \.self) { Text($0.rawValue.capitalized).tag($0) } }
+          .pickerStyle(.segmented).labelsHidden().controlSize(.large).fixedSize()
+      }
+      HStack(spacing: 12) {
+        VStack(alignment: .leading, spacing: 2) {
+          Text("Check for updates once a day").font(.ui(15.5, 600)).accessibilityHidden(true)
+          Text("Earshot only asks GitHub for the list of versions. Like any web server, GitHub sees your IP address.").font(.ui(14)).lineSpacing(3).foregroundStyle(Theme.muted.color).fixedSize(horizontal: false, vertical: true)
+        }
+        Spacer(minLength: 0)
+        Toggle("Check for updates once a day", isOn: $updates.daily).labelsHidden().toggleStyle(Lever())
+      }
+    }
+    .padding(.horizontal, 22).padding(.top, 14)
+  }
+}
+
 struct About: View {
   @ObservedObject var updates: Updates
   var body: some View {
@@ -277,10 +366,8 @@ struct About: View {
         Button(updates.checking ? "Checking…" : "Check now") { Task { await updates.check(manual: true) } }
           .buttonStyle(Pill(kind: .soft)).disabled(updates.checking)
       }
-      HStack { Text("Check for updates once a day").accessibilityHidden(true); Spacer(); Toggle("Check for updates once a day", isOn: $updates.daily).labelsHidden().toggleStyle(Lever()) }
       if !updates.status.isEmpty { Text(verbatim: updates.status).font(.ui(15, 600)) }
       if !updates.notes.isEmpty { Text(verbatim: updates.notes).lineLimit(3) }
-      Text("Earshot checks GitHub for a list of versions once a day when idle. GitHub sees your IP address like any web server. Turn off daily checks above.")
       Text("Audio, files and text stay on this Mac. Language packs you choose come from huggingface.co.")
       Text("Recordings and transcripts are kept in your Library, in Application Support, until you delete them.")
       Text("Speech recognition is based on [tinyasr](https://github.com/dkaraush/tinyasr). Earshot is free software under the GPL-3.0: [source code](https://github.com/MohammadMRD/earshot). The Onest and Vazirmatn fonts are under the SIL Open Font License.")

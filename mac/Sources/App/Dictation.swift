@@ -627,18 +627,28 @@ struct DictationSettings: View {
           }
           if d.mic == .unasked { row("Microphone", "macOS will ask once to let Earshot hear you.") { Button("Allow") { d.askMicrophone() }.buttonStyle(Pill(kind: .filled)) } }
           if d.mic == .refused { row("Microphone", "Access is off. Turn on Earshot in the list that opens.") { Button("Open System Settings") { d.openMicSettings() }.buttonStyle(Pill(kind: .filled)) } }
-          if d.trusted { row("Typing into other apps", "Allowed") { Image(systemName: "checkmark").font(.system(size: 15, weight: .bold)).foregroundStyle(Theme.string.color).padding(.trailing, 10) } }
-          else {
+          if d.mic == .fine { state("Microphone", true) }
+          state("Typing into other apps", d.trusted)
+          if !d.trusted {
             VStack(alignment: .leading, spacing: 10) {
-              Text("Typing into other apps").font(.ui(15.5, 600))
-              Text("Accessibility lets Earshot check text at the cursor and update your words as you speak, or press ⌘V when you finish. Without it, you paste the copied text yourself.")
+              Text("Earshot needs Accessibility to write your words at the cursor. Until then, you paste them yourself. If it is already on in System Settings, that was for an earlier version: remove Earshot from the list there and allow it again.")
                 .font(.ui(14)).lineSpacing(3.5).foregroundStyle(Theme.muted.color).fixedSize(horizontal: false, vertical: true)
-              HStack(spacing: 6) { Button("Allow") { d.askTrust() }.buttonStyle(Pill(kind: .filled)); Button("Open System Settings") { d.openTrustSettings() }.buttonStyle(Pill()) }
+              HStack(spacing: 6) { Button("Allow…") { d.askTrust() }.buttonStyle(Pill(kind: .filled)); Button("Open System Settings") { d.openTrustSettings() }.buttonStyle(Pill()) }
             }
+            .padding(.top, -12)
           }
         }
       }
       .padding(.horizontal, 22).padding(.top, 14).padding(.bottom, 24).animation(Theme.row, value: d.on).animation(Theme.row, value: d.trusted)
+  }
+  /// What macOS says now, whether good or bad.
+  private func state(_ title: String, _ allowed: Bool) -> some View {
+    HStack(spacing: 12) {
+      Text(title).font(.ui(15.5, 600)); Spacer(minLength: 0)
+      Label(allowed ? "Allowed" : "Not allowed", systemImage: allowed ? "checkmark.circle.fill" : "exclamationmark.circle.fill")
+        .font(.ui(14, 600)).foregroundStyle(allowed ? Theme.string.color : Theme.danger.color)
+    }
+    .accessibilityElement(children: .combine)
   }
   private func row(_ title: String, _ text: String, show: Bool = true, @ViewBuilder _ control: () -> some View) -> some View {
     HStack(spacing: 12) {

@@ -39,6 +39,12 @@ struct RootView: View {
       _ = item.loadObject(ofClass: URL.self) { url, _ in if let url { Task { @MainActor in app.transcribe(url) } } }
       return true
     }
+    .alert("Delete “\(app.deleting?.name ?? "")”?", isPresented: Binding(get: { app.deleting != nil }, set: { if !$0 { app.deleting = nil } }), presenting: app.deleting) { s in
+      Button("Delete", role: .destructive) { app.delete(s) }
+      Button("Cancel", role: .cancel) {}
+    } message: { s in
+      Text(s.kind == .file ? "The text moves to the Trash. The audio or video file stays where it is." : "The text and its recording move to the Trash.")
+    }
     .fileImporter(isPresented: $app.importing, allowedContentTypes: AppModel.fileTypes) { if case .success(let url) = $0 { app.transcribe(url) } }
   }
 }
@@ -168,11 +174,11 @@ struct SessionView: View {
             .font(.ui(13, tabular: true)).foregroundStyle(Theme.muted.color).lineLimit(1)
           }
           Spacer(minLength: 8)
-          if !page.live {
+          if !page.live, app.renaming != s.id {
             Button { app.newRecording() } label: { Label("New", systemImage: "plus") }
               .buttonStyle(Pill(kind: .soft)).help("New recording").accessibilityLabel("New recording").disabled(app.dictation.busy)
           }
-          tools(s)
+          if app.renaming != s.id { tools(s) }
         }
         .frame(maxWidth: 696).padding(.horizontal, 28).frame(height: 52).padding(.top, 6)
         if let gap = s.missing, !page.live {
@@ -209,7 +215,7 @@ struct SessionView: View {
         Button("Rename…") { app.renaming = s.id }
         if !page.live {
           if s.files != nil { Button("Show Audio in Finder") { app.reveal(s) } }
-          Button("Delete", role: .destructive) { app.delete(s) }
+          Button("Delete…", role: .destructive) { app.deleting = s }
         }
       } label: { Image(systemName: "ellipsis").font(.system(size: 14, weight: .medium)) }
         .menuStyle(.button).menuIndicator(.hidden).buttonStyle(Pill(tint: Theme.muted.color, icon: true)).fixedSize().accessibilityLabel("More")

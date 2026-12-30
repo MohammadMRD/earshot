@@ -20,7 +20,7 @@ struct Session: Identifiable, Codable, Equatable {
   var missing: Double? = nil
 
   var isEmpty: Bool { me.isEmpty && others.isEmpty }
-  var name: String { title ?? (kind == .call ? (app.map { "Call in \($0)" } ?? "Call") : kind == .file ? "File" : "Dictation") }
+  var name: String { title ?? (kind == .call ? (app.flatMap { $0 == "all apps" ? nil : "Call in \($0)" } ?? "Call") : kind == .file ? "File" : "Dictation") }
   var turns: [Turn] { kind == .call ? EarshotCore.turns(me: me, others: others) : me.isEmpty ? [] : [Turn(speaker: .me, words: me)] }
   func lang(_ s: Speaker) -> String? { s == .me ? lang : langOthers ?? lang }
   var duration: Double { files?.duration ?? max(me.last?.end ?? 0, others.last?.end ?? 0) }

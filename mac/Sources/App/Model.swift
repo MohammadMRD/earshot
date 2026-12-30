@@ -14,9 +14,9 @@ struct Notice: Identifiable {
 }
 struct Toast: Identifiable { let id = UUID(); var text: String; var undo: (@MainActor () -> Void)? }
 enum Panel: Hashable {
-  case history, languages, about, dictation, primer(call: Bool)
+  case history, general, languages, about, dictation, primer(call: Bool)
   /// The pages of Settings, in order.
-  static let settings = [Panel.dictation, .languages, .about]
+  static let settings = [Panel.general, .dictation, .languages, .about]
 }
 
 @MainActor final class AppModel: ObservableObject {
@@ -42,9 +42,16 @@ enum Panel: Hashable {
   private var lastSpeech = 0.0, remindAt = 0.0
   @Published private(set) var toast: Toast?
   @Published private(set) var panel: Panel?
-  private var settingsPage = Panel.dictation
+  enum Look: String, CaseIterable {
+    case system, light, dark
+    /// nil follows macOS.
+    @MainActor func apply() { NSApp.appearance = self == .system ? nil : NSAppearance(named: self == .dark ? .darkAqua : .aqua) }
+  }
+  @Published var look: Look { didSet { prefs.set(look.rawValue, forKey: "look"); look.apply() } }
+  private var settingsPage = Panel.general
   @Published private(set) var run = 0  // counts recordings and files, so a press can tell which one it was meant for
   @Published var renaming: UUID?
+  @Published var deleting: Session?  // waits for the user to confirm
   var stopLimit = 45.0
   @Published var importing = false
   @Published var lang: String { didSet { prefs.set(lang, forKey: "lang") } }
@@ -87,6 +94,7 @@ enum Panel: Hashable {
     store = try? Store(root: root)
     lang = prefs.string(forKey: "lang") ?? "auto"
     startMuted = prefs.bool(forKey: "startMuted")
+    look = prefs.string(forKey: "look").flatMap(Look.init) ?? .system
     let source = prefs.string(forKey: "source") ?? "-"
     callApp = source == "-" ? nil : source
     sessions = store?.load() ?? []
@@ -105,6 +113,7 @@ enum Panel: Hashable {
   var appName: String { callApp == "" ? "All sound" : callApp.flatMap { id in apps.first { $0.bundleID == id }?.name ?? AppIcon.name(id) } ?? "Microphone" }
 
   func start() async {
+    if look != .system { look.apply() }
     suggested = core.suggestedPack()
     await refreshPacks()
     loaded = true
@@ -618,6 +627,14 @@ enum Panel: Hashable {
   private static var icons = [String: NSImage]()
   static func url(_ id: String) -> URL? { NSWorkspace.shared.urlForApplication(withBundleIdentifier: id) }
   static func name(_ id: String) -> String? { url(id).map { $0.deletingPathExtension().lastPathComponent } }
+  /// A transcript keeps the app's name only.
+  static func named(_ name: String, _ running: [AudioApp]) -> NSImage? {
+    let url = running.first { $0.name == name }.flatMap { Self.url($0.bundleID) } ?? URL(fileURLWithPath: "/Applications/\(name).app")
+    if let i = icons[url.path] { return i }
+    guard !name.contains("/"), FileManager.default.fileExists(atPath: url.path) else { return nil }
+    let i = NSWorkspace.shared.icon(forFile: url.path); icons[url.path] = i
+    return i
+  }
   static func image(_ id: String) -> NSImage? {
     if let i = icons[id] { return i }
     guard let u = url(id) else { return nil }

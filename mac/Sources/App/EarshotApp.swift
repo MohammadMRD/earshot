@@ -76,10 +76,10 @@ struct Commands: SwiftUI.Commands {
       Button("Save Text…") { if let s = mine { app.export(s) } }.keyboardShortcut("s").disabled(mine?.isEmpty ?? true)
       Button("Show Audio in Finder") { if let s = mine { app.reveal(s) } }.keyboardShortcut("r", modifiers: [.command, .shift]).disabled(mine?.files == nil)
       Divider()
-      Button("Delete Transcript") {
+      Button("Delete Transcript…") {
         // in a text field this key clears the line; behind a panel nobody sees what it would delete
         if let t = NSApp.keyWindow?.firstResponder as? NSTextView, t.isFieldEditor { return t.deleteToBeginningOfLine(nil) }
-        if app.panel == nil, let s = mine { app.delete(s) }
+        if app.panel == nil, let s = mine { app.deleting = s }
       }.keyboardShortcut(.delete).disabled(mine == nil)
     }
     CommandGroup(after: .pasteboard) { Button("Copy Transcript") { if let s = mine { app.copy(s) } }.keyboardShortcut("c", modifiers: [.command, .shift]).disabled(mine?.isEmpty ?? true) }

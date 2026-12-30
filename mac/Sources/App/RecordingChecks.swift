@@ -8,7 +8,16 @@ extension Director {
     func state(_ face: Bar.Face, ticking: Bool) {
       expect(bar.face == face && bar.dockFace == face && bar.ticking == ticking && (bar.image == nil) == (face == .idle), face.rawValue + " in menu and Dock, clock " + (ticking ? "on" : "off"))
     }
-    app.openSettings(); expect(app.panel == .dictation, "Settings opens at its first page")
+    let noon = Calendar.current.date(bySettingHour: 12, minute: 0, second: 0, of: Date())!
+    let groups = HistoryList.days([0, 0, 1, 3, 400].map { Session(at: noon - $0 * 86400, kind: .call) }, now: noon)
+    expect(groups.map(\.sessions.count) == [2, 1, 1, 1] && groups[0].name == "Today" && groups[1].name == "Yesterday", "transcripts by day")
+    expect([0.2, 42, 1984, 3600, 3725].map(HistoryList.Row.length) == ["1 s", "42 s", "33 min", "1 h", "1 h 2 min"], "lengths in words")
+    app.openSettings(); expect(app.panel == .general, "Settings opens at its first page")
+    let look = NSApp.appearance
+    app.look = .dark; expect(NSApp.appearance?.name == .darkAqua && app.prefs.string(forKey: "look") == "dark", "dark, and remembered")
+    app.look = .light; expect(NSApp.appearance?.name == .aqua, "light")
+    app.look = .system; expect(NSApp.appearance == nil, "as macOS")
+    NSApp.appearance = look
     app.open(.languages); app.open(.history); app.openSettings(); expect(app.panel == .languages, "and later at the page seen last")
     app.open(nil)
     let still = bar.still
