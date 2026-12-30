@@ -394,8 +394,8 @@ function begin(more: Partial<Session> = {}) {
   return s.id;
 }
 let doneTimer: ReturnType<typeof setTimeout> | undefined;
-function finish(id: string, more: Partial<Session> = {}) {
-  patch(id, s => ({ live: false, open: [], tail: [], batches: split(wordsOf(s)), ...more }));
+function finish(id: string, more: Partial<Session> = {}, guess = false) {
+  patch(id, s => ({ live: false, open: [], tail: [], batches: split(guess ? [...wordsOf(s), ...s.open, ...s.tail] : wordsOf(s)), ...more }));
   dirty.add(id); flush();
   set({ mode: "idle", done: true }); pluck();
   clearTimeout(doneTimer); doneTimer = setTimeout(() => set({ done: false }), 1500);
@@ -426,13 +426,14 @@ async function record() {
 async function stop() {
   const id = recording;
   set({ mode: "stopping" });
-  let more: Partial<Session> = {};
+  let more: Partial<Session> = {}, failed = true;  // then the recognizer never decides about its last guess, so it stays
   try {
-    const { wav, seconds } = await session!.stop();
+    const { wav, seconds, ...end } = await session!.stop();
+    failed = end.failed;
     more = { wav, seconds, url: URL.createObjectURL(wav) };
   } catch (err) { fail(err); }
   session = null; setLevel(0); wake?.release().catch(() => {}); wake = null;
-  finish(id, more);
+  finish(id, more, failed);
 }
 addEventListener("beforeunload", ev => { if (state.mode !== "idle" || state.unsaved.length) ev.preventDefault(); });
 

@@ -508,7 +508,7 @@ export async function startLive(options) {
       if (rec.failed) shutdown();
       active = null;
     }
-    const result = { wav: wav(rec.chunks), seconds: rec.length / 16000 };
+    const result = { wav: wav(rec.chunks), seconds: rec.length / 16000, failed: !!rec.failed };
     rec.chunks = [];
     if (reason) rec.emit({ type: "error", message: reason });
     return result;

@@ -13,7 +13,7 @@ export type EngineEvent =
   | { type: "progress"; done: number }
   | { type: "error"; message: string };
 type Choice = { file?: string; lang: string; onEvent(e: EngineEvent): void };
-export type LiveSession = { stop(): Promise<{ wav: Blob; seconds: number }> };
+export type LiveSession = { stop(): Promise<{ wav: Blob; seconds: number; failed: boolean }> };
 export type Engine = {
   registerServiceWorker(): Promise<unknown>;
   listPacks(): Promise<Pack[]>;

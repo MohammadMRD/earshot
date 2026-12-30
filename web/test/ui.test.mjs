@@ -418,7 +418,7 @@ test("UI flows on the real engine", { timeout: 300000, concurrency: 3 }, async t
   const script = () => {
     window.Worker = class extends Worker {
       constructor(url, ...o) { super(url, ...o); if (String(url).includes("recognizer")) window.hear = said => this.hears({ data: { type: "events", ev: [{ type: "partial", open: said.split(" ").map((text, start) => ({ text, start })), tail: [] }] } }); }
-      set onmessage(f) { this.hears = f; super.onmessage = ev => { if (ev.data.type !== "events") f(ev); }; }
+      set onmessage(f) { this.hears = f; window.die = () => f({ data: { type: "error", text: "broken" } }); super.onmessage = ev => { if (ev.data.type !== "events") f(ev); }; }
     };
   };
   const blocked = () => Object.defineProperty(window, "localStorage", { get() { throw new DOMException("blocked", "SecurityError"); } });
@@ -444,6 +444,15 @@ test("UI flows on the real engine", { timeout: 300000, concurrency: 3 }, async t
       assert.equal(said((await stored(eye, 1))[0]), "one two three", `${lack.name}, ${early ? "early" : "later"}`);
       await erase(eye); await eye.evaluate(() => { for (const k of Object.keys(localStorage)) if (k.startsWith("fill")) localStorage.removeItem(k); });
     }
+    await context.close();
+  });
+
+  flow("the last guess stays when the recognizer dies, and goes when it was withdrawn", async () => {
+    const o = await open(), context = o.context(); await o.close();
+    const page = await tab(context, script), begin = async () => { await page.click("#rec"); await label(page, "Stop recording"); await page.evaluate(() => window.hear("one two three")); await stored(page, 1); };
+    await begin(); await page.click("#rec"); await page.waitForSelector("text=No speech recognized"); await stored(page, 0);
+    await begin(); await page.evaluate(() => window.die()); await label(page, "New recording");
+    assert.equal(await text(page, ".words"), "one two three"); assert.ok(await page.isVisible("#play")); await page.waitForTimeout(300); assert.equal(said((await stored(page, 1))[0]), "one two three");
     await context.close();
   });
 
