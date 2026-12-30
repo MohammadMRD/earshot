@@ -64,8 +64,8 @@ internal class LiveText(private val spot: Spot, private val now: () -> Long, val
         val need = maxOf(CHECK, last + 8, written.length - common(written, lead + text) + 8)
         val asked = now()
         val a = spot.around(need) ?: return false
-        // A field that answers this slowly would hold up the Stop button.
-        if (now() - asked > SLOW) slow = true
+        // A field that answers this slowly would hold up the Stop button, and the user may have typed since.
+        if (!final && now() - asked > SLOW) { slow = true; return false }
         if (!tried) {
             // Replaces what was selected when the dictation began, never something selected since.
             if (a.selected.isNotEmpty() && (a.selected != begun!!.selected || a.at != begun!!.at)) return false

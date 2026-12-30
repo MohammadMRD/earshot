@@ -10,8 +10,9 @@ import org.junit.Test
 class LiveTextTest {
     private class Field(var text: String, var from: Int = text.length, var to: Int = from) : Spot {
         var knows = true; var readable = true; var takes = true; var limit = Int.MAX_VALUE; var deleted = 0
+        var late = {}  // happens between looking at the text and the answer
         override fun around(count: Int) = if (!readable) null else
-            Around(text.substring(maxOf(0, from - count), from), text.substring(from, to), text.getOrNull(to), if (knows) from else -1)
+            Around(text.substring(maxOf(0, from - count), from), text.substring(from, to), text.getOrNull(to), if (knows) from else -1).also { late() }
         override fun write(delete: Int, text: String, seen: Around): Boolean {
             if (!takes) return true
             deleted += delete
@@ -60,6 +61,18 @@ class LiveTextTest {
         f.to = f.text.length; f.from = 0  // the user selects everything
         time += 5000; l.show(w("one two tree house now")); assertEquals("one twoxy tree house", f.text)
         assertFalse(l.show(w("one two tree house now"), true)); assertEquals("one twoxy tree house", f.text)
+    }
+    @Test fun ignoresLateAnswers() {
+        val f = Field(""); val l = live(f)
+        l.show(w("one two")); f.type("x"); l.show(w("one two three"))
+        // The app hangs: more typing waits behind the question, and the answer is as old as the wait.
+        time += 250; f.late = { time += 1600; f.type("y") }
+        l.show(w("one two three")); assertEquals("one twoxy", f.text)
+        f.late = {}
+        assertTrue(l.show(w("one two three"), true)); assertEquals("one twoxy three ", f.text)
+        val g = Field(""); val m = live(g)
+        m.show(w("ton")); g.late = { time += 600; g.type("x") }
+        m.show(w("tan")); assertEquals("tonx", g.text)
     }
     @Test fun endsWhileTyping() {
         val f = Field(""); val l = live(f)

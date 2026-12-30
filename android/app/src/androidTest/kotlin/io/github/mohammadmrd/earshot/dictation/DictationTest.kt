@@ -26,6 +26,7 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
+import androidx.core.widget.doAfterTextChanged
 import androidx.test.core.app.ActivityScenario
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
@@ -247,11 +248,20 @@ class DictationTest {
                     start()
                     waitFor("words") { value(1) == "Meet me by the lake" }
                     // The user types on, in the middle of a dictation.
-                    scene.onActivity { fields[1].append(", ok?") }
+                    var typed = 0L
+                    val changes = mutableListOf<Pair<Long, String>>()
+                    scene.onActivity {
+                        fields[1].append(", ok?")
+                        typed = SystemClock.uptimeMillis()
+                        fields[1].doAfterTextChanged { changes += SystemClock.uptimeMillis() to it.toString() }
+                    }
                     script.say(SpeechEvent.Partial(words("Meet me by the lake", "tonight"), emptyList()))
-                    Thread.sleep(700)
-                    assertEquals("Meet me by the lake, ok?", value(1))
                     waitFor("the next words") { value(1) == "Meet me by the lake, ok? tonight" }
+                    // Measured in the field, because a busy emulator can look here too late.
+                    scene.onActivity {
+                        assertEquals(listOf("Meet me by the lake, ok? tonight"), changes.map { it.second }.distinct())
+                        assertTrue("${changes[0].first - typed} ms", changes[0].first - typed >= LiveText.PAUSE)
+                    }
                     press("Cancel dictation")
                     waitFor("only the last words go") { value(1) == "Meet me by the lake, ok?" }
 
