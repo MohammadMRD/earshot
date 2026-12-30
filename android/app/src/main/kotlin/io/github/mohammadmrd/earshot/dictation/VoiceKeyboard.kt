@@ -218,8 +218,7 @@ class VoiceKeyboard : InputMethodService() {
 
 @Composable
 internal fun Language() {
-    val context = LocalContext.current
-    val model = context.model
+    val model = LocalContext.current.model
     var open by remember { mutableStateOf(false) }
     TextButton({ open = true }) {
         Text(mixed(if (model.lang == "auto") "Auto-detect" else langName(model.lang)),
@@ -227,15 +226,24 @@ internal fun Language() {
         Icon(Icons.ChevronDown, null, Modifier.size(18.dp), LocalPalette.current.muted)
     }
     DropdownMenu(open, { open = false }) {
-        for (code in listOf("auto") + model.installed.flatMap { it.langs }.distinct()) {
-            DropdownMenuItem({ Text(mixed(if (code == "auto") "Auto-detect" else langName(code))) },
-                { model.choose(code); open = false })
-        }
-        DropdownMenuItem({ Text("More languages") }, {
-            open = false
-            model.go(Screen.Languages)
-            context.startActivity(android.content.Intent(context, io.github.mohammadmrd.earshot.MainActivity::class.java)
-                .addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK))
-        })
+        LanguageChoices { open = false }
     }
+}
+
+@Composable
+internal fun LanguageChoices(close: () -> Unit) {
+    val context = LocalContext.current
+    val model = context.model
+    for (code in listOf("auto") + model.installed.flatMap { it.langs }.distinct()) {
+        val current = code == model.lang
+        DropdownMenuItem({ Text(mixed(if (code == "auto") "Auto-detect" else langName(code))) },
+            { model.choose(code); close() }, Modifier.semantics { selected = current },
+            trailingIcon = if (current) {{ Icon(Icons.Check, null, tint = LocalPalette.current.primary) }} else null)
+    }
+    DropdownMenuItem({ Text("More languages") }, {
+        close()
+        model.go(Screen.Languages)
+        context.startActivity(android.content.Intent(context, io.github.mohammadmrd.earshot.MainActivity::class.java)
+            .addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK))
+    })
 }

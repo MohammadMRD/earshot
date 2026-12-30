@@ -50,12 +50,14 @@ class DictationTest {
     private val ui by lazy { test.getUiAutomation(UiAutomation.FLAG_DONT_SUPPRESS_ACCESSIBILITY_SERVICES) }
     private val root = File(app.cacheDir, "dictation-test/${UUID.randomUUID()}")
     private val script = object : SpeechCore by FakeCore(root) {
+        @Volatile var language = ""
         @Volatile var starts = 0
         @Volatile var stops = 0
         @Volatile var cancelled = 0
         @Volatile var busy = false
         @Volatile var say: (SpeechEvent) -> Unit = {}
         override suspend fun dictate(lang: String): Recording {
+            language = lang
             starts++
             if (busy) throw SpeechException(Problem.MicBusy)
             return object : Recording {
@@ -131,6 +133,8 @@ class DictationTest {
     @Test fun keyboardOptions() = run(false, options = true)
     @Test fun keyboardChanges() = run(false, true)
     @Test fun floatingChanges() = run(true, true)
+    @Test fun floatingGestures() = run(true, gestures = true)
+    @Test fun floatingOptions() = run(true, options = true)
     @Test fun floating() = run(true)
     @Test fun keyboardLive() = run(false, live = true)
     @Test fun floatingLive() = run(true, live = true)
@@ -140,7 +144,7 @@ class DictationTest {
         try { run(true, live = true) } finally { FloatingButton.legacy = android.os.Build.VERSION.SDK_INT < 33 }
     }
 
-    private fun run(floating: Boolean, changes: Boolean = false, options: Boolean = false, live: Boolean = false) {
+    private fun run(floating: Boolean, changes: Boolean = false, options: Boolean = false, live: Boolean = false, gestures: Boolean = false) {
         org.junit.Assume.assumeTrue("Needs an Android emulator", shell("getprop ro.kernel.qemu") == "1" ||
             shell("getprop ro.boot.qemu") == "1")
         ui.serviceInfo = ui.serviceInfo.apply {
@@ -156,7 +160,7 @@ class DictationTest {
         val button = "${app.packageName}/.dictation.FloatingButton"
         try {
             shell("settings put secure show_ime_with_hard_keyboard 1")
-            if (options) {
+            if (options && !floating) {
                 shell("input keyevent HOME")
                 Thread.sleep(700)
                 app.options.edit().putBoolean("listen", true).putBoolean("return", true).commit()
@@ -268,6 +272,107 @@ class DictationTest {
                     copied()
                     return@use
                 }
+                if (gestures) {
+                    focus(0)
+                    val dots = "Dictation options"
+                    fun gesture(label: String, dx: Int, slow: Boolean = false, hold: Boolean = false) {
+                        waitFor(label) { locate(label) != null }
+                        Thread.sleep(350)
+                        val point = requireNotNull(locate(label))
+                        val down = SystemClock.uptimeMillis()
+                        fun send(action: Int, offset: Int) {
+                            val event = MotionEvent.obtain(down, SystemClock.uptimeMillis(), action,
+                                point.exactCenterX() + offset, point.exactCenterY(), 0)
+                            event.source = InputDevice.SOURCE_TOUCHSCREEN
+                            assertTrue(ui.injectInputEvent(event, false))
+                            event.recycle()
+                        }
+                        send(MotionEvent.ACTION_DOWN, 0)
+                        if (hold) waitFor("hold to talk") { script.starts == 2 }
+                        if (slow) Thread.sleep(100)
+                        for (i in 1..6) {
+                            send(MotionEvent.ACTION_MOVE, dx * i / 6)
+                            if (slow) Thread.sleep(65)
+                        }
+                        if (slow) Thread.sleep(350)
+                        if (hold) {
+                            waitFor("stop button") { locate("Stop dictation") != null }
+                            assertEquals(1, script.stops)
+                            assertEquals(point.centerX(), requireNotNull(locate("Stop dictation")).centerX())
+                        }
+                        send(MotionEvent.ACTION_UP, dx)
+                        if (kotlin.math.abs(dx) > 10 && !hold) {
+                            waitFor("drag $label") { locate(label)?.centerX() == point.centerX() + dx }
+                            assertNull(locate("Auto-detect"))
+                        }
+                    }
+                    val step = app.resources.displayMetrics.widthPixels / 5
+                    for (label in listOf("Dictate", dots)) {
+                        gesture(label, -step, slow = true)
+                        gesture(label, step)
+                    }
+                    assertEquals(0, script.starts)
+                    gesture("Dictate", 3)
+                    waitFor("tap") { script.starts == 1 }
+                    for (label in listOf("Stop dictation", "Cancel dictation")) {
+                        gesture(label, -step, slow = true)
+                        gesture(label, step)
+                    }
+                    assertEquals(0, script.stops)
+                    assertEquals(0, script.cancelled)
+                    finish()
+                    waitFor("stop") { script.stops == 1 }
+                    gesture("Dictate", -step, hold = true)
+                    waitFor("release") { script.stops == 2 }
+                    return@use
+                }
+                if (floating && options) {
+                    focus(0, "Hi, !", 4)
+                    val dots = "Dictation options"
+                    fun menu() {
+                        press(dots)
+                        waitFor("options") { locate("Auto-detect") != null }
+                    }
+                    fun closed() = waitFor("closed menu") { locate("Auto-detect") == null }
+                    menu()
+                    shot("menu-right")
+                    scene.onActivity {
+                        assertTrue(fields[0].hasWindowFocus() && fields[0].hasFocus())
+                        assertEquals(4, fields[0].selectionStart)
+                        assertEquals(4, fields[0].selectionEnd)
+                    }
+                    press("English")
+                    closed()
+                    start()
+                    assertEquals("en", script.language)
+                    finish()
+                    waitFor("insertion at cursor") { value(0) == "Hi, Meet me by the lake!" }
+                    waitFor("dots") { locate(dots) != null }
+                    val before = requireNotNull(locate(dots))
+                    shell("input swipe ${before.centerX()} ${before.centerY()} 1 1 500")
+                    waitFor("move to top left") { locate(dots)?.let { it.left < before.left && it.top < before.top } == true }
+                    assertNull(locate("Auto-detect"))
+                    menu()
+                    shot("menu-left")
+                    press(dots)
+                    closed()
+                    menu()
+                    shell("input tap ${before.centerX()} ${before.centerY()}")
+                    closed()
+                    menu()
+                    press("Hide for now")
+                    closed()
+                    scene.onActivity { it.getSystemService(InputMethodManager::class.java).restartInput(fields[0]) }
+                    Thread.sleep(1600)
+                    assertNull(locate(dots))
+                    focus(1)
+                    menu()
+                    start()
+                    closed()
+                    finish()
+                    waitFor("dictation after hiding") { value(1) == "Meet me by the lake " }
+                    return@use
+                }
                 if (options) {
                     focus(0)
                     waitFor("automatic start") { script.starts == 1 }
@@ -281,7 +386,8 @@ class DictationTest {
                     start()
                     shell("ime set $previous")
                     copied()
-                    assertEquals("", value(0))
+                    // Words that were written before the switch stay.
+                    assertTrue(value(0), "Meet me by the lake".startsWith(value(0).trim()))
                     shell("ime set $keyboard")
                     Thread.sleep(800)
                     focus(0)

@@ -3,12 +3,18 @@ package io.github.mohammadmrd.earshot.dictation
 import android.accessibilityservice.AccessibilityButtonController
 import android.accessibilityservice.AccessibilityService
 import android.accessibilityservice.InputMethod
+import android.annotation.SuppressLint
 import android.content.*
 import android.content.res.Configuration
 import android.graphics.PixelFormat
+import android.graphics.Rect
 import android.os.*
 import android.view.Gravity
+import android.view.HapticFeedbackConstants
+import android.view.MotionEvent
+import android.view.ViewConfiguration
 import android.view.View
+import android.view.WindowInsets
 import android.view.WindowManager
 import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo
@@ -16,14 +22,21 @@ import android.view.accessibility.AccessibilityNodeInfo.*
 import android.view.inputmethod.EditorInfo
 import android.view.inputmethod.SurroundingText
 import androidx.annotation.RequiresApi
-import androidx.compose.foundation.gestures.detectDragGestures
+import androidx.compose.foundation.*
 import androidx.compose.foundation.layout.*
 import androidx.compose.material3.*
-import androidx.compose.runtime.Composable
+import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.ExperimentalComposeUiApi
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.input.pointer.pointerInteropFilter
+import androidx.compose.ui.platform.LocalConfiguration
+import androidx.compose.ui.platform.LocalLayoutDirection
+import androidx.compose.ui.semantics.*
+import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
+import androidx.core.content.edit
 import io.github.mohammadmrd.earshot.ui.*
 import kotlin.math.roundToInt
 
@@ -65,17 +78,24 @@ class FloatingButton : AccessibilityService() {
     private val key = Dictation(this)
     private var button: View? = null
     private var field: Field? = null
+    private var hidden: Field? = null
+    private var open by mutableStateOf(false)
     private val main = Handler(Looper.getMainLooper())
     private var generation = 0
     /** Where the user wants the button. */
     private var x = 0
     private var y = 0
+    @SuppressLint("RtlHardcoded") // Raw touch coordinates always start at the left.
     private val position = WindowManager.LayoutParams(
         WindowManager.LayoutParams.WRAP_CONTENT, WindowManager.LayoutParams.WRAP_CONTENT,
         WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
-        WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL,
+        WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL or
+            WindowManager.LayoutParams.FLAG_WATCH_OUTSIDE_TOUCH,
         PixelFormat.TRANSLUCENT,
-    ).apply { gravity = Gravity.TOP or Gravity.LEFT }
+    ).apply {
+        gravity = Gravity.TOP or Gravity.LEFT
+        if (Build.VERSION.SDK_INT >= 30) setFitInsetsTypes(0)
+    }
     private val shortcut = object : AccessibilityButtonController.AccessibilityButtonCallback() {
         override fun onClicked(controller: AccessibilityButtonController) {
             if (key.active) key.finish()
@@ -173,10 +193,23 @@ class FloatingButton : AccessibilityService() {
             return hide()
         }
         missed = false
-        if (now != field) key.interrupt()
+        if (now == hidden?.copy(generation = generation)) return
+        hidden = null
+        if (now != field) {
+            main.removeCallbacks(hold)
+            tracking = false
+            open = false
+            key.interrupt()
+        }
         field = now
         if (button == null) {
+            bounds = available()
             val view = owners.view(this) { ButtonContent() }
+            @SuppressLint("ClickableViewAccessibility") // Only observes outside touches. Compose handles clicks.
+            view.setOnTouchListener { _, event ->
+                if (event.action == MotionEvent.ACTION_OUTSIDE) open = false
+                false
+            }
             view.addOnLayoutChangeListener { _, l, t, r, b, oldL, oldT, oldR, oldB ->
                 if (r - l != oldR - oldL || b - t != oldB - oldT) view.post { if (view === button) place() }
             }
@@ -189,6 +222,8 @@ class FloatingButton : AccessibilityService() {
         if (key.active || Build.VERSION.SDK_INT < 33) main.postDelayed(check, if (key.active) 250 else 900)
     }
     private fun hide() {
+        main.removeCallbacks(hold)
+        open = false
         main.removeCallbacks(check)
         key.interrupt()
         missed = false
@@ -198,6 +233,7 @@ class FloatingButton : AccessibilityService() {
     }
 
     private fun begin() {
+        open = false
         val node = focused() ?: return hide()
         val target = node.identity()
         if (target != field || button?.isShown != true) return
@@ -273,33 +309,142 @@ class FloatingButton : AccessibilityService() {
         return true
     }
 
-    private fun move(dx: Int, dy: Int) { x = position.x + dx; y = position.y + dy; place() }
-    /** As close to where the user wants it as its size allows. A message makes it wider for a moment. */
+    private lateinit var bounds: Rect
+    private fun available() = if (Build.VERSION.SDK_INT >= 30) {
+        val metrics = windows.currentWindowMetrics
+        val bars = metrics.windowInsets.getInsetsIgnoringVisibility(
+            WindowInsets.Type.systemBars() or WindowInsets.Type.displayCutout())
+        Rect(bars.left, bars.top, metrics.bounds.width() - bars.right, metrics.bounds.height() - bars.bottom)
+    } else {
+        val metrics = resources.displayMetrics
+        Rect(0, 0, metrics.widthPixels, metrics.heightPixels)
+    }
+
+    /** As close to where the user wants it as its size allows. */
     private fun place() {
         val view = button ?: return
-        val metrics = resources.displayMetrics
-        position.x = x.coerceIn(0, (metrics.widthPixels - view.width).coerceAtLeast(0))
-        position.y = y.coerceIn(0, (metrics.heightPixels - view.height).coerceAtLeast(0))
+        position.x = x.coerceIn(bounds.left, maxOf(bounds.left, bounds.right - view.width))
+        position.y = y.coerceIn(bounds.top, maxOf(bounds.top, bounds.bottom - view.height))
         windows.updateViewLayout(view, position)
     }
+    private fun savePosition() {
+        options.edit { putInt("x", position.x); putInt("y", position.y) }
+    }
+
+    private fun shift(dx: Int, dy: Int): Boolean {
+        val step = (48 * resources.displayMetrics.density).roundToInt()
+        x = position.x + dx * step
+        y = position.y + dy * step
+        place()
+        savePosition()
+        return true
+    }
+
+    private val slop by lazy { ViewConfiguration.get(this).scaledTouchSlop }
+    private var down = Offset.Zero
+    private var origin = Offset.Zero
+    private var tracking = false
+    private var dragging = false
+    private var holding = false
+    private var recording = false
+    private var microphone = false
+    private var dots = false
+    private val hold = Runnable {
+        if (!key.active) {
+            holding = true
+            begin()
+            if (key.active) button?.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
+        }
+    }
+
+    // Only the first finger owns the gesture. Local coordinates move with the window.
+    private fun touch(event: MotionEvent, rtl: Boolean): Boolean {
+        if (!tracking && event.actionMasked != MotionEvent.ACTION_DOWN) return true
+        val point = Offset(event.rawX, event.rawY)
+        when (event.actionMasked) {
+            MotionEvent.ACTION_DOWN -> {
+                val view = button ?: return false
+                val density = resources.displayMetrics.density
+                if (open && event.y > 62 * density) return false
+                val end = (if (rtl) event.x else view.width - event.x) / density
+                microphone = end < 62
+                dots = end in 62f..110f
+                tracking = true
+                recording = key.active
+                down = point
+                origin = Offset(position.x.toFloat(), position.y.toFloat())
+                dragging = false
+                holding = false
+                if (microphone && !recording) main.postAtTime(hold, event.downTime + ViewConfiguration.getLongPressTimeout())
+            }
+            MotionEvent.ACTION_POINTER_DOWN -> return true
+            MotionEvent.ACTION_POINTER_UP -> if (event.actionIndex != 0) return true
+        }
+        if (!holding && event.actionMasked != MotionEvent.ACTION_CANCEL) {
+            val delta = point - down
+            val distance = delta.getDistance()
+            if (!dragging && distance > slop) {
+                dragging = true
+                main.removeCallbacks(hold)
+            }
+            if (dragging) {
+                // Ease out the dead zone over the next slop, then track the finger exactly.
+                val scale = ((distance - slop) / slop).coerceIn(0f, 1f)
+                val target = origin + delta * scale
+                x = target.x.roundToInt()
+                y = target.y.roundToInt()
+                place()
+            }
+        }
+        if (event.actionMasked != MotionEvent.ACTION_DOWN && event.actionMasked != MotionEvent.ACTION_MOVE) {
+            tracking = false
+            main.removeCallbacks(hold)
+            when {
+                dragging -> savePosition()
+                holding -> key.finish()
+                event.actionMasked == MotionEvent.ACTION_CANCEL || recording != key.active -> Unit
+                microphone -> if (recording) key.finish() else begin()
+                dots -> if (recording) key.cancel() else open = !open
+            }
+        }
+        return true
+    }
+
+    @OptIn(ExperimentalComposeUiApi::class)
     @Composable
     private fun ButtonContent() {
         val c = LocalPalette.current
-        Surface(Modifier.padding(6.dp), shape = androidx.compose.foundation.shape.RoundedCornerShape(32.dp), color = c.card, shadowElevation = 4.dp) {
-            Row(Modifier.padding(4.dp), verticalAlignment = Alignment.CenterVertically) {
-                if (!key.active) Feedback.message?.let {
-                    NoticeText(it, Modifier.widthIn(max = 175.dp).padding(start = 16.dp, top = 6.dp, bottom = 6.dp))
-                }
-                if (key.active) Tool(Icons.X, "Cancel dictation", onClick = key::cancel)
-                else Box(Modifier.size(36.dp, 52.dp).pointerInput(Unit) {
-                    detectDragGestures(onDragEnd = {
-                        options.edit().putInt("x", position.x).putInt("y", position.y).apply()
-                    }) { change, delta ->
-                        change.consume()
-                        move(delta.x.roundToInt(), delta.y.roundToInt())
+        val rtl = LocalConfiguration.current.layoutDirection == View.LAYOUT_DIRECTION_RTL
+        CompositionLocalProvider(LocalLayoutDirection provides if (rtl) LayoutDirection.Rtl else LayoutDirection.Ltr) {
+            val height = with(androidx.compose.ui.platform.LocalDensity.current) { bounds.height().toDp() }
+            Surface(Modifier.heightIn(max = height).pointerInteropFilter { touch(it, rtl) }.padding(6.dp),
+                shape = androidx.compose.foundation.shape.RoundedCornerShape(32.dp), color = c.card, shadowElevation = 4.dp) {
+                Column(Modifier.padding(4.dp), horizontalAlignment = Alignment.End) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        if (!key.active && !open) Feedback.message?.let {
+                            NoticeText(it, Modifier.widthIn(max = 175.dp).padding(start = 16.dp, top = 6.dp, bottom = 6.dp))
+                        }
+                        if (key.active) Tool(Icons.X, "Cancel dictation", onClick = key::cancel)
+                        else IconButton({ open = !open }, Modifier.size(48.dp, 52.dp).semantics {
+                            stateDescription = if (open) "Expanded" else "Collapsed"
+                            customActions = listOf(
+                                CustomAccessibilityAction("Move left") { shift(-1, 0) },
+                                CustomAccessibilityAction("Move right") { shift(1, 0) },
+                                CustomAccessibilityAction("Move up") { shift(0, -1) },
+                                CustomAccessibilityAction("Move down") { shift(0, 1) },
+                            )
+                        }) { Icon(Icons.EllipsisVertical, "Dictation options", tint = c.muted) }
+                        Speak(key, small = true, begin = ::begin)
                     }
-                }, Alignment.Center) { Icon(Icons.EllipsisVertical, "Move dictation button", tint = c.muted) }
-                Speak(key, small = true, begin = ::begin)
+                    if (open) {
+                        Column(Modifier.width(216.dp).heightIn(max = 432.dp).verticalScroll(rememberScrollState()).padding(bottom = 8.dp)) {
+                            LanguageChoices { open = false }
+                            HorizontalDivider(Modifier.padding(horizontal = 16.dp))
+                            DropdownMenuItem({ Text("Dictation settings") }, { open = false; settings() })
+                            DropdownMenuItem({ Text("Hide for now") }, { hidden = field; hide() })
+                        }
+                    }
+                }
             }
         }
     }

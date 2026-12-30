@@ -108,6 +108,7 @@ internal class Dictation(private val context: Context) {
         live.begin()
         released = CompletableDeferred()
         copyOnly = false
+        app.dictations++
         face = Face.Starting
         motion.mode = StringMotion.Mode.Busy
         val off = object : BroadcastReceiver() {
@@ -215,6 +216,7 @@ internal class Dictation(private val context: Context) {
                 preview = ""
                 motion.level(0f)
                 motion.mode = StringMotion.Mode.Idle
+                app.dictations--
                 face = Face.Record
                 task = null
                 this@Dictation.live = null

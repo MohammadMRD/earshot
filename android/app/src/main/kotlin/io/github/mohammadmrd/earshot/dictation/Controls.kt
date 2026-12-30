@@ -49,8 +49,7 @@ internal fun Speak(key: Dictation, small: Boolean = false, begin: () -> Unit) {
         Face.Finishing -> "Finishing dictation"
         else -> "Dictate"
     }
-    val size = if (small) Modifier.size(52.dp) else Modifier
-    RecordKey(key.face, label, size.pointerInput(key) {
+    val touch = if (small) Modifier.size(52.dp) else Modifier.pointerInput(key) {
         awaitEachGesture {
             val down = awaitFirstDown(false, PointerEventPass.Initial)
             down.consume()
@@ -72,5 +71,6 @@ internal fun Speak(key: Dictation, small: Boolean = false, begin: () -> Unit) {
                 if (started && !up) key.finish()
             }
         }
-    }) { if (key.active) key.finish() else start() }
+    }
+    RecordKey(key.face, label, touch) { if (key.active) key.finish() else start() }
 }

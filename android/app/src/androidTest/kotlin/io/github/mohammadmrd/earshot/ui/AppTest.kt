@@ -52,11 +52,11 @@ class AppTest {
     private var window: ActivityScenario<MainActivity>? = null
     private val model get() = app.model
 
-    private fun launch(installed: Boolean = true, persian: Boolean = false, set: FakeCore.() -> Unit = {}) {
+    private fun launch(installed: Boolean = true, persian: Boolean = false, fetch: (suspend () -> Release?)? = null, set: FakeCore.() -> Unit = {}) {
         for (p in listOf(Manifest.permission.RECORD_AUDIO, Manifest.permission.POST_NOTIFICATIONS)) test.uiAutomation.grantRuntimePermission(app.packageName, p)
         core = FakeCore(root, persian, installed).apply(set)
         app.getSharedPreferences("app", 0).edit().clear().commit()
-        test.runOnMainSync { app.model = AppModel(app, core, root) }
+        test.runOnMainSync { app.model = AppModel(app, core, root, fetch = fetch) }
         window = ActivityScenario.launch(MainActivity::class.java)
     }
     @After fun end() {
@@ -90,6 +90,48 @@ class AppTest {
         tap("Stop recording")
         until("text") { model.mode == Mode.Idle && model.session?.audio != null }
         until("saved") { disk().any { it.audio != null && !it.cut } }
+    }
+
+    @Test fun updatesInAbout() {
+        var calls = 0
+        var number = Version(9, 0, 0)
+        launch(fetch = {
+            calls++
+            if (calls == 1) throw java.io.IOException()
+            Release(number, "https://github.com/MohammadMRD/earshot/releases/download/v9.0.0/test.apk", null, "Changes")
+        })
+        tap("About")
+        fun check() = ui.onNodeWithText("Check now").performClick()
+        ui.onNodeWithText("Check for updates once a day").performClick()
+        assertFalse(model.updates.daily)
+        check()
+        see("Could not reach GitHub")
+        check()
+        see("Earshot 9.0.0 is available.")
+        ui.onNodeWithText("Later").performClick()
+        check()
+        see("You chose to skip")
+        assertNull(model.updates.offered)
+        number = Version(9, 1, 0)
+        check()
+        see("Earshot 9.1.0 is available.")
+        act { back(); say("Another message") }
+        see("Another message")
+        act { closeNotice() }
+        see("Earshot 9.1.0 is available.")
+        act { record(); updates.checkNow() }
+        assertEquals(4, calls)
+        act { stop() }
+    }
+
+    @Test fun automaticUpdates() {
+        var calls = 0
+        launch(fetch = { calls++; throw java.io.IOException() })
+        until("daily check") { calls == 1 }
+        assertNull(model.updates.status)
+        window!!.recreate()
+        Thread.sleep(5500)
+        assertEquals(1, calls)
     }
 
     // ---- first run ----

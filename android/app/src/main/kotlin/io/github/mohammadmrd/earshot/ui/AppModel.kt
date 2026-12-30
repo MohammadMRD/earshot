@@ -57,11 +57,17 @@ data class Install(val done: Long = 0, val total: Long = 1, val job: Job? = null
 data class Guess(val open: List<Word> = emptyList(), val tail: List<Word> = emptyList())
 
 /** The state of the app. It lives as long as the process, so a recording outlives the window. For the main thread. */
-class AppModel(val context: Context, val core: SpeechCore, root: File, largest: Long = 2_000_000_000L) {
+class AppModel internal constructor(val context: Context, val core: SpeechCore, root: File, largest: Long = 2_000_000_000L,
+    fetch: (suspend () -> Release?)? = null) {
     private val scope = MainScope()
     private val store = Transcripts(root)
     private val disk = Dispatchers.IO.limitedParallelism(1) // One after another, in order.
     private val prefs = context.getSharedPreferences("app", Context.MODE_PRIVATE)
+    internal val updates = Updates(prefs, scope, context.packageManager.getPackageInfo(context.packageName, 0).versionName.orEmpty(), fetch)
+    internal var dictations = 0
+        set(value) { field = value; updateChecks() }
+    private fun updateChecks() = updates.active(visible && mode == Mode.Idle && dictations == 0)
+
     val string = StringMotion()
     val player = Player(context, scope) { say("The audio cannot be played. The file may have been moved or deleted.", true) }
     private val imports = Imports(context, root, largest)
@@ -110,7 +116,7 @@ class AppModel(val context: Context, val core: SpeechCore, root: File, largest: 
         private set
     /** The app's window can be seen. */
     var visible = false
-        set(value) { field = value; keepSafe() }
+        set(value) { field = value; keepSafe(); updateChecks() }
     /** Android lets the microphone run without a window. */
     var guarded = false
         set(value) { field = value; keepSafe() }
@@ -261,7 +267,7 @@ class AppModel(val context: Context, val core: SpeechCore, root: File, largest: 
             Mode.Idle -> offer?.let { installs[it.file] }?.takeIf { it.job != null }?.let { StringMotion.Mode.Progress(it.done.toFloat() / it.total) } ?: StringMotion.Mode.Idle
         }
     }
-    private fun enter(m: Mode) { mode = m; animateString() }
+    private fun enter(m: Mode) { mode = m; updateChecks(); animateString() }
 
     // ---- recording ----
     fun press() {

@@ -33,6 +33,9 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.foundation.selection.toggleable
+import androidx.compose.ui.semantics.Role
+import androidx.compose.material3.Switch
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -256,12 +259,25 @@ private fun PackRow(app: AppModel, p: Pack, modifier: Modifier) {
 @Composable
 fun About(app: AppModel) = Page("About", app::back) {
     val c = LocalPalette.current
-    val context = LocalContext.current
-    val version = remember { context.packageManager.getPackageInfo(context.packageName, 0).versionName }
+    val updates = app.updates
     Column(Modifier.verticalScroll(rememberScrollState()).padding(horizontal = 24.dp).padding(top = 12.dp, bottom = bottom() + 32.dp), Arrangement.spacedBy(18.dp)) {
         Mark(Modifier.size(96.dp, 57.6.dp))
         val body = type(16, line = 1.55)
-        Text("Everything runs on this device. Your microphone, your files and the text they produce are never sent anywhere. The connection is only used to download the language packs you pick, from huggingface.co.", style = body)
+        Text("Version ${updates.installed}", color = c.muted, style = type(14))
+        Row(Modifier.fillMaxWidth().toggleable(updates.daily, role = Role.Switch, onValueChange = updates::enable),
+            verticalAlignment = Alignment.CenterVertically) {
+            Text("Check for updates once a day", Modifier.weight(1f).padding(end = 12.dp), style = body)
+            Switch(updates.daily, null)
+        }
+        Text("While Earshot is open, it asks GitHub only for the list of versions. Like any web server, GitHub sees your IP address. You can turn off daily checks above.", style = type(14), color = c.muted)
+        FilledTonalButton({ updates.checkNow() }, enabled = updates.available && !updates.checking) { Text("Check now") }
+        when {
+            !updates.available -> Text("Check after recording, transcription or dictation ends.")
+            updates.checking -> Text("Checking GitHub…")
+            else -> updates.status?.let { Text(it) }
+        }
+        UpdateNotice(app)
+        Text("Speech recognition runs on this device. Earshot never sends your audio, files or transcripts to a server. It downloads the language packs you pick from huggingface.co.", style = body)
         Text("Recordings and transcripts are kept in the app until you delete them. They leave it only when you copy, share or save them. They are not part of the device's backups, and removing the app removes them.", style = body)
         Text(buildAnnotatedString {
             val look = TextLinkStyles(SpanStyle(c.string, fontWeight = FontWeight(500), textDecoration = TextDecoration.Underline))
@@ -272,7 +288,6 @@ fun About(app: AppModel) = Page("About", app::back) {
             append(".")
         }, style = body)
         FilledTonalButton({ app.go(Screen.Licences) }) { Text("Licences") }
-        Text("Version $version", color = c.muted, style = type(14))
     }
 }
 

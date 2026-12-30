@@ -4,6 +4,7 @@ import android.app.Application
 import io.github.mohammadmrd.earshot.core.LiveCore
 import io.github.mohammadmrd.earshot.core.SpeechCore
 import io.github.mohammadmrd.earshot.ui.AppModel
+import io.github.mohammadmrd.earshot.ui.githubReleases
 import kotlin.concurrent.thread
 
 class App : Application() {
@@ -13,7 +14,7 @@ class App : Application() {
     override fun onCreate() { super.onCreate(); thread { core } }
     private var made: AppModel? = null
     var model: AppModel
-        get() = made ?: AppModel(this, core, noBackupFilesDir).also { made = it }
+        get() = made ?: AppModel(this, core, noBackupFilesDir, fetch = ::githubReleases).also { made = it }
         /** For the tests, before the first window. */
         set(value) { made = value }
 }

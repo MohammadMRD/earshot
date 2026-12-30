@@ -461,9 +461,9 @@ private fun notificationsOn(): Boolean {
 }
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
-private fun Notices(app: AppModel) {
+private fun NoticeRow(text: String, bad: Boolean, actions: List<Action>, close: (() -> Unit)?) {
     val c = LocalPalette.current
-    @Composable fun row(text: String, bad: Boolean, actions: List<Action>, close: (() -> Unit)?) = Row(
+    Row(
         Modifier.padding(horizontal = 12.dp, vertical = 4.dp).widthIn(max = 712.dp).fillMaxWidth().background(if (bad) c.primary.copy(alpha = 0.14f) else c.secondary, RoundedCornerShape(20.dp)).padding(start = 16.dp, end = 4.dp).semantics { liveRegion = LiveRegionMode.Polite },
     ) {
         Column(Modifier.weight(1f).padding(top = 13.dp, bottom = if (actions.isEmpty()) 13.dp else 6.dp)) {
@@ -476,9 +476,31 @@ private fun Notices(app: AppModel) {
         }
         if (close != null) Tool(Icons.X, "Dismiss message", onClick = close)
     }
+}
+
+@Composable
+internal fun UpdateNotice(app: AppModel) {
+    val update = app.updates.offered ?: return
+    if (!app.updates.available) return
+    val browser = androidx.compose.ui.platform.LocalUriHandler.current
+    fun open(url: String) {
+        try { browser.openUri(url) }
+        catch (_: IllegalArgumentException) { app.say("Could not open the browser.") }
+    }
+    val message = "Earshot ${update.version} is available." + if (update.notes.isEmpty()) "" else "\n${update.notes}"
+    NoticeRow(message, false, buildList {
+        add(Action("Download") { open(update.download) })
+        update.page?.let { add(Action("What's new") { open(it) }) }
+        add(Action("Later", app.updates::later))
+    }, null)
+}
+
+@Composable
+private fun Notices(app: AppModel) {
+    val c = LocalPalette.current
     Column(Modifier.fillMaxWidth(), horizontalAlignment = Alignment.CenterHorizontally) {
         val lost = app.sessions.filter { it.id in app.unsaved }
-        if (lost.isNotEmpty()) row("${if (lost.size == 1) "One transcript" else "${lost.size} transcripts"} could not be saved on this device and will be lost when the app closes.", true,
+        if (lost.isNotEmpty()) NoticeRow("${if (lost.size == 1) "One transcript" else "${lost.size} transcripts"} could not be saved on this device and will be lost when the app closes.", true,
             listOf(Action("Try again", app::retrySaving), Action("Copy the text") { app.copy(lost[0]) }), null)
         // Quietly: the recording is fine, only its notification cannot be seen.
         if (app.mode == Mode.Live && !notificationsOn()) Row(Modifier.widthIn(max = 712.dp).fillMaxWidth().padding(start = 24.dp, end = 12.dp), verticalAlignment = Alignment.CenterVertically) {
@@ -486,10 +508,11 @@ private fun Notices(app: AppModel) {
             Text("Notifications are off. To stop, come back here.", Modifier.weight(1f), c.muted, style = type(13.5))
             TextButton({ context.startActivity(Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS).putExtra(Settings.EXTRA_APP_PACKAGE, context.packageName)) }) { Text("Turn on") }
         }
+        if (app.notice == null && lost.isEmpty()) UpdateNotice(app)
         val last = remember { arrayOfNulls<Notice>(1) }
         app.notice?.let { last[0] = it }
         AnimatedVisibility(app.notice != null, enter = fadeIn() + expandVertically(Springs.row()), exit = fadeOut(tween(120)) + shrinkVertically(Springs.row())) {
-            last[0]?.let { n -> row(n.text, n.bad, n.actions.map { a -> Action(a.label) { app.closeNotice(byUser = false); a.run() } }) { app.closeNotice() } }
+            last[0]?.let { n -> NoticeRow(n.text, n.bad, n.actions.map { a -> Action(a.label) { app.closeNotice(byUser = false); a.run() } }) { app.closeNotice() } }
         }
     }
 }

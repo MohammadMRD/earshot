@@ -108,9 +108,10 @@ class DictationSettings : ComponentActivity() {
                         Build.VERSION.SDK_INT >= 29 -> "Earshot edits the whole field to insert your words at the cursor."
                         else -> "Earshot edits the whole field. If that action is unavailable, it may briefly borrow the clipboard to paste."
                     }, color = c.muted)
+                    Text("Drag anywhere on the button to move it. Tap the dots for options. Tap the microphone to start or stop, or hold it until it vibrates and release to stop.", color = c.muted)
                     Text(if (Build.VERSION.SDK_INT >= 30)
-                        "Drag the dots to move it. Assign both volume keys to Earshot in Accessibility to start and stop dictation."
-                    else "Drag the dots to move it. Use the accessibility button in the navigation bar to dictate. Both volume keys toggle the service.", color = c.muted)
+                        "Assign both volume keys to Earshot in Accessibility to start and stop dictation."
+                    else "Use the accessibility button in the navigation bar to dictate. Both volume keys toggle the service.", color = c.muted)
                     FilledTonalButton({ startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)) }) { Text("Open Accessibility") }
                     if (Build.VERSION.SDK_INT >= 33) {
                         Text("Installed outside a store? If Android blocks access, open App info, tap ⋮ and choose Allow restricted settings. Only do this if you trust the source.", color = c.muted, style = type(14))
