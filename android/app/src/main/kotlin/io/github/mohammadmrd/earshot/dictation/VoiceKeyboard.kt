@@ -6,6 +6,7 @@ import android.text.InputType
 import android.view.KeyEvent
 import android.view.View
 import android.view.inputmethod.EditorInfo
+import android.view.inputmethod.ExtractedTextRequest
 import android.view.inputmethod.InputMethodManager
 import androidx.compose.foundation.background
 import androidx.compose.foundation.gestures.detectTapGestures
@@ -40,9 +41,11 @@ class VoiceKeyboard : InputMethodService() {
     }
 
     override fun onStartInput(attribute: EditorInfo, restarting: Boolean) {
-        key.interrupt()
-        generation++
         editor = attribute
+        if (!restarting || !key.follows()) {
+            key.interrupt()
+            generation++
+        }
         super.onStartInput(attribute, restarting)
     }
     override fun onFinishInput() {
@@ -88,17 +91,32 @@ class VoiceKeyboard : InputMethodService() {
 
     private fun begin() {
         val input = editor?.inputType ?: return
-        val connection = currentInputConnection ?: return
         val session = generation
         if (!visible || !safe || !isInputViewShown) return
-        key.begin(input and InputType.TYPE_TEXT_FLAG_MULTI_LINE != 0) { text ->
-            if (session != generation || !safe || !visible || !isInputViewShown ||
-                connection !== currentInputConnection || !connection.commitText(text.atCursor(connection.getTextAfterCursor(1, 0)?.firstOrNull()), 1)) false
-            else {
-                if (options.getBoolean("return", false)) previous()
-                true
+        key.begin(input and InputType.TYPE_TEXT_FLAG_MULTI_LINE != 0, spot = object : Spot {
+            private val connection get() = currentInputConnection.takeIf {
+                session == generation && safe && visible && isInputViewShown
             }
-        }
+            override fun around(count: Int): Around? {
+                val c = connection ?: return null
+                if (Build.VERSION.SDK_INT >= 31) return c.getSurroundingText(count, 1, 0)?.let(::around)
+                val before = c.getTextBeforeCursor(count, 0) ?: return null
+                val at = c.getExtractedText(ExtractedTextRequest().apply { hintMaxChars = 1 }, 0)
+                    ?.let { it.startOffset + minOf(it.selectionStart, it.selectionEnd) } ?: -1
+                return Around(before.toString(), c.getSelectedText(0)?.toString().orEmpty(), c.getTextAfterCursor(1, 0)?.firstOrNull(), at)
+            }
+            override fun write(delete: Int, text: String, seen: Around): Boolean {
+                val c = connection ?: return false
+                c.beginBatchEdit()
+                try {
+                    if (delete > 0 && !c.deleteSurroundingText(delete, 0)) return false
+                    return c.commitText(text, 1)
+                } finally { c.endBatchEdit() }
+            }
+            override fun insert(text: String) =
+                connection?.let { it.commitText(text.atCursor(it.getTextAfterCursor(1, 0)?.firstOrNull()), 1) } == true
+            override fun done() { if (options.getBoolean("return", false)) previous() }
+        })
     }
 
     @Composable

@@ -54,6 +54,7 @@ class DictationTest {
         @Volatile var stops = 0
         @Volatile var cancelled = 0
         @Volatile var busy = false
+        @Volatile var say: (SpeechEvent) -> Unit = {}
         override suspend fun dictate(lang: String): Recording {
             starts++
             if (busy) throw SpeechException(Problem.MicBusy)
@@ -62,6 +63,7 @@ class DictationTest {
                 private val queue = Channel<SpeechEvent>(Channel.UNLIMITED)
                 override val events = queue.receiveAsFlow()
                 init {
+                    say = { queue.trySend(it) }
                     queue.trySend(SpeechEvent.Started)
                     queue.trySend(SpeechEvent.Level(.14f))
                     queue.trySend(SpeechEvent.Partial(listOf(Word("Meet me by the lake", 0.0, 1.0)), emptyList()))
@@ -130,8 +132,15 @@ class DictationTest {
     @Test fun keyboardChanges() = run(false, true)
     @Test fun floatingChanges() = run(true, true)
     @Test fun floating() = run(true)
+    @Test fun keyboardLive() = run(false, live = true)
+    @Test fun floatingLive() = run(true, live = true)
+    /** The way of Android 8–12: the whole field is set again. */
+    @Test fun floatingLiveLegacy() {
+        FloatingButton.legacy = true
+        try { run(true, live = true) } finally { FloatingButton.legacy = android.os.Build.VERSION.SDK_INT < 33 }
+    }
 
-    private fun run(floating: Boolean, changes: Boolean = false, options: Boolean = false) {
+    private fun run(floating: Boolean, changes: Boolean = false, options: Boolean = false, live: Boolean = false) {
         org.junit.Assume.assumeTrue("Needs an Android emulator", shell("getprop ro.kernel.qemu") == "1" ||
             shell("getprop ro.boot.qemu") == "1")
         ui.serviceInfo = ui.serviceInfo.apply {
@@ -218,6 +227,47 @@ class DictationTest {
                         app.getSystemService(ClipboardManager::class.java).primaryClip?.getItemAt(0)?.text?.toString() == expected
                     }
                 }
+                if (live) {
+                    fun words(vararg w: String) = w.mapIndexed { i, it -> Word(it, i.toDouble(), i + 1.0) }
+                    focus(0, "Hi there!", 3, 8)
+                    start()
+                    waitFor("first words") { value(0) == "Hi Meet me by the lake!" }
+                    script.say(SpeechEvent.Partial(words("Meet", "me", "by", "the"), words("late", "show")))
+                    waitFor("correction") { value(0) == "Hi Meet me by the late show!" }
+                    script.say(SpeechEvent.Partial(words("سلام،", "می‌آیم"), emptyList()))
+                    waitFor("Persian") { value(0) == "Hi سلام، می‌آیم!" }
+                    press("Cancel dictation")
+                    waitFor("selection back") { value(0) == "Hi there!" }
+
+                    focus(1)
+                    start()
+                    waitFor("words") { value(1) == "Meet me by the lake" }
+                    // The user types on, in the middle of a dictation.
+                    scene.onActivity { fields[1].append(", ok?") }
+                    script.say(SpeechEvent.Partial(words("Meet me by the lake", "tonight"), emptyList()))
+                    Thread.sleep(700)
+                    assertEquals("Meet me by the lake, ok?", value(1))
+                    waitFor("the next words") { value(1) == "Meet me by the lake, ok? tonight" }
+                    press("Cancel dictation")
+                    waitFor("only the last words go") { value(1) == "Meet me by the lake, ok?" }
+
+                    // A field that restarts its connection keeps the dictation; one that takes only a part loses nothing.
+                    focus(0)
+                    start()
+                    waitFor("before the restart") { value(0) == "Meet me by the lake" }
+                    val stops = script.stops
+                    scene.onActivity { it.getSystemService(InputMethodManager::class.java).restartInput(fields[0]) }
+                    Thread.sleep(600)
+                    assertEquals(stops, script.stops)
+                    finish()
+                    waitFor("after the restart") { value(0) == "Meet me by the lake " }
+                    scene.onActivity { fields[0].filters = arrayOf(android.text.InputFilter.LengthFilter(9)) }
+                    app.getSystemService(ClipboardManager::class.java).setPrimaryClip(clip("before the short field"))
+                    focus(0)
+                    start(); finish()
+                    copied()
+                    return@use
+                }
                 if (options) {
                     focus(0)
                     waitFor("automatic start") { script.starts == 1 }
@@ -277,12 +327,13 @@ class DictationTest {
                     } finally { test.runOnMainSync { app.model.stop() } }
                     waitFor("app finished") { !app.model.recordingNow }
                     start()
+                    waitFor("live Compose text") { compose.value == "Meet me by the lake Meet me by the lake" }
                     app.getSystemService(ClipboardManager::class.java).setPrimaryClip(clip("before app switch"))
                     shell("am start -a android.settings.SETTINGS")
                     waitFor("app switch") { script.stops == 2 }
                     app.getSystemService(android.app.ActivityManager::class.java).appTasks.first().moveToFront()
                     copied()
-                    assertEquals("Meet me by the lake ", compose.value)
+                    assertEquals("Meet me by the lake Meet me by the lake", compose.value)
                     return@use
                 }
                 focus(0, "Hi, !", 4)
@@ -307,7 +358,7 @@ class DictationTest {
                 start()
                 press("Cancel dictation")
                 waitFor("cancel") { script.cancelled > 0 }
-                assertEquals("", value(0))
+                waitFor("words taken back") { value(0) == "" }
                 script.busy = true
                 start()
                 waitFor("busy") { locate("Dictate") != null }
@@ -316,13 +367,15 @@ class DictationTest {
                 script.busy = false
                 app.getSystemService(ClipboardManager::class.java).setPrimaryClip(clip("before focus"))
                 start()
+                waitFor("words before the focus moves") { value(0) == "Meet me by the lake" }
                 focus(1)
                 copied()
-                assertEquals("", value(0))
+                assertEquals("Meet me by the lake", value(0))
                 assertEquals("", value(1))
                 app.getSystemService(ClipboardManager::class.java).setPrimaryClip(clip("before lock"))
                 focus(0)
                 start()
+                waitFor("words before the lock") { value(0) == "Meet me by the lake" }
                 val stops = script.stops
                 try {
                     shell("input keyevent KEYCODE_SLEEP")
@@ -332,7 +385,7 @@ class DictationTest {
                     shell("wm dismiss-keyguard")
                 }
                 copied()
-                assertEquals("", value(0))
+                assertEquals("Meet me by the lake", value(0))
                 assertEquals(8, script.starts)
                 assertEquals(6, script.stops)
                 assertEquals(1, script.cancelled)

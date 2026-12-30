@@ -70,7 +70,7 @@ class DictationSettings : ComponentActivity() {
             }
             Column(Modifier.widthIn(max = 600.dp).verticalScroll(rememberScrollState()).padding(horizontal = 18.dp),
                 verticalArrangement = Arrangement.spacedBy(14.dp)) {
-                Text("Hold to talk, or tap to start and tap again to finish. Words appear at the cursor. Earshot never sends them or saves them in Transcripts.",
+                Text("Hold to talk, or tap to start and tap again to finish. Words appear at the cursor while you speak. Earshot never sends them or saves them in Transcripts.",
                     Modifier.padding(horizontal = 4.dp), color = c.muted)
                 if (!mic) {
                     Text("Allow microphone access so Earshot can hear you while you dictate.")
@@ -91,7 +91,7 @@ class DictationSettings : ComponentActivity() {
                     finish()
                 }) { Text("Download a language") }
                 Section("Voice keyboard", Icons.Keyboard, keyboard) {
-                    Text("Android lets keyboards read what you type. Earshot skips password fields and checks the next character to space your words.", color = c.muted)
+                    Text("Android lets keyboards read what you type. Earshot skips password fields and reads the text around the cursor to place and correct your words.", color = c.muted)
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         FilledTonalButton({ startActivity(Intent(Settings.ACTION_INPUT_METHOD_SETTINGS)) }) {
                             Text(if (keyboard) "Manage keyboards" else "Enable keyboard")

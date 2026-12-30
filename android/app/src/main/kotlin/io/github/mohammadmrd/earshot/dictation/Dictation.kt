@@ -6,6 +6,7 @@ import android.content.*
 import android.content.pm.PackageManager
 import android.os.PersistableBundle
 import android.os.PowerManager
+import android.os.SystemClock
 import android.text.InputType.*
 import android.widget.Toast
 import androidx.compose.runtime.*
@@ -69,6 +70,9 @@ internal class Dictation(private val context: Context) {
     private var task: Job? = null
     private var released = CompletableDeferred<Unit>()
     private var copyOnly = false
+    private var live: LiveText? = null
+    /** Some apps restart their field when its text changes. It is the same one if our words are right there. */
+    fun follows() = active && !copyOnly && live?.here() == true
 
     fun tell(text: String) {
         Feedback.message = text
@@ -89,7 +93,7 @@ internal class Dictation(private val context: Context) {
 
     fun cancel() { task?.cancel() }
 
-    fun begin(multiline: Boolean, floating: Boolean = false, insert: (String) -> Boolean) {
+    fun begin(multiline: Boolean, floating: Boolean = false, spot: Spot) {
         if (active || !context.unlocked()) return
         Feedback.message = null
         val app = context.model
@@ -97,6 +101,11 @@ internal class Dictation(private val context: Context) {
         if (app.recordingNow) return tell("Microphone in use. Stop recording in Earshot first.")
         val paragraphs = multiline && context.options.getBoolean("paragraphs", false)
         val lang = app.lang
+        val live = LiveText(spot, SystemClock::uptimeMillis) { words ->
+            plain(words).let { if (paragraphs) it else it.replace(Regex("\\R+"), " ") }
+        }
+        this.live = live
+        live.begin()
         released = CompletableDeferred()
         copyOnly = false
         face = Face.Starting
@@ -108,6 +117,7 @@ internal class Dictation(private val context: Context) {
         task = CoroutineScope(Dispatchers.Main.immediate).launch {
             var recording: Recording? = null
             val words = mutableListOf<Word>()
+            var guess = emptyList<Word>()
             var missing = false
             var warning = false
             var needsPack = false
@@ -127,8 +137,12 @@ internal class Dictation(private val context: Context) {
                                 motion.mode = StringMotion.Mode.Live
                             }
                             is SpeechEvent.Level -> motion.level(event.rms)
-                            is SpeechEvent.Partial -> preview = plain(words.takeLast(16) + event.open + event.tail)
+                            is SpeechEvent.Partial -> {
+                                guess = event.open + event.tail
+                                preview = plain(words.takeLast(16) + guess)
+                            }
                             is SpeechEvent.Commit, is SpeechEvent.Replace, SpeechEvent.Reset -> {
+                                guess = emptyList()
                                 if (event !is SpeechEvent.Commit) words.clear()
                                 if (event is SpeechEvent.Commit) words += event.words
                                 if (event is SpeechEvent.Replace) words += event.words
@@ -149,20 +163,36 @@ internal class Dictation(private val context: Context) {
                     }
                     finish()
                 }
+                val typing = launch {
+                    while (true) {
+                        delay(250)
+                        if (!copyOnly && context.unlocked()) runCatching { live.show(words + guess) }
+                    }
+                }
                 withTimeoutOrNull(600_000) { released.await() } ?: finish()
+                typing.cancelAndJoin()
                 try { r.stop() } catch (e: CancellationException) { throw e }
                 catch (_: Exception) { warning = true; r.cancel() }
                 events.join()
                 recording = null
-                val raw = plain(words)
-                val text = if (paragraphs) raw else raw.replace(Regex("\\R+"), " ")
-                if (text.isBlank()) tell(if (warning) "Could not transcribe speech." else "No speech recognized.")
-                else {
-                    val placed = !copyOnly && context.unlocked() && runCatching { insert(text) }.getOrDefault(false)
+                // After an error the last guess is all there is of the end.
+                val all = if (missing || warning) words + guess else words.toList()
+                val text = live.format(all)
+                val open = !copyOnly && context.unlocked()
+                if (text.isBlank()) {
+                    if (open) runCatching { live.undo() }
+                    tell(if (warning) "Could not transcribe speech." else "No speech recognized.")
+                } else {
+                    val shown = open && runCatching { live.show(all, final = true) }.getOrDefault(false)
+                    val placed = if (live.readable) {
+                        if (shown) delay(150)
+                        shown && !copyOnly && runCatching { live.settled() }.getOrDefault(false)
+                    } else open && runCatching { spot.insert(text) }.getOrDefault(false)
+                    if (placed) spot.done()
                     val notice = when {
                         placed -> ""
                         runCatching { context.getSystemService(ClipboardManager::class.java).setPrimaryClip(clip(text)) }.isSuccess ->
-                            "Text copied. Paste it where you want it."
+                            if (live.active) "Dictation stopped. The whole text is also copied." else "Text copied. Paste it where you want it."
                         else -> "Could not insert or copy text."
                     }
                     val message = if (missing || warning) "Text may be incomplete. $notice" else notice
@@ -170,6 +200,7 @@ internal class Dictation(private val context: Context) {
                 }
                 if (needsPack && !copyOnly && context.unlocked()) context.settings()
             } catch (e: CancellationException) {
+                if (!copyOnly && context.unlocked()) runCatching { live.undo() }
                 throw e
             } catch (e: Exception) {
                 when ((e as? SpeechException)?.problem) {
@@ -186,6 +217,7 @@ internal class Dictation(private val context: Context) {
                 motion.mode = StringMotion.Mode.Idle
                 face = Face.Record
                 task = null
+                this@Dictation.live = null
             }
         }
     }

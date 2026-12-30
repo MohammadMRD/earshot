@@ -14,6 +14,7 @@ import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo
 import android.view.accessibility.AccessibilityNodeInfo.*
 import android.view.inputmethod.EditorInfo
+import android.view.inputmethod.SurroundingText
 import androidx.annotation.RequiresApi
 import androidx.compose.foundation.gestures.detectDragGestures
 import androidx.compose.foundation.layout.*
@@ -26,11 +27,20 @@ import androidx.compose.ui.unit.dp
 import io.github.mohammadmrd.earshot.ui.*
 import kotlin.math.roundToInt
 
-/** Only for editors without an input connection on Android 8–12. A failed action may still arrive late. */
-internal fun replaceText(node: AccessibilityNodeInfo, text: String): Boolean {
+@RequiresApi(31)
+internal fun around(s: SurroundingText): Around? {
+    val from = minOf(s.selectionStart, s.selectionEnd)
+    val to = maxOf(s.selectionStart, s.selectionEnd)
+    if (from < 0 || to > s.text.length) return null
+    return Around(s.text.substring(0, from), s.text.substring(from, to), s.text.getOrNull(to), if (s.offset < 0) -1 else s.offset + from)
+}
+
+/** Android 8–12, where the service has no input connection. A failed action may still arrive late. */
+internal fun replaceText(node: AccessibilityNodeInfo, text: String, delete: Int = 0): Boolean {
     val old = if (node.isShowingHintText) "" else node.text ?: ""
-    val start = minOf(node.textSelectionStart, node.textSelectionEnd)
-    val end = maxOf(node.textSelectionStart, node.textSelectionEnd)
+    // An empty field may not say where its cursor is.
+    val start = if (old.isEmpty()) 0 else minOf(node.textSelectionStart, node.textSelectionEnd) - delete
+    val end = if (old.isEmpty()) 0 else maxOf(node.textSelectionStart, node.textSelectionEnd)
     val length = old.length - (end - start) + text.length
     if (start < 0 || end > old.length || old.length >= 100_000 || length >= 100_000 ||
         (node.maxTextLength >= 0 && length > node.maxTextLength)) return false
@@ -46,6 +56,10 @@ internal fun replaceText(node: AccessibilityNodeInfo, text: String): Boolean {
 }
 
 class FloatingButton : AccessibilityService() {
+    internal companion object {
+        /** The tests also turn it on where they run. */
+        var legacy = Build.VERSION.SDK_INT < 33
+    }
     private val windows by lazy { getSystemService(WindowManager::class.java) }
     private val owners by lazy { Owners() }
     private val key = Dictation(this)
@@ -114,8 +128,10 @@ class FloatingButton : AccessibilityService() {
     @RequiresApi(33)
     override fun onCreateInputMethod() = object : InputMethod(this) {
         override fun onStartInput(attribute: EditorInfo, restarting: Boolean) {
-            generation++
-            key.interrupt()
+            if (!restarting || !key.follows()) {
+                generation++
+                key.interrupt()
+            }
             // The app may report its focus a moment after the editor starts.
             for (wait in longArrayOf(0, 400, 1200)) main.postDelayed({ refresh() }, wait)
         }
@@ -185,29 +201,53 @@ class FloatingButton : AccessibilityService() {
         val node = focused() ?: return hide()
         val target = node.identity()
         if (target != field || button?.isShown != true) return
-        val connection = if (Build.VERSION.SDK_INT >= 33) inputMethod?.currentInputConnection else null
         val multi = node.isMultiLine || (Build.VERSION.SDK_INT >= 33 &&
             (inputMethod?.currentInputEditorInfo?.inputType ?: 0) and android.text.InputType.TYPE_TEXT_FLAG_MULTI_LINE != 0)
-        key.begin(multi, floating = true) { text ->
-            val current = focused() ?: return@begin false
-            if (current.identity() != target || field != target) return@begin false
-            val end = maxOf(current.textSelectionStart, current.textSelectionEnd)
-            val next = if (current.isShowingHintText) null else current.text?.getOrNull(end)
-            val insertion = text.atCursor(next)
-            when {
-                Build.VERSION.SDK_INT >= 33 -> {
-                    if (connection == null) return@begin false
-                    val after = if (current.isEditable) next else connection.getSurroundingText(0, 1, 0)?.let {
-                        it.text.getOrNull(maxOf(it.selectionStart, it.selectionEnd))
-                    }
-                    connection.commitText(text.atCursor(after), 1, null)
-                    true
-                }
-                current.actionList.any { it.id == ACTION_SET_TEXT } -> replaceText(current, insertion)
-                Build.VERSION.SDK_INT < 29 -> paste(target, insertion)
-                else -> false
+        key.begin(multi, floating = true, spot = object : Spot {
+            private fun here() = focused()?.takeIf { it.identity() == target && field == target }
+            /** Android 8–12. The service is not told about text changes, so ask the app again. */
+            private fun fresh() = here()?.takeIf {
+                it.refresh() && it.identity() == target && it.isEditable && !it.isPassword && (it.inputType == 0 || !privateField(it.inputType))
             }
-        }
+            private fun AccessibilityNodeInfo.edits() = actionList.any { it.id == ACTION_SET_TEXT }
+
+            override fun around(count: Int): Around? {
+                if (!legacy) {
+                    here() ?: return null
+                    return inputMethod?.currentInputConnection?.getSurroundingText(count, 1, 0)?.let(::around)
+                }
+                return fresh()?.let { around(it, count) }
+            }
+            private fun around(node: AccessibilityNodeInfo, count: Int): Around? {
+                if (!node.edits()) return null
+                val text = if (node.isShowingHintText) "" else node.text?.toString() ?: return null
+                val from = minOf(node.textSelectionStart, node.textSelectionEnd)
+                val to = maxOf(node.textSelectionStart, node.textSelectionEnd)
+                if (text.isEmpty()) return Around("", "", null, 0)
+                if (from < 0 || to > text.length) return null
+                return Around(text.substring(maxOf(0, from - count), from), text.substring(from, to), text.getOrNull(to), from)
+            }
+            override fun write(delete: Int, text: String, seen: Around): Boolean {
+                // This sets the whole text, so nothing may have changed since it was read.
+                if (legacy) return fresh()?.takeIf { around(it, seen.before.length) == seen }?.let { replaceText(it, text, delete) } == true
+                here() ?: return false
+                val connection = inputMethod?.currentInputConnection ?: return false
+                if (delete > 0) connection.deleteSurroundingText(delete, 0)
+                connection.commitText(text, 1, null)
+                return true
+            }
+            override fun insert(text: String): Boolean {
+                val node = (if (legacy) fresh() else here()) ?: return false
+                val next = if (node.isShowingHintText) null
+                    else node.text?.getOrNull(maxOf(node.textSelectionStart, node.textSelectionEnd))
+                return when {
+                    !legacy -> write(0, text.atCursor(next), Around("", "", next))
+                    node.edits() -> replaceText(node, text.atCursor(next))
+                    Build.VERSION.SDK_INT < 29 -> paste(target, text.atCursor(next))
+                    else -> false
+                }
+            }
+        })
         main.removeCallbacks(check)
         main.postDelayed(check, 250)
     }
