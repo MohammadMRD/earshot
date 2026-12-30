@@ -16,14 +16,15 @@ Earshot turns speech into text on your own device. Download a language once, 30 
 
 **Built on [TinyASR](https://huggingface.co/TelegramMessenger/TinyASR), Telegram's open speech recognition models** for 75 languages, small enough to run on a phone.
 
-| | Web | Mac |
-| --- | --- | --- |
-| Live dictation | ✓ | ✓ |
-| Audio and video files | ✓ | ✓ |
-| Calls in Teams, Mattermost, a browser or any other app | | ✓ |
-| Dictate into the text field of any app | | ✓ |
-| Works offline | ✓ | ✓ |
-| Runs on | Browsers with WebAssembly SIMD, tested in Chrome | Apple silicon, macOS 15 or later |
+| | Web | Mac | Android |
+| --- | --- | --- | --- |
+| Live dictation | ✓ | ✓ | ✓ |
+| Audio and video files | ✓ | ✓ | ✓ |
+| Dictate into other apps, with live words in the text field | | ✓ | ✓ |
+| Calls in Teams, Mattermost, a browser or any other app | | ✓ | |
+| Keeps recording in the background | | ✓ | ✓ |
+| Works offline | ✓ | ✓ | ✓ |
+| Runs on | Browsers with WebAssembly SIMD, tested in Chrome | Apple silicon, macOS 15 or later | Android 8 or later |
 
 ## Earshot for the web
 
@@ -60,7 +61,7 @@ A native SwiftUI app. It records your microphone as **Me** and the sound of the 
   </picture>
 </p>
 
-**Dictate anywhere.** Hold <kbd>⌃</kbd><kbd>⌥</kbd><kbd>Space</kbd> and speak, or press <kbd>⌃</kbd><kbd>⌥</kbd><kbd>D</kbd> to start and again to finish. The text appears at your cursor. Earshot never presses Return for you.
+**Dictate anywhere.** Hold <kbd>⌃</kbd><kbd>⌥</kbd><kbd>Space</kbd> and speak, or press <kbd>⌃</kbd><kbd>⌥</kbd><kbd>D</kbd> to start and again to finish. Your words appear at the cursor while you speak, and Earshot corrects them there as it understands more. In apps that do not allow this, the text arrives when you finish. Cancel takes it back. Earshot never presses Return for you.
 
 <p align="center"><img src="docs/images/mac-dictation.png" width="420" alt="The floating dictation panel with live words, the time, Cancel and Finish"></p>
 
@@ -81,6 +82,35 @@ open build/Earshot.app
 
 For that you need the Xcode Command Line Tools, Node.js and Rust. [mac/README.md](mac/README.md) has the details, the permissions macOS asks for, and the limits.
 
+## Earshot for Android
+
+A native app in Kotlin and Jetpack Compose. It records with the screen off, reads audio and video files that you open or share with it, and keeps a history you can search, play and export.
+
+<p align="center">
+  <img src="docs/images/android-recording-light.png" width="220" alt="The Android app while recording, with words that are not final yet in grey">
+  <img src="docs/images/android-keyboard-light.png" width="220" alt="The voice keyboard writing live words into the text field of another app">
+  <img src="docs/images/android-persian-dark.png" width="220" alt="A finished Persian transcript in the dark theme, set right to left">
+</p>
+
+**Dictate into other apps.** There are two ways, both off until you turn them on under the keyboard icon at the top of the app:
+
+- **Voice keyboard.** Switch to it like to any other keyboard, tap or hold the key, and speak.
+- **Floating button.** It appears beside your own keyboard when a text field is active, so you can go on typing by hand. It uses Android's accessibility service.
+
+Your words appear in the field while you speak and are corrected in place. If you type in between, Earshot leaves your text alone and continues at the cursor. Password fields are skipped, and Earshot never sends a message for you.
+
+### Build it
+
+There is no download yet. With Java 17, Node.js, Rust and an accepted Android SDK licence, this fetches the rest of the tools and builds the app:
+
+```sh
+git clone https://github.com/MohammadMRD/earshot.git
+cd earshot
+android/setup.sh
+```
+
+The app is new and has been tested mostly on an Android 15 emulator, so please [report](https://github.com/MohammadMRD/earshot/issues) what goes wrong on your phone. If Android refuses the floating button, open **App info**, tap **⋮** and choose **Allow restricted settings**.
+
 > [!IMPORTANT]
 > Ask everyone in a call before you record it. In many places the law requires it.
 
@@ -91,9 +121,10 @@ Telegram's TinyASR models are very small. They are quick and good for their size
 ## Build and contribute
 
 ```
-web/    the web app: React, Tailwind, shadcn/ui, WebAssembly in workers
-mac/    the Mac app: SwiftUI, Core Audio, the same engine compiled natively
-docs/   how it works, privacy, languages
+web/      the web app: React, Tailwind, shadcn/ui, WebAssembly in workers
+mac/      the Mac app: SwiftUI, Core Audio, the same engine compiled natively
+android/  the Android app: Kotlin, Jetpack Compose, the same engine through JNI
+docs/     how it works, privacy, languages
 ```
 
 ```sh

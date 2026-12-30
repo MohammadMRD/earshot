@@ -15,6 +15,19 @@ Everything lies in `~/Library/Application Support/Earshot`: language packs, tran
 | --- | --- |
 | Microphone | Your side of a recording, and dictation |
 | System Audio Recording | The sound of the app you choose. If you choose all sound, everything the Mac plays except Earshot |
-| Accessibility | To press ⌘V when a dictation is finished. Without it, the text is copied for you to paste |
+| Accessibility | To check text at the cursor and update your words as you speak, or press ⌘V when you finish. Without it, the text is copied for you to paste |
 
-Dictated text is not kept in the history, and its audio is deleted once the text is placed. The text passes through the clipboard for about a second; then your earlier clipboard comes back. Nothing is inserted while a password field is active.
+Dictated text is not kept in the history, and its audio is deleted once the text is placed. Live dictation leaves the clipboard alone. Earshot holds the replaced selection until you finish so Cancel can restore it. If live editing is unavailable, Earshot lends the clipboard to a paste for about a second and restores it after the paste. If the field disappears, your words are copied for you to paste. Nothing is inserted while a password field is active.
+
+## Android
+
+Language packs, transcripts and recordings lie in the app's private storage. Deleting a transcript deletes its audio, and uninstalling the app removes everything.
+
+| Permission | What for |
+| --- | --- |
+| Microphone | Recording and dictation |
+| Notifications | To show that a recording is running, with a Stop button |
+| Voice keyboard, if you enable it | To write your words into the field you are in. It reads the text around the cursor to place and correct them |
+| Accessibility, if you enable the floating button | To find the active text field and write into it. It reads that field, and on Android 8 to 12 sets its whole text again |
+
+Dictated text is not kept in the history, and its audio is deleted after use. Password fields are skipped. If the field changes or the screen locks, your words are copied to the clipboard instead.

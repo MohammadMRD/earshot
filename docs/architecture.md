@@ -1,6 +1,6 @@
 # How Earshot works
 
-Both apps use the same engine, [tinyasr](https://github.com/dkaraush/tinyasr) at commit `8bdecc4`, and the same language packs, pinned to one revision of [TelegramMessenger/TinyASR](https://huggingface.co/TelegramMessenger/TinyASR). `web/public/packs.js` is the single list of packs with sizes and SHA-256 hashes; the Mac build generates its own list from it.
+All three apps use the same engine, [tinyasr](https://github.com/dkaraush/tinyasr) at commit `8bdecc4`, and the same language packs, pinned to one revision of [TelegramMessenger/TinyASR](https://huggingface.co/TelegramMessenger/TinyASR). `web/public/packs.js` is the single list of packs with sizes and SHA-256 hashes; the Mac and Android builds generate their own lists from it.
 
 ```mermaid
 flowchart LR
@@ -24,6 +24,12 @@ flowchart LR
 - **Tracks.** `Tracks.swift` puts both sides on one clock and writes them to disk as they arrive, so a crash leaves playable files.
 - **Recognition.** `Engine.swift` reads behind the writer. If it falls behind, text comes later, but no audio is lost.
 - **Interface.** `API.swift` is the line between the core and the SwiftUI app. `--fake` starts the app with a scripted core for development.
-- **Dictation.** `Dictation.swift` holds the shortcuts, the floating panel, and lending and restoring the clipboard.
+- **Dictation.** `Dictation.swift` handles shortcuts and the floating panel. `LiveText.swift` updates the same field through Accessibility as you speak. If live editing is unavailable, `Dictation.swift` pastes the finished text or copies it for you.
+
+## Android
+
+- **Engine.** `core/Native.kt` and `jni.c` call the same C interface as the Mac app, built for arm64, 32-bit ARM and x86-64.
+- **Recording.** `Record.kt` writes to disk first and `Decoder.kt` reads behind it, so a slow phone delays text but loses no sound. A foreground service keeps it going with the screen off.
+- **Dictation.** `VoiceKeyboard.kt` is an input method, `FloatingButton.kt` an accessibility service. `LiveText.kt` writes the words at the cursor and corrects them there; before it removes anything, it checks that its own text is still in place. Android 13 and later offer the service an input connection; before that it sets the text of the field.
 
 More detail and the known limits are in [web/README.md](../web/README.md) and [mac/README.md](../mac/README.md).
