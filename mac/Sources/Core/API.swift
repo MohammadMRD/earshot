@@ -25,7 +25,8 @@ public struct AudioApp: Identifiable, Hashable, Sendable {
 public enum Source: Hashable, Sendable {
   case microphone
   /// Microphone as `.me`, plus these apps' sound as `.others`. An empty list means all sound on the Mac except Earshot's.
-  case call(apps: [String])
+  /// A muted call starts without requesting access to or opening the microphone.
+  case call(apps: [String], muted: Bool = false)
 }
 
 public enum CoreEvent: Sendable {
@@ -38,13 +39,17 @@ public enum CoreEvent: Sendable {
   case reset(Speaker)
   case language(Speaker, String, Double?)
   case missingPack(lang: String, file: String)
+  /// This side has gone on for a while in a language other than the one it is written in. `file` is the pack for it,
+  /// installed or not. Said once for each language and side of a recording. Nothing changes until `Recording.write`.
+  case otherLanguage(Speaker, lang: String, file: String)
   /// 0...1, about 30 times a second per speaker.
   case level(Speaker, Float)
   case progress(Double)
   /// Seconds of audio recorded but not yet transcribed. Sent when it matters, and 0 when caught up.
   case behind(Double)
   /// The recording goes on, but the user should know (device changed, one side silent, an app quit).
-  case warning(String)
+  /// Urgent: something is being lost, or the user has to do something about it.
+  case warning(String, urgent: Bool = false)
 }
 
 public enum CoreError: Error, Equatable, Sendable {
@@ -61,6 +66,10 @@ public protocol Recording: Sendable {
   var id: UUID { get }
   /// Ends capture, transcribes what is left, then returns. Safe to call twice.
   func stop() async throws -> RecordingFiles
+  /// Writes this side in another installed language from where it was first heard. Earlier text stays.
+  func write(_ side: Speaker, in lang: String)
+  /// The microphone of a call is closed and its side stays silent until it is opened again. Nothing it hears is stored.
+  func mute(_ on: Bool)
 }
 
 /// `lang` is an exact language code from a pack, or "auto" to detect among installed packs.

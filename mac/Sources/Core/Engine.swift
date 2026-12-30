@@ -43,6 +43,11 @@ final class Listener {
         handle = lid
         guard vad.withUnsafeBytes({ tinylid_set_vad(lid, $0.bindMemory(to: UInt8.self).baseAddress, $0.count) }) == 0 else { throw CoreError.engine("Language detection is unavailable. Choose a language.") }
     }
+    func speech(_ x: [Float]) -> [Float] {
+        var out = [Float](repeating: 0, count: x.count)
+        let n = tinylid_speech(handle, x, x.count, &out)
+        return Array(out.prefix(Int(max(0, n))))
+    }
     deinit { tinylid_free(handle) }
 }
 /// Shares loaded models between recordings, and keeps them ten minutes after their last use so that the next one starts at once.
@@ -83,7 +88,9 @@ final class LanguageChoice {
     static let limit = 60 * 16000
     private let store: Store, installed: [Catalog.Entry], side: Speaker, emit: Emit
     private(set) var lang: String, pack: Catalog.Entry
-    private var listener: Listener?, step = 0, searched = 0, found = [Float](), confirmed = false, missing = "", known = true
+    private let pool: ModelPool?
+    private var listener: Listener?, step = 0, searched = 0, found = [Float](), confirmed = false, known = true
+    private(set) var missing = Set<String>()
     private var lid: OpaquePointer? { listener?.handle }
     static func check(_ store: Store, _ lang: String) throws {
         guard store.installed.contains(where: { lang == "auto" || $0.langs.contains(lang) }) else { throw CoreError.noPack }
@@ -91,6 +98,7 @@ final class LanguageChoice {
     init(_ pool: ModelPool, _ requested: String, _ side: Speaker, _ emit: @escaping Emit) throws {
         let store = pool.store
         self.store = store; self.side = side; self.emit = emit
+        self.pool = requested == "auto" ? pool : nil
         installed = store.installed
         guard requested == "auto" else {
             guard let found = installed.first(where: { $0.langs.contains(requested) }) else { throw CoreError.noPack }
@@ -102,19 +110,17 @@ final class LanguageChoice {
         if let last = store.saved("language"), let found = installed.first(where: { $0.langs.contains(last) }) { pack = found; lang = last }
         else if let first = store.preferred(installed) { (pack, lang) = first; known = false }
         else { throw CoreError.noPack }
-        listener = try pool.listener()
         emit(.language(side, lang, 0))
     }
-    var listening: Bool { listener != nil && step < Self.steps.count }
-    func speech(_ x: [Float]) -> [Float] {
-        var out = [Float](repeating: 0, count: x.count)
-        let n = tinylid_speech(lid, x, x.count, &out)
-        return Array(out.prefix(Int(max(0, n))))
+    var listening: Bool { pool != nil && step < Self.steps.count }
+    func speech(_ x: [Float]) throws -> [Float] {
+        if listener == nil { listener = try pool?.listener() }
+        return listener?.speech(x) ?? []
     }
     /// Live: called with everything heard so far, of which only the new part is searched for speech. True: another language, start over with it.
-    func hear(_ x: [Float], last: Bool) -> Bool {
+    func hear(_ x: [Float], last: Bool) throws -> Bool {
         guard listening, last || x.count - searched >= 16000 else { return false }
-        found += speech(Array(x[searched...])); searched = x.count
+        found += try speech(Array(x[searched...])); searched = x.count
         let before = (pack.file, lang)
         if found.count >= Self.steps[step].0 * 16000 {
             let (seconds, threshold) = Self.steps[step]
@@ -155,7 +161,7 @@ final class LanguageChoice {
             guard let home = store.catalog.models.first(where: { store.variant($0, heard) != nil }) else { continue }
             guard let found = installed.first(where: { $0.file == home.file }) ?? installed.first(where: { store.variant($0, heard) != nil }),
                   let tag = store.variant(found, heard) else {
-                if sure, best, missing != heard { missing = heard; emit(.missingPack(lang: heard, file: home.file)) }
+                if sure, best, missing.insert(heard).inserted { emit(.missingPack(lang: heard, file: home.file)) }
                 continue
             }
             if !(sure && best), p < unsure ?? 1, unsure == nil || p < 0.1 || p < 0.6 * among { return false }
@@ -172,6 +178,7 @@ final class LanguageChoice {
 /// One live side: 16 kHz audio in, events out, for as long as the recording lasts.
 final class LiveDecoder {
     private let choice: LanguageChoice, pool: ModelPool, side: Speaker, emit: Emit, segment: Int
+    private var watch: LanguageWatch?, reported = [String: Int]()
     private var model: Model, loaded: (pack: Catalog.Entry, lang: String), session: OpaquePointer?
     /// Frames heard in all, and where the session began.
     private var frames = 0
@@ -237,14 +244,20 @@ final class LiveDecoder {
         try feed(kept)
     }
     func push(_ x: [Float]) throws {
+        let choosing = choice.listening
         frames += x.count
         recent += x
         if choice.listening {
             kept += x
             if !heard, kept.count > 5 * 16000 { kept.removeFirst(kept.count - 3 * 16000) }
         }
-        if heard, choice.listening, choice.hear(kept, last: false) { try switchLanguage() } else { try feed(x) }
-        if !choice.listening { kept = [] }
+        if heard, choice.listening, try choice.hear(kept, last: false) { try switchLanguage() } else { try feed(x) }
+        if !choice.listening {
+            kept = []
+            if watch == nil { watch = LanguageWatch(pool, choice.lang, from: choosing ? frames : frames - x.count) }
+            watch?.push(x, at: frames, heard: heard)
+            report()
+        }
         let since = lastEnd.map { Int($0 * 16000) } ?? offset, needed = frames - (nextStart != nil ? since : max(since, frames - 5 * 16000))
         if recent.count > needed + 16000 { recent.removeFirst(recent.count - max(0, needed)) }
         // The engine keeps a session's words to format them, so a long recording takes several.
@@ -256,6 +269,48 @@ final class LiveDecoder {
             try begin()
             try feed(lead)
         }
+    }
+    func report(last: Bool = false) {
+        for (code, frame) in watch?.take(last: last) ?? [:] {
+            let store = pool.store
+            guard let pack = store.installed.first(where: { store.variant($0, code) != nil })
+                    ?? store.catalog.models.first(where: { store.variant($0, code) != nil }),
+                  let lang = store.variant(pack, code), base(lang) != base(choice.lang),
+                  !choice.missing.contains(code), reported[base(lang)] == nil else { continue }
+            reported[base(lang)] = frame
+            emit(.otherLanguage(side, lang: lang, file: pack.file))
+        }
+    }
+    /// Prepare the replacement before giving up a working session.
+    func write(_ lang: String) -> Bool {
+        guard lang != choice.lang else { return false }
+        var err = [CChar](repeating: 0, count: 512)
+        guard let pack = pool.store.installed.first(where: { $0.langs.contains(lang) }),
+              let other = try? pool.model(pack),
+              let fresh = tinyasr_session_new(other.handle, lang, nil, 1, 0, &err, 512) else {
+            emit(.warning("Cannot write in \(lang). Check that its language pack is installed.", urgent: true))
+            return false
+        }
+        let all = settled + words
+        var at = reported[base(lang)] ?? frames
+        // A two-second block can include the tail of the preceding sentence.
+        if let gap = zip(all, all.dropFirst()).first(where: { a, b in
+            abs(a.end - Double(at) / 16000) <= 2 && b.start - a.end >= 1
+        }) {
+            at = Int((gap.0.end + 0.5) * 16000)
+        }
+        // Keep whole words. Start in the pause before the first stretch, even across a renewal.
+        settled = Array(all.prefix { $0.end <= Double(at) / 16000 })
+        let end = Int((settled.last?.end ?? 0) * 16000)
+        offset = max(end, at - 16000)
+        tinyasr_session_free(session)
+        session = fresh; model = other; loaded = (pack, lang)
+        words = []; lastEnd = nil; nextStart = nil
+        frames = offset; kept = []; recent = []; heard = false
+        watch = LanguageWatch(pool, lang, from: offset)
+        choice.keep(pack, lang)
+        emit(.replace(side, settled))
+        return true
     }
     /// Ends the session after its last committed word, in a pause if one comes soon enough, and gives the next one all sound since then.
     private func renew() throws {
@@ -295,8 +350,17 @@ final class LiveDecoder {
         try begin()
     }
     func finish() throws {
-        if choice.listening, choice.hear(kept, last: true) { try switchLanguage() }
+        if heard, choice.listening, try choice.hear(kept, last: true) { try switchLanguage() }
+        report(last: true)
         try close()
+    }
+    /// Finish the last words even if the microphone reopens before a natural pause.
+    func pause() throws {
+        guard frames > offset else { return }
+        try finish()
+        settled += words; offset = frames
+        kept = []; recent = []; heard = false
+        try begin()
     }
     /// Commits what has been heard, quickly.
     func close() throws { try handle(tinyasr_session_finish(session)) }
@@ -338,10 +402,10 @@ func transcribeFile(_ url: URL, pool: ModelPool, lang: String, emit: @escaping E
         var speech = [Float](), window = [Float]()
         try read { x in
             window += x
-            if window.count >= LanguageChoice.limit { speech += choice.speech(window); window = [] }
+            if window.count >= LanguageChoice.limit { speech += try choice.speech(window); window = [] }
             return speech.count < 30 * 16000
         }
-        choice.file(speech.count < 30 * 16000 ? speech + choice.speech(window) : speech)
+        try choice.file(speech.count < 30 * 16000 ? speech + choice.speech(window) : speech)
     }
     let model = try pool.model(choice.pack)
     var err = [CChar](repeating: 0, count: 512)

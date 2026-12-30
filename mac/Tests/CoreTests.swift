@@ -22,13 +22,16 @@ final class Box<T>: @unchecked Sendable {
     var get: T { update { $0 } }
 }
 final class Log: @unchecked Sendable {
+    let urgent = Box([String]())
     let words = Box([Speaker: [Word]]()), starts = Box(0), resets = Box(0), warnings = Box([String]()), behind = Box(0.0)
     func emit(_ e: CoreEvent) {
         switch e {
         case .started: starts.update { $0 += 1 }
         case .replace(let s, let w): words.update { $0[s] = w }
         case .reset(let s): words.update { $0[s] = [] }; resets.update { $0 += 1 }
-        case .warning(let text): warnings.update { $0.append(text) }
+        case .warning(let text, let act):
+            warnings.update { $0.append(text) }
+            if act { urgent.update { $0.append(text) } }
         case .behind(let s): behind.update { $0 = s }
         case .commit(let s, let w): words.update { $0[s, default: []].append(contentsOf: w) }
         default: break
@@ -191,14 +194,18 @@ func crash(_ core: LiveCore) async throws {
     _ = try await core.transcribe(others, lang: "en") { log.emit($0) }
     try require(log.text(.me).lowercased().contains("speech"), "Killed recording transcribes to: " + log.text(.me))
     try require(try AVAudioPlayer(contentsOf: files.me).duration > 5, "Killed recording does not play")
+    try require(Track.length(files.me) == Track.length(others), "Crash while muted left unequal tracks")
+    let silent = try pcm(files.me)
+    try require(!silent.isEmpty && silent.allSatisfy { $0 == 0 }, "Recovered microphone was not silent")
     print("PASS crash: killed with SIGKILL while recording,", files.duration, "s found, playable and transcribed")
 }
 func crashing(_ root: URL, _ mark: URL) async throws {
     let core = LiveCore(root: root, resources: local("build/Earshot.app/Contents/Resources")), now = Box(100.0)
-    let rec = try DiskRecording(pool: core.pool, sides: Speaker.allCases, lang: "en", clock: { now.get }) { _ in }
+    let rec = try DiskRecording(pool: core.pool, sides: Speaker.allCases, lang: "en", muted: true, clock: { now.get }) { _ in }
     let x = try pcm(english)
     for side in Speaker.allCases { let t = rec.journal.tracks[side]!; t.writer.sync { t.append(x, rate: 16000, at: 100) } }
     try rec.id.uuidString.write(to: mark, atomically: true, encoding: .utf8)
+    defer { withExtendedLifetime(rec) {} }
     try await Task.sleep(nanoseconds: 60_000_000_000)
 }
 /// A file size limit stands in for a full disk.
@@ -265,6 +272,7 @@ func muted(_ core: LiveCore) throws {
     let quiet = [Float](repeating: 0, count: 4096)
     var heard = 0, longest = 0
     for _ in 0..<(65 * 16000 / 4096) { try d.push(quiet); heard += quiet.count; longest = max(longest, heard - d.offset) }
+    try require(core.pool.loaded == 1, "Loaded language model on silence")
     try require(longest < segment + 4096, "One session heard \(longest / 16000) s of silence")
     let x = try pcm(clip)
     for i in stride(from: 0, to: x.count, by: 4096) { try d.push(Array(x[i..<min(x.count, i + 4096)])) }
@@ -286,6 +294,7 @@ func failing(_ core: LiveCore) async throws {
     let files = try await rec.stop()
     try require(log.text(.me).lowercased().contains("speech") && log.resets.get == 2, "No recovery: \(log.resets.get) " + log.text(.me))
     try require(files.duration == 6 && Track.length(files.others!) == 96000, "Audio lost with the engine")
+    try require(log.urgent.get.count == 2 && log.urgent.get[0].contains("stopped") && log.urgent.get[1].contains("incomplete"), "Urgent warnings: \(log.urgent.get)")
     print("PASS engine failure: restarted from disk; a lasting failure still delivers the audio")
 }
 
@@ -459,24 +468,214 @@ final class Partly: SoundSource, @unchecked Sendable {
             for k in 0... { if stopped.get { return }; t.writer.async { t.append(tone(300, 16000, from: 0, count: 160), rate: 16000, at: begin + Double(k) / 100) }; usleep(10000) }
         } }
     }
+    func mute(_ on: Bool) {}
     func stop() { stopped.update { $0 = true } }
 }
+/// The last device block is still in flight when the user presses mute.
+final class CallInput: SoundSource, @unchecked Sendable {
+    let me: Track, other: Track
+    var onStop: (@Sendable () -> Void)?
+    let changes = Box([Bool]()), pending = Box<(@Sendable () -> Void)?>(nil)
+    init(_ journal: Journal) { me = journal.tracks[.me]!; other = journal.tracks[.others]! }
+    func start() {
+        changes.update { $0.append(me.muted) }
+        for track in me.muted ? [other] : [me, other] {
+            track.writer.sync { track.append([Float](repeating: 0.1, count: 1600), rate: 16000, at: track.origin) }
+        }
+    }
+    func mute(_ on: Bool) {
+        if on { pending.update { let block = $0; $0 = nil; return block }?() }
+        changes.update { $0.append(on) }
+    }
+    func stop() { onStop?() }
+}
+
+private func until(_ condition: () -> Bool, _ why: String) async throws {
+    for _ in 0..<1000 {
+        if condition() { return }
+        try await Task.sleep(nanoseconds: 10_000_000)
+    }
+    throw Failure(why)
+}
+
+func callMute(_ core: LiveCore) async throws {
+    let now = Box(100.0), log = Log(), levels = Box([Float]())
+    let replies = Box([@Sendable (Bool) -> Void]()), granted = Box(false), writing = Box("")
+    var input: CallInput!
+    let rec = try DiskRecording(pool: core.pool, sides: Speaker.allCases, lang: "en", muted: true,
+        permission: { answer in
+            if granted.get { answer(true) } else { replies.update { $0.append(answer) } }
+        }, clock: { now.get }, emit: { e in
+            if case .language(.me, let lang, _) = e { writing.update { $0 = lang } }
+            if case .level(.me, let level) = e { levels.update { $0.append(level) } }
+            log.emit(e)
+        }) { journal, _ in input = CallInput(journal); return input }
+    let mic = input.me
+    try require(input.changes.get == [true] && log.starts.get == 1 && log.warnings.get.isEmpty && replies.get.isEmpty, "Muted start")
+    mic.writer.sync { mic.append([Float](repeating: 1, count: 16000), rate: 16000, at: 100) }
+    try require(mic.state.count == 0 && levels.get.isEmpty, "Muted input reached disk or meter")
+    rec.mute(false)
+    try await until({ replies.get.count == 1 }, "Permission not requested")
+    rec.mute(true)
+    replies.get[0](true)
+    rec.mute(false)
+    try await until({ replies.get.count == 2 }, "Second permission not requested")
+    replies.get[1](false)
+    try await until({ log.urgent.get.count == 1 }, "Missing refusal warning")
+    try require(mic.muted && !input.changes.get.contains(false), "Stale grant reopened microphone")
+    now.update { $0 = 101 }
+    rec.mute(false)
+    try await until({ replies.get.count == 3 }, "Cannot retry permission")
+    replies.get[2](true)
+    try await until({ input.changes.get.last == false }, "Did not resume")
+    let voice = try pcm(english), end = 101 + Double(voice.count) / 16000
+    now.update { $0 = end }
+    input.pending.update { $0 = {
+        mic.writer.sync {
+            mic.append(voice + [Float](repeating: 1, count: 16000), rate: 16000, at: 101)
+            mic.append([Float](repeating: 1, count: 16000), rate: 16000, at: end)
+        }
+    } }
+    rec.mute(true)
+    try await until({ log.text(.me).lowercased().contains("today") }, "Last words not committed during mute")
+    try require(levels.get.last == 0 && (levels.get.max() ?? 1) < 0.35, "Muted samples reached meter")
+    rec.write(.me, in: "fa")
+    try await until({ writing.get == "fa" }, "Language change ignored while muted")
+    granted.update { $0 = true }
+    DispatchQueue.concurrentPerform(iterations: 40) { rec.mute($0.isMultiple(of: 2)) }
+    rec.mute(true)
+    now.update { $0 = end + 2 }
+    rec.mute(false)
+    try await until({ !mic.muted && input.changes.get.last == false }, "Last unmute lost")
+    mic.writer.sync { mic.append([Float](repeating: 0.2, count: 16000), rate: 16000, at: end + 2) }
+    now.update { $0 = end + 3 }
+    let files = try await rec.stop(), changes = input.changes.get
+    rec.mute(true)
+    rec.mute(false)
+    try require(mic.muted && changes == input.changes.get, "Mute after stop")
+    let count = voice.count + 64000
+    try require(Track.length(files.me) == count && Track.length(files.others!) == count, "Muted call length")
+    let y = try mic.read(from: 0, count: count)
+    try require(y.prefix(16000).allSatisfy { $0 == 0 } && y[(16000 + voice.count)..<(48000 + voice.count)].allSatisfy { $0 == 0 }, "Muted samples on disk")
+    try require(y[count - 8000] > 0.19 && log.text(.me).lowercased().contains("speech"), "Lost pre-mute or resumed audio")
+    let single = try DiskRecording(pool: core.pool, sides: [.me], lang: "en", clock: { now.get }) { _ in }
+    single.mute(true)
+    try require(!single.journal.tracks[.me]!.muted, "Muted a microphone-only recording")
+    now.update { $0 += 0.1 }
+    _ = try await single.stop()
+    print("PASS call mute: permission, delayed blocks, final words, meter, toggles, resume and alignment")
+}
+
+func boundedStop(_ core: LiveCore) async throws {
+    let now = Box(0.0), samples = [Float](repeating: 0.125, count: 1600)
+    func another() async throws {
+        let rec = try DiskRecording(pool: core.pool, sides: [.me], lang: "en", clock: { 0 }) { _ in }
+        let mic = rec.journal.tracks[.me]!
+        mic.writer.sync { mic.append(samples, rate: 16000, at: 0) }
+        let files = try await rec.stop()
+        try require(files.duration > 0.09, "Next recording failed")
+    }
+    // A driver delivers its last buffer, then never comes back until after the next recording.
+    let release = DispatchSemaphore(value: 0), done = Box(false), log = Log(), levels = Box([Float]())
+    defer { release.signal() }
+    let rec = try DiskRecording(pool: core.pool, sides: Speaker.allCases, lang: "en", drainTime: 0.6,
+        clock: { now.get }, emit: { e in
+            if case .level(_, let level) = e { levels.update { $0.append(level) } }
+            log.emit(e)
+        }) { journal, emit in
+            let input = CallInput(journal), tracks = Array(journal.tracks.values)
+            input.onStop = {
+                for track in tracks {
+                    track.writer.sync {
+                        track.append(samples + [Float](repeating: 1, count: 1600), rate: 16000, at: 0.9)
+                        track.append([Float](repeating: 1, count: 1600), rate: 16000, at: 1)
+                        track.pad(to: 32000)
+                    }
+                }
+                release.wait()
+                for track in tracks { track.writer.sync { track.append(samples, rate: 16000, at: 0.8); track.pad(to: 32000) } }
+                emit(.warning("late driver", urgent: true))
+                done.update { $0 = true }
+            }
+            return input
+        }
+    now.update { $0 = 1 }
+    let start = captureTime()
+    async let a = rec.stop(), b = rec.stop()
+    let (files, same) = try await (a, b)
+    try require(files == same && files.duration == 1 && captureTime() - start < 5, "Hung driver blocked stop or changed length")
+    try require((levels.get.max() ?? 1) < 0.14 && !fm.fileExists(atPath: rec.journal.marker.path), "Post-stop sound or unsafe marker")
+    try await another()
+    release.signal()
+    try await until({ done.get }, "Driver never closed")
+    try require(log.warnings.get.isEmpty, "Late driver event: \(log.warnings.get)")
+    for track in rec.journal.tracks.values {
+        let x = try pcm(track.url)
+        try require(x.count == 16000 && x[15000] > 0.12 && x.max()! < 0.16, "Cutoff missed on \(track.side)")
+    }
+    // A slow writer still drains. If it misses the deadline leave its marker until recovery.
+    for blocked in [false, true] {
+        let gate = DispatchSemaphore(value: 0)
+        defer { gate.signal() }
+        now.update { $0 = 0 }
+        let call = try DiskRecording(pool: core.pool, sides: Speaker.allCases, lang: "en", drainTime: 0.6, clock: { now.get }) { _ in }
+        let track = call.journal.tracks[.me]!
+        track.writer.async { gate.wait(); track.append(samples, rate: 16000, at: 0) }
+        now.update { $0 = 0.2 }
+        if !blocked { DispatchQueue.global().asyncAfter(deadline: .now() + 0.1) { gate.signal() } }
+        let before = captureTime()
+        do {
+            let saved = try await call.stop()
+            try require(!blocked && Track.length(saved.me) == 3200 && Track.length(saved.others!) == 3200 && (try pcm(saved.me))[800] > 0.12, "Slow writer lost audio")
+        } catch CoreError.engine where blocked {
+            try require(fm.fileExists(atPath: call.journal.marker.path), "Failed save dropped marker")
+        }
+        try require(captureTime() - before < 4, "Writer blocked stop")
+        try await another()
+        gate.signal()
+        if blocked {
+            var found = false
+            for _ in 0..<200 {
+                found = await core.unfinished().contains { $0.me == track.url }
+                if found { break }
+                try await Task.sleep(nanoseconds: 10_000_000)
+            }
+            try require(found, "Failed save not offered after writer recovered")
+        }
+    }
+    let reader = DispatchSemaphore(value: 0), entered = Box(false), late = Log(), events = Box(0)
+    defer { reader.signal() }
+    let slow = try DiskRecording(pool: core.pool, sides: [.me], lang: "en", patience: 0.05, read: { _, _, _ in
+        entered.update { $0 = true }; reader.wait(); throw CoreError.engine("late error")
+    }, clock: { 0 }) { e in events.update { $0 += 1 }; late.emit(e) }
+    let track = slow.journal.tracks[.me]!
+    track.writer.sync { track.append(samples, rate: 16000, at: 0) }
+    try await until({ entered.get }, "Reader never entered")
+    let before = captureTime(), saved = try await slow.stop(), count = events.get
+    try require(captureTime() - before < 3 && saved.duration > 0 && late.behind.get > 0 && late.urgent.get.count == 1, "Stuck reader did not leave incomplete text")
+    try await another()
+    reader.signal()
+    try await Task.sleep(nanoseconds: 300_000_000)
+    try require(count == events.get && late.behind.get > 0, "Late reader events")
+    print("PASS bounded stop: driver, slow and stuck writers, recovery, stuck reader, concurrent stop and next recordings")
+}
+
 func missingSide(_ core: LiveCore) async throws {
     for works in Speaker.allCases {
         let log = Log(), t0 = captureTime()
-        let rec = try DiskRecording(pool: core.pool, sides: Speaker.allCases, lang: "en", wait: 0.5, emit: { log.emit($0) }) { Partly($0, [works]) }
-        try require(log.starts.get == 1 && log.warnings.get.count == 1 && captureTime() - t0 < 1.5, "\(works) alone: started \(log.starts.get), \(log.warnings.get)")
+        let rec = try DiskRecording(pool: core.pool, sides: Speaker.allCases, lang: "en", wait: 0.5, emit: { log.emit($0) }) { journal, _ in Partly(journal, [works]) }
+        try require(log.starts.get == 1 && log.urgent.get.count == 1 && captureTime() - t0 < 1.5, "\(works) alone: started \(log.starts.get), \(log.warnings.get)")
         try await Task.sleep(nanoseconds: 300_000_000)
         let files = try await rec.stop()
         try require(files.duration > 0.7 && Track.length(files.me) == Track.length(files.others!) && log.starts.get == 1, "Recording with \(works) alone")
         try fm.removeItem(at: files.me.deletingLastPathComponent())
     }
     let log = Log()
-    do { _ = try DiskRecording(pool: core.pool, sides: Speaker.allCases, lang: "en", wait: 0.3, emit: { log.emit($0) }) { Partly($0, []) }; throw Failure("Began without any sound") } catch CoreError.engine {}
+    do { _ = try DiskRecording(pool: core.pool, sides: Speaker.allCases, lang: "en", wait: 0.3, emit: { log.emit($0) }) { journal, _ in Partly(journal, []) }; throw Failure("Began without any sound") } catch CoreError.engine {}
     try require(log.starts.get == 0 && (try fm.contentsOfDirectory(atPath: core.store.recordings.path)).isEmpty, "A recording without sound left something behind")
     // Cancelled while it waits for sound: the devices are closed at once and nothing is left.
     let silent = Box<Partly?>(nil), t1 = captureTime()
-    let task = Task.detached { try DiskRecording(pool: core.pool, sides: Speaker.allCases, lang: "en", wait: 20, emit: { log.emit($0) }) { j in let p = Partly(j, [.me]); silent.update { $0 = p }; return p } }
+    let task = Task.detached { try DiskRecording(pool: core.pool, sides: Speaker.allCases, lang: "en", wait: 20, emit: { log.emit($0) }) { j, _ in let p = Partly(j, [.me]); silent.update { $0 = p }; return p } }
     try await Task.sleep(nanoseconds: 300_000_000); task.cancel()
     do { _ = try await task.value; throw Failure("A cancelled start still returned a recording") } catch is CancellationError {}
     try require(captureTime() - t1 < 1 && silent.get?.stopped.get == true && (try fm.contentsOfDirectory(atPath: core.store.recordings.path)).isEmpty, "A cancelled start kept its device or its folder")
@@ -558,7 +757,7 @@ func patience(_ core: LiveCore) async throws {
     y.writer.sync { for k in 0..<5 { y.append(x, rate: 16000, at: 100 + Double(k * x.count) / 16000) } }
     let t0 = captureTime(), files = try await long.stop(), took = captureTime() - t0, words = late.words.get[.me]!.count
     try await Task.sleep(nanoseconds: 500_000_000)
-    try require(took < 4 && late.behind.get > 60 && late.warnings.get.count == 1 && words > 5 && words == late.words.get[.me]!.count, "Gave up after \(took) s, behind \(late.behind.get), \(words) words, \(late.warnings.get)")
+    try require(took < 4 && late.behind.get > 60 && late.urgent.get.count == 1 && words > 5 && words == late.words.get[.me]!.count, "Gave up after \(took) s, behind \(late.behind.get), \(words) words, \(late.warnings.get)")
     let again = Log(); _ = try await core.transcribe(files.me, lang: "en") { again.emit($0) }
     // The engine skips a few of fifty identical sentences.
     try require(plain(again.text(.me)).filter { $0 == "speech" }.count > 40 && again.words.get[.me]!.last!.end > 260, "The text could not be completed from the file: \(plain(again.text(.me)).filter { $0 == "speech" }.count) of 50 sentences, to \(again.words.get[.me]!.last!.end) s")
@@ -582,6 +781,84 @@ func racing(_ store: Store) async throws {
     for _ in 0..<2000 { let j = try Journal(store, call: false, origin: 0); try fm.removeItem(at: j.dir) }
     stop.update { $0 = true }
     print("PASS race: 2000 recordings begun while unfinished() was looking")
+}
+
+func languages(_ core: LiveCore, auto: Bool) async throws {
+    let en = try pcm(english), fa = try pcm(clip), quiet = [Float](repeating: 0, count: 16000)
+    let notices = Box([String]()), changes = Box([String]()), replaced = Box([[Word]]()), log = Log()
+    let prefix = (0..<(auto ? 6 : 2)).flatMap { _ in en } + (auto ? [Float](repeating: 0, count: 30 * 16000) : quiet)
+    var x = prefix + fa + fa + fa
+    if auto { x += fa }
+    let failed = Box(false), resumed = Box(-1)
+    core.store.save("language", "en")
+    let rec = try DiskRecording(pool: core.pool, sides: [.me], lang: auto ? "auto" : "en", segment: 14 * 16000, patience: 120,
+        read: { t, at, n in
+            if failed.get { resumed.update { if $0 == -1 { $0 = at } } }
+            if changes.get.last == "fa", at > prefix.count + 30 * 16000, failed.update({ defer { $0 = true }; return !$0 }) {
+                throw CoreError.engine("test")
+            }
+            return try t.read(from: at, count: n)
+        }, clock: { 0 }) { e in
+            log.emit(e)
+            switch e {
+            case .language(.me, let lang, _): changes.update { $0.append(lang) }
+            case .otherLanguage(.me, let lang, let file): notices.update { $0.append(lang + "/" + file) }
+            case .replace(.me, let words) where changes.get.last == "fa": replaced.update { $0.append(words) }
+            default: break
+            }
+        }
+    let track = rec.journal.tracks[.me]!
+    track.writer.sync { track.append(x, rate: 16000, at: 0) }
+    if auto { _ = try await rec.stop() }
+    else { for _ in 0..<6000 where notices.get.isEmpty { try await Task.sleep(nanoseconds: 20_000_000) } }
+    try require(notices.get == ["fa/fa.tzf"] && changes.get.last == "en", "Expected Persian once: \(notices.get), \(changes.get)")
+    if auto {
+        try require(log.warnings.get.isEmpty, "Auto: \(log.warnings.get)")
+        print("PASS language after auto chose English and the first minute ended")
+        return
+    }
+    let before = log.words.get[.me, default: []]
+    rec.write(.me, in: "fa"); rec.write(.me, in: "fa")
+    _ = try await rec.stop()
+    rec.write(.me, in: "en")
+    let kept = replaced.get.first ?? [], after = log.words.get[.me, default: []]
+    let text = log.text(.me)
+    try require(changes.get == ["en","fa"] && resumed.get > prefix.count && replaced.get.count >= 2, "Switch, renewal and restart at \(resumed.get): \(changes.get), \(log.warnings.get)")
+    try require(!kept.isEmpty && kept.count < before.count && before.starts(with: kept) && after.starts(with: kept), "Wrong prefix: " + text)
+    try require(plain(text).filter { $0 == "today" }.count == 2 && log.behind.get == 0, "Lost English: " + text)
+    for k in 0..<3 {
+        let start = Double(prefix.count + k * fa.count) / 16000
+        let words = after.filter { $0.start >= start && $0.start < start + Double(fa.count) / 16000 }
+        try require(words.map(\.text).joined().unicodeScalars.filter { (0x0600...0x06ff).contains($0.value) }.count > 50, "Lost Persian: " + text)
+    }
+    print("PASS write twice then stop, earlier English kept, Persian replayed across renewals and a read failure")
+}
+
+func otherLanguages(_ core: LiveCore) async throws {
+    let ru = core.store.root.appendingPathComponent("russian.wav"), p = Process()
+    p.executableURL = URL(fileURLWithPath: "/usr/bin/say")
+    p.arguments = ["-v", "Milena", "-o", ru.path, "--data-format=LEI16@16000", "Вчера утром мы пошли гулять в парк. После обеда мы посетили музей, где увидели картины с кораблями и горами. Дети бегали между статуями и громко смеялись."]
+    try p.run(); p.waitUntilExit()
+    let en = try pcm(english), fa = try pcm(clip), notices = Box([String]()), log = Log()
+    let rec = try DiskRecording(pool: core.pool, sides: Speaker.allCases, lang: "fa", patience: 150, clock: { 0 }) { e in
+        log.emit(e)
+        if case .otherLanguage(let side, let lang, let pack) = e { notices.update { $0.append(side.rawValue + "/" + lang + "/" + pack) } }
+    }
+    rec.write(.me, in: "fr")
+    let me = rec.journal.tracks[.me]!, other = rec.journal.tracks[.others]!
+    let mixed = (0..<4).flatMap { _ in fa + en.prefix(16000) }
+    me.writer.sync { me.append(mixed, rate: 16000, at: 0) }
+    var spoken = (0..<6).flatMap { _ in en }, expected = ["others/en/en-ru-uk.tzf"]
+    if p.terminationStatus == 0 {
+        let russian = try pcm(ru)
+        for _ in 0..<4 { spoken += russian }
+        expected.append("others/ru/en-ru-uk.tzf")
+    }
+    other.writer.sync { other.append(spoken, rate: 16000, at: 0) }
+    _ = try await rec.stop()
+    try require(log.warnings.get.count == 1 && log.warnings.get[0].contains("fr") && !log.text(.me).isEmpty, "Missing pack: \(log.warnings.get)")
+    try require(notices.get == expected, "Language notices: \(notices.get), expected \(expected)")
+    print("PASS mixed Persian, unavailable pack, one notice per language:", notices.get)
 }
 
 func usage() -> (Double, Int) {
@@ -652,6 +929,8 @@ func benchmark(_ core: LiveCore) async throws {
                 try await fileTest(core, lang: "fa", url: clip)
                 try await fileTest(core, lang: "auto", url: clip)
             case "tapped": try await fileTest(core, lang: "fa", url: URL(fileURLWithPath: args[3]))
+            case "boundedStop": try await boundedStop(core)
+            case "callMute": try await callMute(core)
             case "call": try await simulated(core)
             case "dictation": try await dictation(core)
             case "download":  // by hand: the smallest real pack, 30 MB from the real server
@@ -670,6 +949,9 @@ func benchmark(_ core: LiveCore) async throws {
             case "removed": try await removedPack(core)
             case "race": try await racing(core.store)
             case "long": try segments(core)
+            case "write": try await languages(core, auto: false)
+            case "chosen": try await languages(core, auto: true)
+            case "languages": try await otherLanguages(core)
             case "late": try lateSpeech(core)
             case "muted": try muted(core)
             case "failing": try await failing(core)

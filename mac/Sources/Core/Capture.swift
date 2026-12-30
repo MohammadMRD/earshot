@@ -43,6 +43,7 @@ struct ProcessList {
 /// Where a recording's sound comes from. The tests have their own.
 protocol SoundSource: AnyObject, Sendable {
     func start() throws
+    func mute(_ on: Bool)
     func stop()
 }
 
@@ -61,7 +62,7 @@ final class Hardware: SoundSource, @unchecked Sendable {
     }
     /// Says a problem once, until it is over.
     private func problem(_ key: String, _ text: String?) {
-        if let text { if warned.insert(key).inserted { emit(.warning(text)) } } else { warned.remove(key) }
+        if let text { if warned.insert(key).inserted { emit(.warning(text, urgent: true)) } } else { warned.remove(key) }
     }
     func start() throws {
         try queue.sync {
@@ -92,12 +93,24 @@ final class Hardware: SoundSource, @unchecked Sendable {
             self.timer = timer; timer.resume()
         }
     }
+    func mute(_ on: Bool) {
+        queue.sync {
+            guard others != nil, !stopped else { return }
+            if on {
+                mic?.stop(); mic = nil; input = 0
+                problem("mic", nil); problem("mute", nil)
+            } else if !asleep {
+                do { try refreshMic() } catch { problemMic(error) }
+            }
+        }
+    }
     private func problemMic(_ error: Error) {
+        guard !me.muted else { return }
         problem("mic", error as? CoreError == .micMissing ? "No microphone. Your side is silent until one is connected." : "\(error) Trying again.")
     }
     private func countLost() {
         let lost = (mic?.takeLost() ?? 0) + (tap?.takeLost() ?? 0)
-        if lost > 0 { emit(.warning("This Mac is too busy to save all the sound. \(lost) short pieces are missing.")) }
+        if lost > 0 { emit(.warning("This Mac is too busy to save all the sound. \(lost) short pieces are missing.", urgent: true)) }
     }
     private func tick() {
         guard !asleep, !stopped else { return }
@@ -111,7 +124,7 @@ final class Hardware: SoundSource, @unchecked Sendable {
         }
         countLost()
         let quiet = captureTime() - 10
-        problem("mute", mic != nil && me.lastSound < quiet ? "No sound at all from the microphone. Check that it is not muted." : nil)
+        problem("mute", !me.muted && mic != nil && micSince < quiet && me.lastSound < quiet ? "No sound at all from the microphone. Check that it is not muted." : nil)
         guard let others else { return }
         // Quiet is normal in a call. Only macOS can say that the permission is missing. If it will not, silence while an app plays is a hint.
         let allowed = systemAudioAllowed()
@@ -120,16 +133,20 @@ final class Hardware: SoundSource, @unchecked Sendable {
             ? "Only silence arrives from the call. If you can hear it, allow Earshot in System Settings, Privacy & Security, Screen & System Audio Recording." : nil)
     }
     private var playing = false
+    private var micSince = 0.0
     private func refreshMic() throws {
+        guard !me.muted else { return }
         let device = property(systemObject, kAudioHardwarePropertyDefaultInputDevice, AudioObjectID(0))
         let rate = property(device, kAudioDevicePropertyNominalSampleRate, 0.0)
         if let mic, device == input, rate == inputRate, captureTime() - mic.heard < 3 { return }
         let before = input
         mic?.stop(); mic = nil
         guard device != 0, rate > 0 else { throw CoreError.micMissing }
+        guard !me.muted else { return }
         mic = try Reader(device, rate: rate, queue: me.writer) { [me] in me.append($0, rate: $1, at: $2) }
         input = device; inputRate = rate
-        if before != 0, before != device {
+        if before == 0 { micSince = captureTime() }
+        if !me.muted, before != 0, before != device {
             let name = property(device, kAudioObjectPropertyName, Optional<Unmanaged<CFString>>.none)?.takeRetainedValue() as String?
             emit(.warning("Now using the microphone “\(name ?? "default")”."))
         }
@@ -139,7 +156,7 @@ final class Hardware: SoundSource, @unchecked Sendable {
         let list = ProcessList(), global = selected.isEmpty
         let ids = (global ? [audioObject(pid: getpid())].filter { $0 != 0 } : list.entries.filter { $0.owner.map(selected.contains) ?? false }.map(\.id)).sorted()
         let visible = Dictionary(uniqueKeysWithValues: list.apps.filter { selected.contains($0.bundleID) }.map { ($0.bundleID, $0.name) })
-        for (id, name) in present where visible[id] == nil { emit(.warning("\(name) quit. Recording goes on.")) }
+        for (id, name) in present where visible[id] == nil { emit(.warning("\(name) quit. Recording goes on.", urgent: true)) }
         present = visible
         playing = list.entries.contains { $0.playing && ids.contains($0.id) != global }
         let device = property(systemObject, kAudioHardwarePropertyDefaultOutputDevice, AudioObjectID(0))

@@ -62,6 +62,31 @@ final class Track: @unchecked Sendable {
     private let output: FileHandle, input: FileHandle
     private let lock = NSLock()
     private var published = 0, ended = false, fault: Error?, sound: Double, any = false
+    // Bound the input before filtering. The upper bound changes immediately on mute,
+    // the lower bound only after the old reader has drained and permission is granted.
+    private var sealed = false // writer queue only
+    private var opened = -Double.infinity, cutoff = Double.infinity
+    private var pauses = [Int](), lastFrame = Int.max
+    var muted: Bool { lock.withLock { cutoff.isFinite } }
+    func silence(at time: Double) { lock.withLock { cutoff = min(cutoff, time) } }
+    func stop(at time: Double) {
+        lock.withLock {
+            cutoff = min(cutoff, time)
+            lastFrame = Int(((time - origin) * 16000).rounded())
+        }
+    }
+    func resume(at time: Double) { lock.withLock { opened = time; cutoff = .infinity } }
+    /// Called after the device has stopped and delivered its last queued blocks.
+    func drained(at time: Double) {
+        writer.sync {
+            guard !sealed else { return }
+            resampler = nil; energy = 0; metered = 0
+            lock.withLock { if cursor > 0, pauses.last != cursor { pauses.append(cursor) } }
+            pad(to: Int((time - origin) * 16000))
+            onLevel?(side, 0)
+        }
+    }
+    func nextPause(after frame: Int) -> Int? { lock.withLock { pauses.first { $0 > frame } } }
     private var cursor = 0, resampler: Resampler?, synced = 0, energy: Float = 0, metered = 0
     var onLevel: ((Speaker, Float) -> Void)?, onFault: ((Speaker, Error?) -> Void)?
     var state: (count: Int, ended: Bool, error: Error?) { lock.withLock { (published, ended, fault) } }
@@ -90,7 +115,14 @@ final class Track: @unchecked Sendable {
     /// Called on `writer`. Every block carries its own time. Small differences between the device's clock and the
     /// common one are spread over the following sound; larger ones are a gap or a repeat.
     func append(_ x: [Float], rate: Double, at time: Double) {
-        guard !x.isEmpty, rate.isFinite, rate > 0, time.isFinite else { return }
+        guard !sealed, !x.isEmpty, rate.isFinite, rate > 0, time.isFinite else { return }
+        let (from, until) = lock.withLock { (opened, cutoff) }
+        guard time < until, time + Double(x.count) / rate > from else { return }
+        let first = Int(min(Double(x.count), max(0, ((from - time) * rate).rounded(.up))))
+        let end = Int(min(Double(x.count), (until - time) * rate))
+        guard first < end else { return }
+        let x = first == 0 && end == x.count ? x : Array(x[first..<end])
+        let time = time + Double(first) / rate
         let fresh = resampler?.rate != rate
         var r = fresh ? Resampler(rate) : resampler!
         let start = (time - origin) * 16000, off = start - r.waiting * 16000 / rate - Double(cursor)
@@ -114,13 +146,23 @@ final class Track: @unchecked Sendable {
     }
     /// Silence up to `count`. The file system fills it with zeros.
     func pad(to count: Int) {
-        guard count > cursor else { return }
+        // A device timer may keep ticking while another device is stuck closing.
+        extend(to: min(count, lock.withLock { lastFrame }))
+    }
+    private func extend(to count: Int) {
+        guard !sealed, count > cursor else { return }
         write(count) { try output.truncate(atOffset: UInt64(Self.header.count + count * 2)) }
     }
     func close(at count: Int) {
         writer.sync {
-            pad(to: count)
-            try? output.synchronize(); try? output.close()
+            guard !sealed else { return }
+            extend(to: count)
+            sealed = true
+            do {
+                try output.synchronize()
+                try output.close()
+                guard Self.length(url) == count else { throw CoreError.decode }
+            } catch { lock.withLock { fault = fault ?? mapError(error) } }
             lock.withLock { ended = true }
         }
     }
@@ -161,6 +203,8 @@ final class Journal: @unchecked Sendable {
             tracks = made
         } catch { try? fm.removeItem(at: dir); throw error }
     }
+    /// Release only once writers are finished. A failed stop leaves the marker for recovery.
+    func release() { try? lockFile.close() }
     static func files(_ dir: URL) -> RecordingFiles? {
         let me = dir.appendingPathComponent("me.caf"), other = dir.appendingPathComponent("others.caf")
         let count = max(Track.length(me), Track.length(other))
@@ -172,7 +216,17 @@ final class Journal: @unchecked Sendable {
         return dirs.compactMap { dir in
             guard let h = try? FileHandle(forReadingFrom: dir.appendingPathComponent("open")) else { return nil }
             defer { try? h.close() }
-            return flock(h.fileDescriptor, LOCK_EX | LOCK_NB) == 0 ? files(dir) : nil
+            guard flock(h.fileDescriptor, LOCK_EX | LOCK_NB) == 0, let saved = files(dir) else { return nil }
+            // A crash can beat the next silence padding tick, even before the first
+            // microphone sample. Complete the silent tail while holding the journal lock.
+            if let other = saved.others {
+                let frames = Track.length(other)
+                if Track.length(saved.me) < frames, let file = try? FileHandle(forWritingTo: saved.me) {
+                    try? file.truncate(atOffset: UInt64(Track.header.count + frames * 2))
+                    try? file.close()
+                }
+            }
+            return saved
         }
     }
 }
