@@ -2,7 +2,7 @@
 
 <p align="center">
   <a href="https://mohammadmrd.github.io/earshot/"><b>Open demo</b></a> ·
-  <a href="https://github.com/MohammadMRD/earshot/releases"><b>Download for Mac</b></a> ·
+  <a href="https://github.com/MohammadMRD/earshot/releases"><b>Download for Mac and Android</b></a> ·
   <a href="docs/languages.md">Languages</a> ·
   <a href="docs/architecture.md">How it works</a>
 </p>
@@ -99,9 +99,11 @@ A native app in Kotlin and Jetpack Compose. It records with the screen off, read
 
 Your words appear in the field while you speak and are corrected in place. If you type in between, Earshot leaves your text alone and continues at the cursor. Password fields are skipped, and Earshot never sends a message for you.
 
-### Build it
+### Install the app
 
-There is no download yet. With Java 17, Node.js, Rust and an accepted Android SDK licence, this fetches the rest of the tools and builds the app:
+Needs Android 8 or later. Download the APK from the [latest release](https://github.com/MohammadMRD/earshot/releases) on your phone, open it, and allow your browser to install apps when Android asks.
+
+To build it yourself with Java 17, Node.js, Rust and an accepted Android SDK licence, this script fetches the rest of the tools and builds the app:
 
 ```sh
 git clone https://github.com/MohammadMRD/earshot.git

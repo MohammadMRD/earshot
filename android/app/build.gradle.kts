@@ -17,8 +17,8 @@ android {
         applicationId = "io.github.mohammadmrd.earshot"
         minSdk = 26
         targetSdk = 37
-        versionCode = 1
-        versionName = "0.1.0"
+        versionCode = 2
+        versionName = "0.2.0"
         // Libraries bring more, but the recognizer is only built for these.
         ndk { abiFilters += architectures }
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
