@@ -3,7 +3,7 @@ import Carbon.HIToolbox
 import AVFoundation
 import EarshotCore
 
-/// Hold a shortcut in any app, speak, let go: the words appear at the cursor. A second shortcut works hands-free: press to
+/// Hold a shortcut in any app and speak at the cursor. A second shortcut works hands-free: press to
 /// start, press again to finish. Off until turned on.
 /// The text is never kept or logged, and its audio is deleted at once.
 @MainActor final class Dictation: ObservableObject {
@@ -29,7 +29,9 @@ import EarshotCore
   private var hold: Hold?, last: Hold?, hiding: Task<Void, Never>?, watch: Timer?, tokens = [NSObjectProtocol]()
   private var open = Set<ObjectIdentifier>() { didSet { app.bar.dictating = !open.isEmpty } }  // holds with the microphone on
   private var later: String?  // a message that must not cover the hold being spoken now
-  /// Both are replaced in the checks, which must not press keys, read them, or touch the clipboard.
+  /// Replaced in the checks, which must not press keys, read them, or touch the clipboard.
+  var front: () -> pid_t? = { NSWorkspace.shared.frontmostApplication?.processIdentifier }
+  var spot: LiveWriter.Find = { try AXSpot.focused($0) }
   var insert: (_ text: String, _ target: pid_t?, _ copyOnly: String?) async -> Insertion.Result = Insertion.insert
   var keyIsDown: (UInt32) -> Bool = { CGEventSource.keyState(.combinedSessionState, key: CGKeyCode($0)) }
   static let tap = 0.35  // seconds; anything shorter is a slip of the finger
@@ -38,12 +40,12 @@ import EarshotCore
   /// One press of the shortcut with everything that belongs to it, so that an earlier one can never disturb a later one.
   @MainActor private final class Hold {
     let kind: Kind, from = Date()
-    var target = NSWorkspace.shared.frontmostApplication?.processIdentifier  // hands-free: replaced when it is finished
+    var target: pid_t?  // hands-free: replaced when it is finished
     var previous: Hold?  // while its text is not placed yet
     var words = [Word](), guess = [Word](), missing = 0.0, warning: String?
     var copyOnly: String?, cancelled = false, seenDown = false
     let released = Gate(), settled = Gate()  // let go or cancelled; its text is placed, or there is none
-    var task: Task<Void, Never>?
+    var task: Task<Void, Never>?, opening = true
     init(_ k: Kind, after h: Hold?) { kind = k; previous = h.flatMap { $0.settled.isOpen ? nil : $0 } }
   }
   @MainActor private final class Gate {
@@ -55,6 +57,7 @@ import EarshotCore
 
   init(app: AppModel) {
     self.app = app
+    if app.isFake { front = { nil }; spot = { _ in nil } }
     on = app.prefs.bool(forKey: "dictation")
     shortcuts = Dictionary(uniqueKeysWithValues: Kind.allCases.map { ($0, Shortcut(app.prefs.string(forKey: $0.key)) ?? $0.standard) })
     keys.pressed = { [weak self] in $0 == .hold ? self?.press() : self?.toggle() }
@@ -129,7 +132,7 @@ import EarshotCore
     guard on else { return }
     hiding?.cancel()
     guard app.ready else { return say("Open Earshot and download a language first.", bad: true) }
-    let h = Hold(k, after: last)
+    let h = Hold(k, after: last); h.target = front()
     hold = h; last = h; words = []; guess = []; since = nil
     withAnimation(Theme.key) { kind = k }
     if k == .hold, !app.isFake { keys.watchEscape(shortcuts[.hold]!) }  // hands-free, Escape stays with the app being used
@@ -153,12 +156,12 @@ import EarshotCore
   /// Closes the microphone; the text follows.
   func finish() {
     guard let h = speaking else { return }
-    if h.kind == .free { h.target = NSWorkspace.shared.frontmostApplication?.processIdentifier }
+    if h.kind == .free { h.target = front() }
     watch?.invalidate()
     string.mode = .busy; show(.finishing)
     h.released.open()
   }
-  /// Ends it without the user: the microphone closes now, and the text goes to the clipboard.
+  /// Close the microphone now. Finish in the same field if possible, otherwise copy.
   func interrupt(_ why: String) {
     guard let h = speaking else { return }
     h.copyOnly = why; finish()
@@ -168,10 +171,10 @@ import EarshotCore
     h.cancelled = true; watch?.invalidate(); keys.forgetEscape()
     hold = nil; words = []; guess = []
     string.mode = .idle; show(.hidden)
-    if !h.released.isOpen { h.task?.cancel() }  // closes a microphone that is still being opened
-    h.released.open(); h.settled.open()
+    if h.opening && !h.released.isOpen { h.task?.cancel() }  // closes a microphone that is still being opened
+    h.released.open()
   }
-  /// Before quitting: one still held is dropped; a hands-free one is finished and copied, and one being written is waited for.
+  /// Before quitting: one still held is dropped; a hands-free one is finished, and one being written is waited for.
   func wrapUp() async {
     let dropped = speaking?.kind == .hold
     if dropped { cancel() } else { interrupt("Earshot was closed.") }
@@ -200,6 +203,11 @@ import EarshotCore
     if shown, h.guess != guess { guess = h.guess }
   }
 
+  /// After a recognition error the last guess may be the only record of the end.
+  static func finalWords(_ words: [Word], guess: [Word], incomplete: Bool) -> [Word] {
+    incomplete ? words + guess : words
+  }
+
   private func run(_ h: Hold) async {
     let me = ObjectIdentifier(h)
     open.insert(me)
@@ -210,11 +218,23 @@ import EarshotCore
       r = try await app.core.record(.microphone, lang: lang) { e in DispatchQueue.main.async { MainActor.assumeIsolated { self.on(e, h) } } }
     } catch {
       open.remove(me)
+      await h.previous?.settled.wait(); h.previous = nil
       return done(h, h.cancelled ? nil : AppModel.explain(error), bad: true)
     }
+    h.opening = false
     let id = r.id.uuidString
     ids.append(id)
+    let writer = LiveWriter()
+    let ticks = Task {
+      while !h.released.isOpen {
+        try? await Task.sleep(for: .milliseconds(250))
+        if h.released.isOpen { break }
+        if h.previous?.settled.isOpen == false || h.words.isEmpty && h.guess.isEmpty { continue }
+        _ = await writer.show(h.words + h.guess, in: front(), find: spot)
+      }
+    }
     await h.released.wait()
+    ticks.cancel()
     var failed: Error?, files: RecordingFiles?
     do { files = try await r.stop() } catch { failed = error }
     open.remove(me)
@@ -224,17 +244,29 @@ import EarshotCore
       let whole = Hold(h.kind, after: nil)
       if (try? await app.core.transcribe(sound, lang: lang, onEvent: { e in DispatchQueue.main.async { MainActor.assumeIsolated { self.on(e, whole) } } })) != nil {
         await withCheckedContinuation { c in DispatchQueue.main.async { c.resume() } }
-        if whole.words.count >= h.words.count { h.words = whole.words; h.missing = 0; failed = nil }
+        if whole.words.count >= h.words.count && !whole.words.isEmpty { h.words = whole.words; h.guess = []; h.missing = 0; failed = nil }
       }
     }
     await h.previous?.settled.wait(); h.previous = nil  // texts arrive in the order they were spoken
+    await ticks.value
     defer { erase(id) }
-    guard !h.cancelled else { return }
-    let text = Insertion.oneLine(h.words)
-    if text.isEmpty { return done(h, failed.map(AppModel.explain) ?? h.warning ?? "No speech recognized.", bad: failed != nil) }
-    if hold === h { keys.forgetEscape() }  // from here on it could stop nothing
-    let short = h.missing > 0 || failed != nil ? "The end of it is missing: say that part again." : nil
-    switch await insert(text, h.target, h.copyOnly) {
+    if h.cancelled { await writer.undo(); return done(h, nil, bad: false) }
+    let incomplete = h.missing > 0 || failed != nil || h.warning != nil
+    let final = Self.finalWords(h.words, guess: h.guess, incomplete: incomplete)
+    let text = Insertion.oneLine(final)
+    if text.isEmpty { await writer.undo(); return done(h, failed.map(AppModel.explain) ?? h.warning ?? "No speech recognized.", bad: failed != nil) }
+    let shown = await writer.show(final, in: h.copyOnly == nil && h.target == front() ? h.target : nil, find: spot, last: true)
+    let placement = await writer.settle(shown)
+    if h.cancelled { await writer.undo(); return done(h, nil, bad: false) }
+    if hold === h { keys.forgetEscape() }
+    let short = incomplete ? "The text may be incomplete." : nil
+    let result: Insertion.Result
+    switch placement {
+    case .placed: result = .inserted
+    case .copy: result = await insert(text, h.target, h.copyOnly ?? "The field could not be updated.")
+    case .paste: result = await insert(text, h.target, h.copyOnly)
+    }
+    switch result {
     case .inserted: done(h, short, bad: short != nil)
     case .copied(let why): done(h, [why, "The text is copied: press ⌘V to paste it.", short].compactMap { $0 }.joined(separator: " "), bad: false, stays: h.copyOnly != nil)
     }
@@ -362,9 +394,9 @@ enum Insertion {
   enum Result: Equatable { case inserted, copied(String) }
 
   /// One line, always: a line break would send a chat message. The space keeps the next dictation apart.
-  static func oneLine(_ words: [Word]) -> String {
+  static func oneLine(_ words: [Word], trailing: Bool = true) -> String {
     let t = plain(words).components(separatedBy: .whitespacesAndNewlines).filter { !$0.isEmpty }.joined(separator: " ")
-    return t.isEmpty ? "" : t + " "
+    return t.isEmpty || !trailing ? t : t + " "
   }
 
   @MainActor static func insert(_ text: String, into target: pid_t?, copyOnly: String?) async -> Result {
@@ -600,7 +632,7 @@ struct DictationSettings: View {
           else {
             VStack(alignment: .leading, spacing: 10) {
               Text("Typing into other apps").font(.ui(15.5, 600))
-              Text("macOS calls this Accessibility. Earshot uses it for one thing: to press ⌘V when you let go. Turn on Earshot in the list that opens. Until then your words are copied, and you paste them yourself.")
+              Text("Accessibility lets Earshot check text at the cursor and update your words as you speak, or press ⌘V when you finish. Without it, you paste the copied text yourself.")
                 .font(.ui(14)).lineSpacing(3.5).foregroundStyle(Theme.muted.color).fixedSize(horizontal: false, vertical: true)
               HStack(spacing: 6) { Button("Allow") { d.askTrust() }.buttonStyle(Pill(kind: .filled)); Button("Open System Settings") { d.openTrustSettings() }.buttonStyle(Pill()) }
             }

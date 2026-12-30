@@ -49,7 +49,7 @@ func clock(_ s: Double) -> String {
   return t < 3600 ? String(format: "%d:%02d", t / 60, t % 60) : String(format: "%d:%02d:%02d", t / 3600, t / 60 % 60, t % 60)
 }
 
-private func isBreak(_ w: Word) -> Bool { !w.text.isEmpty && w.text.allSatisfy { $0 == "\n" } }
+func isBreak(_ w: Word) -> Bool { !w.text.isEmpty && w.text.allSatisfy { $0 == "\n" } }
 /// What goes between two words of one speaker.
 func gap(_ prev: Word?, _ w: Word) -> String { prev == nil || w.join || isBreak(w) || isBreak(prev!) ? "" : " " }
 func plain(_ words: [Word]) -> String {

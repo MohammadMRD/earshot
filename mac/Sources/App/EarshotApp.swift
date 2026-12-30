@@ -200,6 +200,107 @@ struct BarMenu: View {
     setbuf(stdout, nil)
     var bad = 0
     func expect(_ ok: Bool, _ what: String) { print(ok ? "ok  " : "FAIL", what); if !ok { bad += 1 } }
+    final class Field: Spot, @unchecked Sendable {
+      private let lock = NSLock()
+      private var contents: String, available = true
+      var text: String { lock.withLock { contents } }
+      var readable: Bool { get { lock.withLock { available } } set { lock.withLock { available = newValue } } }
+      var from: Int, to: Int, delay = 0
+      private var stale: Around?, reads = 0
+      let timedOut = false
+      var readsMade = 0, onRead: (() -> Void)?, beforeWrite: (() -> Void)?
+      var takes = true, limit = Int.max, deleted = 0
+      init(_ text: String = "", _ start: Int? = nil, _ end: Int? = nil) {
+        contents = text; from = start ?? text.utf16.count; to = end ?? from
+      }
+      func around(_ count: Int) -> Around? {
+        readsMade += 1; onRead?()
+        guard readable else { return nil }
+        if reads > 0 { reads -= 1; return stale }
+        let s = text as NSString, n = min(count, from)
+        return Around(cursor: from, before: s.substring(with: NSRange(location: from - n, length: n)), selected: s.substring(with: NSRange(location: from, length: to - from)), after: s.substring(from: to).first)
+      }
+      func write(_ delete: Int, _ value: String, seen: Around) -> Bool {
+        beforeWrite?()
+        guard around(seen.before.utf16.count)?.matches(seen) == true else { return false }
+        return write(delete, value)
+      }
+      @discardableResult func write(_ delete: Int, _ value: String) -> Bool {
+        guard takes else { return true }
+        if delay > 0 { stale = around(32); reads = delay }
+        deleted += delete
+        let next = (text as NSString).replacingCharacters(in: NSRange(location: from - delete, length: to - from + delete), with: value)
+        if next.utf16.count <= limit { lock.withLock { contents = next }; from += value.utf16.count - delete; to = from }
+        return true
+      }
+    }
+    func w(_ s: String) -> [Word] {
+      var t = 0.0
+      return s.split(separator: " ").map { let from = t; t += Double($0.utf16.count) / 10; return Word(text: String($0), start: from, end: t) }
+    }
+    expect(Insertion.oneLine(Dictation.finalWords(w("first"), guess: w("last"), incomplete: true)) == "first last " &&
+           Dictation.finalWords([], guess: w("last"), incomplete: true) == w("last") &&
+           Dictation.finalWords([], guess: w("last"), incomplete: false).isEmpty, "only incomplete recognition keeps the final guess")
+    var time = 0.0
+    func live(_ f: Field) -> LiveText { LiveText(f) { time } }
+    var f = Field("Hi !", 3), l = live(f)
+    l.show(w("meat me")); expect(f.text == "Hi meat me!", "live words before punctuation")
+    l.show(w("meat me by")); expect(f.deleted == 0, "extending words deletes nothing")
+    l.show(w("Meet me")); l.show([]); expect(f.text == "Hi Meet me!" && l.show(w("Meet me"), last: true) && l.settled(), "corrections survive an empty guess")
+    l.undo(); expect(f.text == "Hi !", "undo leaves surrounding text alone")
+    f = Field("one two three", 4, 7); l = live(f); l.show(w("2")); expect(f.text == "one 2 three", "replaces a selection")
+    l.undo(); expect(f.text == "one two three", "undo restores it")
+    f = Field(); l = live(f); l.show(w("a😀")); l.show(w("a😁")); expect(f.text == "a😁" && f.deleted == 2, "keeps surrogate pairs together")
+    l.show(w("👩‍💻")); f.deleted = 0; l.show(w("👩‍🔬")); expect(f.deleted == 5, "keeps joined emoji together")
+    l.show(w("كَ")); f.deleted = 0; l.show(w("كُ")); expect(f.text == "كُ" && f.deleted == 2, "keeps accents with letters")
+    f = Field(); l = live(f); l.show(w("one two")); f.write(0, "x"); l.show(w("ONE TWO three"))
+    expect(f.text == "one twox", "typing pauses corrections")
+    time += 1; f.write(0, "y"); l.show(w("one two three")); time += 1; l.show(w("one two three")); l.undo()
+    expect(f.text == "one twoxy", "typing restarts the pause and prevents undo")
+    time += 0.6; l.show(w("one two three")); expect(f.text == "one twoxy three", "resumes after the pause")
+    l.show(w("one two tree house")); f.from = 0; time += 5; l.show(w("one two tree house now"))
+    expect(!l.show(w("one two tree house now"), last: true) && f.text == "one twoxy tree house", "leaves a new selection alone")
+    f = Field(); l = live(f); l.show(w("one two")); l.show(w("one two")); f.write(0, "x")
+    expect(l.show(w("one two"), last: true) && l.settled() && f.text == "one twox", "finishes while typing")
+    f = Field("a"); f.takes = false; l = live(f); l.show(w("one")); l.show(w("one two")); expect(l.active, "allows a late write")
+    time += 2; l.show(w("one two")); l.show(w("one two"), last: true); expect(!l.settled(), "detects ignored writes")
+    f = Field("a"); f.readable = false; l = live(f); expect(!l.show(w("one"), last: true) && !l.readable && f.text == "a", "leaves unreadable fields alone")
+    f = Field(); f.limit = 5; l = live(f); l.show(w("one")); l.show(w("one two three")); l.show(w("one two three"), last: true)
+    expect(!l.settled(), "detects a length limit")
+    f = Field("go "); l = live(f); l.show(w("go")); f.from = 2; f.to = 2; l.undo(); l.show(w("no"))
+    time += 5; l.show(w("no")); l.show(w("no"), last: true); expect(f.text == "go go", "an identical word elsewhere is never ours")
+    f = Field("keep this"); l = live(f); f.from = 0; f.to = 4
+    expect(!l.show(w("one")) && !l.show(w("one"), last: true) && f.text == "keep this", "a later selection is protected before the first write")
+    f.from = 9; f.to = 9; l.show(w("one")); expect(f.text == "keep thisone", "can write again after deselection")
+    f = Field(); l = live(f); l.show(w("ice cream")); l.show(w("ice cream")); f.write(0, "X"); l.show(w("icecream now"), last: true)
+    expect(f.text == "ice creamX now ", "resumes by time after two words become one")
+    f = Field(); l = live(f); l.show(w("icecream")); f.write(0, "X"); l.show(w("ice cream now"), last: true)
+    expect(f.text == "icecreamX now ", "resumes by time after one word becomes two")
+    f = Field("a"); l = live(f); expect(l.here(), "recognizes the initial position"); f.write(0, "b"); expect(!l.here(), "notices typing before the first word")
+    l.show(w("one")); expect(l.here(), "recognizes its last write"); let reads = f.readsMade
+    l.show(w("one")); expect(f.readsMade == reads, "unchanged verified words do not read the field")
+    f.write(0, "c"); expect(!l.here(), "notices typing after a write")
+    f = Field(); l = live(f); let tail = String(repeating: "x", count: 60); l.show(w("a" + tail))
+    f.from = 0; f.to = 1; f.write(0, "b"); f.from = 61; f.to = 61
+    expect(!l.settled(), "checks the entire change even when its tail matches")
+    f = Field("a"); l = live(f); f.beforeWrite = { [weak f] in f?.from = 0; f?.to = 1; f?.write(0, "b") }
+    expect(!l.show(w("one")) && f.text == "b", "checks text again even if the cursor stayed put")
+    f = Field("a"); l = live(f); f.beforeWrite = { [weak f] in f?.from = 0 }
+    expect(!l.show(w("one")) && f.text == "a", "checks selection again before writing")
+    f = Field(); l = live(f); f.onRead = { time += 0.6 }; l.show(w("one")); let slowReads = f.readsMade
+    l.show(w("two"), last: true); l.undo(); expect(f.readsMade == slowReads && f.text.isEmpty, "Stop and Cancel skip a slow field")
+    f = Field(); l = live(f); let all = (0..<2000).map { "word\($0)" }
+    for n in stride(from: 1, through: 2000, by: 40) { l.show(w(all.prefix(n).joined(separator: " "))) }
+    let long = all.joined(separator: " "); l.show(w(long), last: true); expect(f.text == long + " ", "2000 words and a final space")
+
+    let delayed = Field("one"), writer = LiveWriter()
+    delayed.readable = false
+    _ = await writer.show(w("one"), in: 1, find: { _ in delayed })
+    delayed.readable = true; delayed.delay = 2
+    _ = await writer.show(w("one"), in: 1, find: { _ in delayed })
+    let final = await writer.show(w("two"), in: 1, find: { _ in nil }, last: true)
+    if case .placed = await writer.settle(final) { expect(delayed.text == "onetwo ", "retries unreadable fields and waits for delayed corrections") }
+    else { expect(false, "delayed corrections settle") }
     let b = NSPasteboard(name: .init("local.earshot.check")), rich = NSPasteboard.PasteboardType.rtf, own = NSPasteboard.PasteboardType("local.earshot.odd")
     func fill() { b.clearContents(); let i = NSPasteboardItem(), j = NSPasteboardItem(); i.setString("before", forType: .string); i.setData(Data("{\\rtf1 before}".utf8), forType: rich); j.setData(Data([1, 2, 3]), forType: own); b.writeObjects([i, j]); for x in b.pasteboardItems ?? [] { for t in x.types { _ = x.data(forType: t) } } }
     fill()
@@ -286,11 +387,12 @@ struct BarMenu: View {
     var down = true; d.keyIsDown = { _ in down }
     var typed = [String]()
     d.insert = { t, _, _ in typed.append(t); return .inserted }
-    let folder = app.root.appending(path: "Recordings"), left = { (try? FileManager.default.contentsOfDirectory(atPath: folder.path).count) ?? 0 }, front = NSWorkspace.shared.frontmostApplication?.processIdentifier
+    let folder = app.root.appending(path: "Recordings"), left = { (try? FileManager.default.contentsOfDirectory(atPath: folder.path).count) ?? 0 }, front: pid_t = 42
+    d.front = { front }
     d.press(); await wait(0.2); expect(d.phase == .hidden, "off until turned on")
     d.turn(true)
     d.press(); await wait(0.1); expect(d.phase == .starting, "says Starting before the microphone runs"); await wait(0.6); expect(d.phase == .listening, "says Listening once it does")
-    expect(d.picture?.window?.isKeyWindow == false && NSWorkspace.shared.frontmostApplication?.processIdentifier == front, "the panel leaves focus where it was")
+    expect(d.picture?.window?.isKeyWindow == false && d.picture?.window?.canBecomeKey == false, "the panel leaves focus where it was")
     await wait(2); d.release(); d.release(); await wait(1.2)
     expect(typed.count == 1 && typed[0].hasSuffix(" ") && typed[0].count > 8, "release types the text once"); expect(left() == 0, "its audio is gone"); expect(app.sessions.isEmpty, "it is not in the history")
     await wait(1); expect(d.phase == .hidden && d.picture?.window?.isVisible == false, "the panel leaves")
@@ -310,7 +412,7 @@ struct BarMenu: View {
     // 9
     d.insert = { t, _, _ in typed.append(t); return .inserted }
     FakeCore.missing = 25; FakeCore.readFails = .decode; d.press(); await wait(2); d.release(); await wait(2.5); FakeCore.readFails = nil
-    if case .said(let m, _) = d.phase { expect(m.contains("missing"), "9: an incomplete dictation says so") } else { expect(false, "9: an incomplete dictation says so") }
+    if case .said(let m, _) = d.phase { expect(m.contains("incomplete"), "9: an incomplete dictation says so") } else { expect(false, "9: an incomplete dictation says so") }
     d.press(); await wait(2); d.release(); while d.busy { await wait(0.1) }; FakeCore.missing = nil
     expect(typed.last!.count > 200 && d.phase == .said("", bad: false), "9: and when its sound can be read again, nothing is missing"); typed.removeLast()
     // 7: quitting during a dictation
@@ -323,6 +425,32 @@ struct BarMenu: View {
     expect(key("c", 8, .command) == nil && key("q", 12, .command) == nil && key("a", 0, .option) == nil && key("c", 8, .control) == nil && key("d", 2, [.control, .option]) != nil && key("d", 2, [.command, .shift]) == nil, "18: shortcuts other apps need are refused")
     // hands-free
     typed = []; var goal: pid_t?; d.insert = { t, to, why in goal = to; only = why; typed.append(t); return why.map { .copied($0) } ?? .inserted }
+    // Live dictation uses the same field until the last correction, or until undo.
+    let held = Field("replace", 0, 7), otherField = Field()
+    d.spot = { $0 == front ? held : otherField }
+    d.press(); await wait(1.6); expect(held.text != "replace" && !d.guess.isEmpty, "hold writes the guess before release")
+    d.cancel(); await d.wrapUp(); expect(held.text == "replace" && typed.isEmpty, "Escape restores the selection without pasting")
+    d.toggle(); await wait(1.6); expect(!held.text.isEmpty && held.text != "replace", "hands-free writes while listening")
+    d.front = { 43 }; d.toggle(); await d.wrapUp()
+    expect(held.text.hasSuffix(" ") && otherField.text.isEmpty && typed.isEmpty, "finishes in the original field after switching apps")
+    d.toggle(); await wait(1.6); d.interrupt("Locked"); await d.wrapUp()
+    expect(otherField.text.hasSuffix(" ") && typed.isEmpty, "interruption finishes a working field")
+    d.toggle(); await wait(1.6); otherField.readable = false; d.interrupt("Locked"); await d.wrapUp()
+    expect(typed.count == 1 && only == "Locked", "interruption copies when the field disappears")
+    let ignored = Field(); ignored.takes = false; d.spot = { _ in ignored }
+    d.press(); await wait(1.6); d.release(); await d.wrapUp()
+    expect(typed.count == 2 && only != nil && ignored.text.isEmpty && typed.last!.count > 8, "an ignored write copies the whole text without pasting")
+    let second = Field()
+    d.spot = { _ in nil }
+    d.insert = { t, _, _ in await wait(2); typed.append(t); return .inserted }
+    d.press(); await wait(1.5); d.release(); await wait(0.8)
+    d.spot = { _ in second }; d.toggle(); await wait(1.4)
+    expect(second.text.isEmpty && !d.guess.isEmpty, "live words wait for the preceding paste")
+    await wait(1); expect(!second.text.isEmpty && typed.count == 3, "then appear while still speaking")
+    d.cancel(); await d.wrapUp(); expect(second.text.isEmpty, "hands-free Cancel takes back the words")
+    d.spot = { _ in nil }; d.front = { front }; typed = []
+    d.insert = { t, to, why in goal = to; only = why; typed.append(t); return why.map { .copied($0) } ?? .inserted }
+
     down = false; d.toggle(); await wait(1.5); expect(d.phase == .listening && d.since != nil, "hands-free: one press starts it, and no key needs to stay down")
     d.press(); d.release(); await wait(0.3); expect(d.phase == .listening && FakeCore.running == 1, "hands-free: the hold shortcut neither starts nor ends anything")
     let panel = d.picture?.window; expect(panel?.isVisible == true && panel?.isKeyWindow == false && panel?.ignoresMouseEvents == false, "hands-free: its panel takes clicks, not the keyboard")
@@ -330,7 +458,7 @@ struct BarMenu: View {
       for t in [NSEvent.EventType.leftMouseDown, .leftMouseUp] { panel!.postEvent(NSEvent.mouseEvent(with: t, location: NSPoint(x: x, y: y), modifierFlags: [], timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: panel!.windowNumber, context: nil, eventNumber: 0, clickCount: 1, pressure: 1)!, atStart: false); await wait(0.1) }
     }
     await click(520 - 30 - 12 - 30, 26 + 12 + 17); expect(d.phase == .finishing, "hands-free: a click on Finish finishes"); await wait(1.2)
-    let now = NSWorkspace.shared.frontmostApplication?.processIdentifier
+    let now = d.front()
     expect(typed.count == 1 && goal == now && now == front && !NSApp.isActive && left() == 0, "hands-free: the text goes to the app in front, which is still the user's")
     down = true; d.press(); await wait(1); d.toggle(); await wait(0.3); expect(d.phase == .listening && FakeCore.running == 1, "both: the hands-free shortcut leaves a held one alone"); d.release(); await wait(1.2); expect(typed.count == 2, "both: which ends as usual")
     d.toggle(); await wait(1.5); d.cancel(); await wait(1.2); expect(typed.count == 2 && FakeCore.running == 0 && left() == 0 && d.phase == .hidden, "hands-free: Cancel leaves nothing")
