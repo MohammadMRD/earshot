@@ -64,13 +64,13 @@ struct Commands: SwiftUI.Commands {
   @Environment(\.openWindow) private var openWindow
   @ObservedObject var app: AppModel
   @ObservedObject var page: Page
-  private var mine: Session? { page.live ? nil : page.session }
+  private var mine: Session? { page.live || app.deleting != nil ? nil : page.session }
   var body: some SwiftUI.Commands {
     CommandGroup(replacing: .newItem) {
       Button("New Recording") { app.newRecording(); openWindow(id: "main"); NSApp.activate() }
-        .keyboardShortcut("n").disabled(app.mode != .idle || app.dictation.busy)
-      Button("Open Audio or Video…") { app.importing = true }.keyboardShortcut("o").disabled(app.mode != .idle || !app.ready)
-      Button("Rename…") { openWindow(id: "main"); app.open(nil); app.renaming = page.session?.id }.disabled(page.session == nil)
+        .keyboardShortcut("n").disabled(app.deleting != nil || app.mode != .idle || app.dictation.busy)
+      Button("Open Audio or Video…") { app.importing = true }.keyboardShortcut("o").disabled(app.deleting != nil || app.mode != .idle || !app.ready)
+      Button("Rename…") { openWindow(id: "main"); app.open(nil); app.renaming = page.session?.id }.disabled(app.deleting != nil || app.panel != nil || page.session == nil)
     }
     CommandGroup(replacing: .saveItem) {
       Button("Save Text…") { if let s = mine { app.export(s) } }.keyboardShortcut("s").disabled(mine?.isEmpty ?? true)
@@ -84,12 +84,12 @@ struct Commands: SwiftUI.Commands {
     }
     CommandGroup(after: .pasteboard) { Button("Copy Transcript") { if let s = mine { app.copy(s) } }.keyboardShortcut("c", modifiers: [.command, .shift]).disabled(mine?.isEmpty ?? true) }
     CommandGroup(after: .textEditing) {
-      Button("Find…") { let i = NSMenuItem(); i.tag = NSTextFinder.Action.showFindInterface.rawValue; NSApp.keyWindow?.contentView?.words?.performTextFinderAction(i) }.keyboardShortcut("f").disabled(page.session == nil)
+      Button("Find…") { let i = NSMenuItem(); i.tag = NSTextFinder.Action.showFindInterface.rawValue; NSApp.keyWindow?.contentView?.words?.performTextFinderAction(i) }.keyboardShortcut("f").disabled(app.deleting != nil || app.panel != nil || page.session == nil)
     }
     CommandMenu("Recording") {
       if app.canMute { Button(app.micCommand) { app.toggleMic() }.keyboardShortcut("m", modifiers: [.command, .shift]) }
       Button(app.mode == .live ? "Stop" : app.mode == .starting ? "Cancel" : app.mode == .file ? "Cancel Transcription" : "Record") { if NSApp.currentEvent?.type != .keyDown || NSApp.currentEvent?.isARepeat == false { app.press() } }
-        .keyboardShortcut("r").disabled(!app.ready && app.mode == .idle || app.mode == .stopping)
+        .keyboardShortcut("r").disabled(app.deleting != nil || !app.ready && app.mode == .idle || app.mode == .stopping)
       Divider()
       Button("Play or Pause") { app.player.toggle() }.keyboardShortcut("p", modifiers: [.command, .option]).disabled(mine?.files == nil)
       Button("Play from Selection") { NSApp.keyWindow?.contentView?.words?.playSelection() }.keyboardShortcut(.return).disabled(mine?.files == nil)
@@ -160,7 +160,7 @@ struct BarMenu: View {
 /// Walks the fake app through its states and saves pictures of its own window, or measures what the interface costs.
 @MainActor struct Director {
   let app: AppModel
-  private var window: NSWindow? { NSApp.windows.first { $0.contentView?.subviews.isEmpty == false && $0.styleMask.contains(.titled) } }
+  var window: NSWindow? { NSApp.windows.first { $0.contentView?.subviews.isEmpty == false && $0.styleMask.contains(.titled) } }
   private func wait(_ s: Double) async { try? await Task.sleep(for: .seconds(s)) }
 
   func run() async {
@@ -446,6 +446,8 @@ struct BarMenu: View {
     // 18
     func key(_ c: String, _ code: UInt16, _ f: NSEvent.ModifierFlags) -> Shortcut? { Shortcut(NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: f, timestamp: 0, windowNumber: 0, context: nil, characters: c, charactersIgnoringModifiers: c, isARepeat: false, keyCode: code)!) }
     expect(key("c", 8, .command) == nil && key("q", 12, .command) == nil && key("a", 0, .option) == nil && key("c", 8, .control) == nil && key("d", 2, [.control, .option]) != nil && key("d", 2, [.command, .shift]) == nil, "18: shortcuts other apps need are refused")
+    // The panels on screen ignore the mouse during these checks, so ask two that are never shown.
+    expect(!DictationWindow(d, .free).ignoresMouseEvents && DictationWindow(d, .hold).ignoresMouseEvents, "hands-free: its panel takes clicks, the held one lets them through")
     // hands-free
     typed = []; var goal: pid_t?; d.insert = { t, to, why in goal = to; only = why; typed.append(t); return why.map { .copied($0) } ?? .inserted }
     // Live dictation uses the same field until the last correction, or until undo.
@@ -476,7 +478,7 @@ struct BarMenu: View {
 
     down = false; d.toggle(); await wait(1.5); expect(d.phase == .listening && d.since != nil, "hands-free: one press starts it, and no key needs to stay down")
     d.press(); d.release(); await wait(0.3); expect(d.phase == .listening && FakeCore.running == 1, "hands-free: the hold shortcut neither starts nor ends anything")
-    let panel = d.picture?.window; expect(panel?.isVisible == true && panel?.isKeyWindow == false && panel?.ignoresMouseEvents == false, "hands-free: its panel takes clicks, not the keyboard")
+    let panel = d.picture?.window; expect(panel?.isVisible == true && panel?.isKeyWindow == false, "hands-free: its panel does not take the keyboard")
     func click(_ x: CGFloat, _ y: CGFloat) async {
       for t in [NSEvent.EventType.leftMouseDown, .leftMouseUp] { panel!.postEvent(NSEvent.mouseEvent(with: t, location: NSPoint(x: x, y: y), modifierFlags: [], timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: panel!.windowNumber, context: nil, eventNumber: 0, clickCount: 1, pressure: 1)!, atStart: false); await wait(0.1) }
     }

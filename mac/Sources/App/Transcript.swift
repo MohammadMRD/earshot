@@ -19,13 +19,15 @@ struct TranscriptText: NSViewRepresentable {
   @ObservedObject var page: Page
   @ObservedObject var guess: Guess
   let player: Player
-  let still: Bool, toast: Bool
+  let still: Bool, toast: CGRect
+  @Environment(\.isEnabled) private var enabled
 
   func makeNSView(context: Context) -> TranscriptScroll { TranscriptScroll(player: player) }
   func updateNSView(_ v: TranscriptScroll, context: Context) {
+    v.covered = !enabled; v.toast = toast
     // Commits also publish session changes. Catch up once when the window is visible again.
     guard !page.live || guess.visible else { return }
-    v.text.still = still; v.toast = toast
+    v.text.still = still
     v.show(page.session, partial: guess.partial, live: page.live)
   }
 }
@@ -36,7 +38,28 @@ final class TranscriptScroll: NSScrollView {
   private(set) var following = true
   var hasNewWords: Bool { newest.dot }
   var offersJump: Bool { !newest.isHidden }
-  var toast = false { didSet { if toast != oldValue { needsLayout = true } } }
+  // SwiftUI hit testing does not unregister AppKit tracking areas or cursor rectangles.
+  var covered = false {
+    didSet {
+      guard covered != oldValue else { return }
+      newest.toolTip = covered ? nil : "Go to the newest words"
+      text.refreshPointer()
+      // Nor does it take the keyboard from the text or its find bar: Return would play, arrows would scroll.
+      if covered { DispatchQueue.main.async { [weak self] in
+        guard let self, self.covered, (self.window?.firstResponder as? NSView)?.isDescendant(of: self) == true else { return }
+        self.window?.makeFirstResponder(nil)
+      } }
+    }
+  }
+  var toast = CGRect.zero { didSet { if toast != oldValue { text.refreshPointer() } } }
+  override func hitTest(_ point: NSPoint) -> NSView? {
+    guard !covered, !toast.contains(superview?.convert(point, to: nil) ?? point) else { return nil }
+    return super.hitTest(point)
+  }
+  override func scrollWheel(with event: NSEvent) {
+    if !covered && !toast.contains(event.locationInWindow) { super.scrollWheel(with: event) }
+  }
+
   private var rtl = false, live = false, changing = false, y: CGFloat = 0
   private var anchor: WordView.Anchor?, slide: Timer?
   private var lastWords = [Word]()
@@ -113,7 +136,8 @@ final class TranscriptScroll: NSScrollView {
     if live { position() }
     let box = contentView.frame
     let margin = max(17, (w - 696)/4 - 18)
-    newest.frame = NSRect(x: rtl ? box.minX + margin : box.maxX - margin - 36, y: max(box.minY, box.maxY - (toast ? 92 : 52)), width: 36, height: 36)
+    // above the fade over the last line, and above a message
+    newest.frame = NSRect(x: rtl ? box.minX + margin : box.maxX - margin - 36, y: max(box.minY, box.maxY - 80), width: 36, height: 36)
   }
   func show(_ s: Session?, partial: [Speaker: (open: [Word], tail: [Word])], live: Bool) {
     changing = true
@@ -159,6 +183,7 @@ final class TranscriptScroll: NSScrollView {
     }
   }
   override func performKeyEquivalent(with event: NSEvent) -> Bool {
+    guard !covered else { return false }
     if live, event.keyCode == 125, event.modifierFlags.intersection([.command, .option, .control, .shift]) == .command {
       resumeFollowing(); return true
     }
@@ -177,10 +202,11 @@ private final class Newest: NSButton {
     (isHighlighted ? Theme.ink : Theme.string).ns.setFill()
     NSBezierPath(ovalIn: bounds.insetBy(dx: 1, dy: 1)).fill()
     Theme.card.ns.setStroke()
+    // Lucide arrow-down, centred in the 36-point button.
     let arrow = NSBezierPath()
-    arrow.move(to: NSPoint(x: 18, y: 10)); arrow.line(to: NSPoint(x: 18, y: 25))
+    arrow.move(to: NSPoint(x: 18, y: 11)); arrow.line(to: NSPoint(x: 18, y: 25))
     arrow.move(to: NSPoint(x: 11, y: 18)); arrow.line(to: NSPoint(x: 18, y: 25)); arrow.line(to: NSPoint(x: 25, y: 18))
-    arrow.lineCapStyle = .round; arrow.lineJoinStyle = .round; arrow.lineWidth = 2.2; arrow.stroke()
+    arrow.lineCapStyle = .round; arrow.lineJoinStyle = .round; arrow.lineWidth = 2; arrow.stroke()
     if dot {
       let mark = NSBezierPath(ovalIn: NSRect(x: 24, y: 2, width: 10, height: 10))
       Theme.primary.ns.setFill(); mark.fill(); mark.lineWidth = 2; mark.stroke()
@@ -460,7 +486,30 @@ final class WordView: NSTextView {
     }
     super.setSelectedRange(range, affinity: affinity, stillSelecting: stillSelecting)
   }
+  private var scroll: TranscriptScroll? { enclosingScrollView as? TranscriptScroll }
+  func refreshPointer() {
+    point(nil)
+    updateTrackingAreas()
+    window?.invalidateCursorRects(for: self)
+  }
+  override func resetCursorRects() {
+    guard let scroll, !scroll.covered else { return }
+    let area = visibleRect, cut = area.intersection(convert(scroll.toast, from: nil))
+    guard !cut.isEmpty else { return super.resetCursorRects() }
+    // A toast can stay until dismissed. Keep the exposed text selectable.
+    for rect in [
+      CGRect(x: area.minX, y: area.minY, width: area.width, height: cut.minY - area.minY),
+      CGRect(x: area.minX, y: cut.maxY, width: area.width, height: area.maxY - cut.maxY),
+      CGRect(x: area.minX, y: cut.minY, width: cut.minX - area.minX, height: cut.height),
+      CGRect(x: cut.maxX, y: cut.minY, width: area.maxX - cut.maxX, height: cut.height)
+    ] where !rect.isEmpty { addCursorRect(rect, cursor: .iBeam) }
+  }
+  private func accepts(_ event: NSEvent) -> Bool {
+    guard let scroll, !scroll.covered, !scroll.toast.contains(event.locationInWindow) else { return false }
+    return visibleRect.contains(convert(event.locationInWindow, from: nil))
+  }
   override func mouseDown(with event: NSEvent) {
+    guard accepts(event) else { return }
     let i = word(under: event)
     super.mouseDown(with: event)  // returns when the button is released
     if event.clickCount == 1, selectedRange().length == 0, let i, case .word(_, let w, _, _) = placed[i].token { player.play(from: w.start) }
@@ -469,9 +518,14 @@ final class WordView: NSTextView {
   override func updateTrackingAreas() {
     super.updateTrackingAreas()
     for a in trackingAreas where a.owner === self && a.userInfo?["words"] != nil { removeTrackingArea(a) }
+    guard scroll?.covered == false else { return }
     addTrackingArea(NSTrackingArea(rect: .zero, options: [.mouseMoved, .mouseEnteredAndExited, .activeInKeyWindow, .inVisibleRect], owner: self, userInfo: ["words": true]))
   }
-  override func mouseMoved(with event: NSEvent) { super.mouseMoved(with: event); point(word(under: event)) }
+  override func cursorUpdate(with event: NSEvent) { if accepts(event) { super.cursorUpdate(with: event) } }
+  override func mouseMoved(with event: NSEvent) {
+    guard accepts(event) else { return point(nil) }
+    super.mouseMoved(with: event); point(word(under: event))
+  }
   override func mouseExited(with event: NSEvent) { super.mouseExited(with: event); point(nil) }
   private func point(_ i: Int?) {
     guard i != hover else { return }

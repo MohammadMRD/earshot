@@ -35,7 +35,7 @@ Open it, download a language, and install it from the browser menu if you like. 
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="docs/images/web-recording-dark.png">
-    <img src="docs/images/web-recording-light.png" width="720" alt="The web app while recording: live text above, a sound string running through the record key below.">
+    <img src="docs/images/web-recording-light.png" width="720" alt="The web app shows live text above the waveform and stop button.">
   </picture>
 </p>
 <p align="center">

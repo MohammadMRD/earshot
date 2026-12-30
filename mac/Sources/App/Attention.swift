@@ -5,10 +5,10 @@ struct AttentionCard: View {
   var body: some View {
     VStack(alignment: .leading, spacing: 10) {
       HStack(spacing: 8) {
-        Mark().frame(width: 30)
+        Mark().frame(width: 24)
         Text("Earshot").font(.ui(15, 650))
         Spacer()
-        Button(action: close) { Image(systemName: "xmark").font(.system(size: 12, weight: .semibold)) }
+        Button(action: close) { Icon.x.view() }
           .buttonStyle(Pill(icon: true)).accessibilityLabel("Dismiss message")
       }
       Text(notice.text).font(.ui(15)).lineSpacing(3).fixedSize(horizontal: false, vertical: true).padding(.trailing, 10)
@@ -23,8 +23,7 @@ struct AttentionCard: View {
       }
     }
     .foregroundStyle(Theme.ink.color).padding(.leading, 18).padding(.trailing, 10).padding(.top, 8).padding(.bottom, 16)
-    .frame(width: 360).background(Theme.card.color, in: RoundedRectangle(cornerRadius: 20))
-    .overlay(RoundedRectangle(cornerRadius: 20).strokeBorder(Theme.border.color, lineWidth: 1))
+    .frame(width: 360).modifier(FloatingCard(radius: 20))
     .fixedSize()
   }
 }

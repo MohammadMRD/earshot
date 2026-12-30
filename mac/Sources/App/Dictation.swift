@@ -521,7 +521,7 @@ enum Clipboard {
     leaving?.cancel()
     if !isVisible, let s = NSScreen.main { setFrameOrigin(NSPoint(x: s.visibleFrame.midX - Self.size.width / 2, y: s.visibleFrame.minY + 24)) }
     motion.visible = true
-    if Launch.has("--check") { alphaValue = 0 }
+    if Launch.has("--check") { alphaValue = 0; ignoresMouseEvents = true }  // never in the way of whoever uses this Mac
     orderFrontRegardless()
   }
   func leave() {
@@ -564,9 +564,7 @@ struct DictationView: View {
       if mine == .free { controls }
     }
     .frame(maxWidth: .infinity)
-    .background(Theme.card.color, in: RoundedRectangle(cornerRadius: 26)).clipShape(RoundedRectangle(cornerRadius: 26))
-    .overlay(RoundedRectangle(cornerRadius: 26).strokeBorder(Theme.border.color.opacity(0.7), lineWidth: 1))
-    .shadow(color: Color(red: 0, green: 0.12, blue: 0.1).opacity(0.35), radius: 18, y: 10)
+    .modifier(FloatingCard(radius: 26, dictating: true))
     .accessibilityElement(children: .contain)
   }
   @ViewBuilder private var controls: some View {
@@ -645,7 +643,7 @@ struct DictationSettings: View {
   private func state(_ title: String, _ allowed: Bool) -> some View {
     HStack(spacing: 12) {
       Text(title).font(.ui(15.5, 600)); Spacer(minLength: 0)
-      Label(allowed ? "Allowed" : "Not allowed", systemImage: allowed ? "checkmark.circle.fill" : "exclamationmark.circle.fill")
+      (allowed ? Icon.circleCheck : .circleExclamationPoint).label(allowed ? "Allowed" : "Not allowed").labelStyle(.tight)
         .font(.ui(14, 600)).foregroundStyle(allowed ? Theme.string.color : Theme.danger.color)
     }
     .accessibilityElement(children: .combine)

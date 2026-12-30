@@ -124,22 +124,22 @@ final class RecordingIcon: NSView {
     defer { NSGraphicsContext.restoreGraphicsState() }
     let t = NSAffineTransform(); t.scaleX(by: rect.width / 128, yBy: rect.height / 128); t.concat()
     if face == .file {
-      NSColor.black.setFill(); NSBezierPath(roundedRect: NSRect(x: 26, y: 25, width: 76, height: 8), xRadius: 4, yRadius: 4).fill()
-      Theme.string.dark.ns.setFill(); NSBezierPath(roundedRect: NSRect(x: 28, y: 27, width: 0.72 * CGFloat(strength), height: 4), xRadius: 2, yRadius: 2).fill()
+      NSColor.black.setFill(); NSBezierPath(roundedRect: NSRect(x: 26, y: 18, width: 76, height: 8), xRadius: 4, yRadius: 4).fill()
+      Theme.string.dark.ns.setFill(); NSBezierPath(roundedRect: NSRect(x: 28, y: 20, width: 0.72 * CGFloat(strength), height: 4), xRadius: 2, yRadius: 2).fill()
       return
     }
     if strength > 0 {
-      let radius = 19 + CGFloat(strength) * 0.75
-      Theme.string.dark.ns.withAlphaComponent(0.65).setStroke()
-      let ring = NSBezierPath(ovalIn: NSRect(x: 64-radius, y: 64-radius, width: 2*radius, height: 2*radius))
-      ring.lineWidth = 2; ring.stroke()
+      // The key swells within its string.
+      let radius = 12 + CGFloat(strength) * 0.3
+      let key = NSBezierPath(ovalIn: NSRect(x: 66 - radius, y: 68 - radius, width: 2 * radius, height: 2 * radius))
+      NSGradient(colors: [RGB(0xffac73).ns, RGB(0xff7145).ns, RGB(0xec3917).ns])?.draw(in: key, relativeCenterPosition: NSPoint(x: -0.3, y: 0.8))
     }
     let urgent = face == .attention, badge = NSBezierPath(ovalIn: NSRect(x: 94, y: 94, width: 28, height: 28))
     NSColor.white.setStroke(); badge.lineWidth = 5; badge.stroke()
     (urgent ? Bar.amber : Bar.red).setFill(); badge.fill()
     if urgent || face == .starting || face == .stopping {
-      let mark = urgent ? "!" : face == .starting ? "…" : "▪"
-      let s = NSAttributedString(string: mark, attributes: [.font: NSFont.systemFont(ofSize: 22, weight: .heavy), .foregroundColor: urgent ? Theme.ink.light.ns : NSColor.white])
+      let mark = urgent ? "!" : face == .starting ? "•••" : "▪"
+      let s = NSAttributedString(string: mark, attributes: [.font: NSFont.systemFont(ofSize: face == .starting ? 14 : 22, weight: .heavy), .foregroundColor: urgent ? Theme.ink.light.ns : NSColor.white])
       s.draw(at: NSPoint(x: 108 - s.size().width/2, y: 108 - s.size().height/2))
     }
   }

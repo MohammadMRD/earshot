@@ -23,6 +23,7 @@ struct Tone {
 }
 
 enum Theme {
+  static let shadow = Color(red: 0, green: 0.12, blue: 0.1)
   static let background = Tone(0xeff4f2, 0x071614), ink = Tone(0x0c2623, 0xe4f0ed), card = Tone(0xffffff, 0x0e2320)
   static let primary = Tone(0xcf3a14, 0xff7a56), onPrimary = Tone(0xffffff, 0x2a0b02)
   static let secondary = Tone(0xdfe9e6, 0x12302b), muted = Tone(0x4a6561, 0x93b3ad), accent = Tone(0xdfe9e6, 0x173b35)
@@ -34,6 +35,63 @@ enum Theme {
   static let sink = Animation.spring(response: 0.48, dampingFraction: 0.92)
   static let panel = Animation.spring(response: 0.34, dampingFraction: 0.96)
   static let row = Animation.spring(response: 0.33, dampingFraction: 0.88)
+}
+
+struct GlassPreference: DynamicProperty {
+  @Environment(\.accessibilityReduceTransparency) private var opaque
+  @Environment(\.colorSchemeContrast) private var contrast
+
+  var enabled: Bool {
+    if #available(macOS 26, *) { return !opaque && contrast == .standard }
+    return false
+  }
+}
+
+/// Glass on macOS 26. A filled button stays solid: it says something that must not be overlooked.
+struct WindowButton: ButtonStyle {
+  let fallback: Pill
+  private var glass = GlassPreference()
+  @Environment(\.isEnabled) private var enabled
+  @Environment(\.accessibilityReduceMotion) private var still
+
+  func makeBody(configuration c: Configuration) -> some View {
+    if #available(macOS 26, *), glass.enabled, fallback.kind != .filled {
+      c.label.font(.ui(14, 500)).labelStyle(.tight)
+        .foregroundStyle(enabled ? Theme.ink.color : Theme.muted.color)
+        .padding(.horizontal, fallback.icon ? 0 : 13)
+        .frame(minWidth: fallback.icon ? 34 : 0, minHeight: 34)
+        .glassEffect(.regular.interactive(enabled && !still), in: Capsule())
+        .contentShape(Capsule())
+    } else {
+      fallback.makeBody(configuration: c)
+    }
+  }
+}
+
+/// Keep a wash of the card colour behind the words, even over another app's window.
+struct FloatingCard: ViewModifier {
+  let radius: CGFloat
+  var dictating = false
+  private var glass = GlassPreference()
+
+  func body(content: Content) -> some View {
+    let shape = RoundedRectangle(cornerRadius: radius)
+    if #available(macOS 26, *), glass.enabled {
+      content.clipShape(shape).background {
+        shape.fill(Theme.card.color.opacity(dictating ? 0.9 : 0.82))
+          .shadow(color: Theme.shadow.opacity(0.23), radius: 13, y: 6)
+          .glassEffect(.regular, in: shape)
+          .overlay(shape.strokeBorder(Theme.border.color.opacity(0.7), lineWidth: 1))
+      }
+    } else if dictating {
+      content.background(Theme.card.color, in: shape).clipShape(shape)
+        .overlay(shape.strokeBorder(Theme.border.color.opacity(0.7), lineWidth: 1))
+        .shadow(color: Theme.shadow.opacity(0.35), radius: 18, y: 10)
+    } else {
+      content.background(Theme.card.color, in: shape)
+        .overlay(shape.strokeBorder(Theme.border.color, lineWidth: 1))
+    }
+  }
 }
 
 /// Onest, and Vazirmatn for Arabic script: variable fonts, so any weight, each falling back to the other.
@@ -63,7 +121,7 @@ func hasArabic(_ s: String) -> Bool { s.unicodeScalars.contains { (0x600...0x6ff
 
 /// The one button shape: a capsule, quiet until pointed at.
 struct Pill: ButtonStyle {
-  enum Kind { case ghost, soft, filled }
+  enum Kind { case ghost, soft, filled, danger }
   var kind = Kind.ghost, tint: Color? = nil, icon = false
   func makeBody(configuration c: Configuration) -> some View { Face(c: c, kind: kind, tint: tint, icon: icon) }
   private struct Face: View {
@@ -74,7 +132,7 @@ struct Pill: ButtonStyle {
     var body: some View {
       c.label
         .font(.ui(14, 500)).labelStyle(.tight)
-        .foregroundStyle(kind == .filled ? Theme.onPrimary.color : tint ?? Theme.ink.color)
+        .foregroundStyle(kind == .filled || kind == .danger ? Theme.onPrimary.color : tint ?? Theme.ink.color)
         .padding(.horizontal, icon ? 0 : 13).frame(minWidth: icon ? 34 : 0, minHeight: 34)
         .background(fill, in: Capsule()).contentShape(Capsule())
         .opacity(enabled ? 1 : 0.45)
@@ -84,15 +142,16 @@ struct Pill: ButtonStyle {
     }
     private var fill: Color {
       switch kind {
-      case .ghost: over ? Theme.accent.color : .clear
-      case .soft: over ? Theme.border.color : Theme.secondary.color
+      case .ghost: enabled && over ? Theme.accent.color : .clear
+      case .soft: enabled && over ? Theme.border.color : Theme.secondary.color
+      case .danger: Theme.danger.color.opacity(over ? 0.88 : 1)
       case .filled: Theme.primary.color.opacity(over ? 0.88 : 1)
       }
     }
   }
 }
 struct TightLabel: LabelStyle {
-  func makeBody(configuration c: Configuration) -> some View { HStack(spacing: 6) { c.icon.font(.system(size: 13, weight: .medium)); c.title.lineLimit(1) } }
+  func makeBody(configuration c: Configuration) -> some View { HStack(spacing: 6) { c.icon; c.title.lineLimit(1) } }
 }
 extension LabelStyle where Self == TightLabel { static var tight: TightLabel { TightLabel() } }
 

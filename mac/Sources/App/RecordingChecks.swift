@@ -118,6 +118,7 @@ extension Director {
     await checkSessions(expect)
     await checkNext(expect)
     await checkScroll(expect)
+    await checkPanels(expect)
   }
 
   /// After a meeting, one press of the record key begins another transcript from nothing.
@@ -132,8 +133,10 @@ extension Director {
     app.toggleMic(); await app.stop()
     let kept = Store.read(app.root).first { $0.id == id }
     expect(app.page.session?.id == id && kept?.isEmpty == false && kept?.files != nil, "the first meeting is saved and still open")
+    app.deleting = kept
     app.press()
     for _ in 0..<200 where app.mode != .starting || core.latest === first { await wait(0.01) }
+    expect(app.deleting == nil && app.sessions.contains { $0.id == id }, "a new recording cancels pending deletion")
     let second = core.latest!
     first.send(.commit(.others, [word("late")])); first.send(.replace(.me, [word("late")]))
     second.send(.started); await wait()
@@ -234,6 +237,81 @@ extension Director {
         try? rep.representation(using: .png, properties: [:])?.write(to: URL(fileURLWithPath: out).appending(path: name))
       }
     }
+  }
+
+  func checkPanels(_ expect: (Bool, String) -> Void) async {
+    guard let w = window, let content = w.contentView else { return expect(false, "main window for panel checks") }
+    func wait(_ seconds: Double) async { try? await Task.sleep(for: .seconds(seconds)) }
+    func click(_ x: CGFloat, _ y: CGFloat) {
+      for type in [NSEvent.EventType.leftMouseDown, .leftMouseUp] {
+        let e = NSEvent.mouseEvent(with: type, location: NSPoint(x: x, y: y), modifierFlags: [], timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: w.windowNumber, context: nil, eventNumber: 1, clickCount: 1, pressure: 1)!
+        NSApp.sendEvent(e)  // passes the event monitors too
+      }
+    }
+    let old = w.frame
+    w.setContentSize(NSSize(width: 960, height: 740))
+    let sample = Session(kind: .dictation, me: [Word(text: "Hello", start: 0, end: 1)])
+    for page in ["empty", "finished", "live"] {
+      if page == "finished" { app.show(sample) }
+      app.page.live = page == "live"
+      await wait(0.55)
+      for (panel, y) in [(Panel.history, 500.0), (.general, w.frame.height - 27), (.primer(call: false), 108)] {
+        if let text = content.words { w.makeFirstResponder(text) }
+        app.open(panel); await wait(0.45)
+        let text = content.words
+        if let text, let scroll = text.enclosingScrollView {
+          text.setSelectedRange(NSRange(location: 0, length: 3))
+          let p = NSPoint(x: scroll.frame.midX, y: scroll.frame.midY)
+          expect(scroll.hitTest(p) == nil && !text.trackingAreas.contains { $0.userInfo?["words"] != nil } && w.firstResponder !== text, "no transcript hits, tracking or keys under panel")
+        }
+        let x = y == 108 ? 460.0 : 155
+        click(x, y)
+        await wait(0.08)
+        expect(app.panel == nil && app.mode == .idle && app.player.playing == nil && (text == nil || text?.selectedRange().length == 3), "outside click at y=\(y) closes only panel over \(page)")
+        app.open(nil)
+        if let text {
+          let scroll = text.enclosingScrollView!, middle = scroll.convert(NSPoint(x: scroll.bounds.midX, y: scroll.bounds.midY), to: nil)
+          expect(text.trackingAreas.contains { $0.userInfo?["words"] != nil } && content.hitTest(middle) === text, "tracking and clicks return without moving the pointer")
+        }
+      }
+    }
+    app.page.live = false
+    app.adopt(sample); app.open(.history); await wait(0.55)
+    click(800, 100); await wait(0.08)
+    expect(app.panel == .history, "empty space inside panel keeps it open")
+    click(509, w.frame.height - 13); await wait(0.1)
+    expect(app.panel == nil, "rounded corner is outside the panel")
+    app.open(.history); await wait(0.5)
+    app.deleting = sample; await wait(0.45)
+    click(155, 500); await wait(0.12)
+    expect(app.deleting == nil && app.panel == .history && app.sessions.contains { $0.id == sample.id }, "outside click cancels only deletion")
+    app.deleting = sample; await wait(0.4)
+    app.confirmDeletion(sample.id); let toast = app.toast?.id
+    app.confirmDeletion(sample.id)
+    expect(app.deleting == nil && app.panel == .history && app.page.session == nil && !app.sessions.contains { $0.id == sample.id } && toast != nil && app.toast?.id == toast, "delete once with undo, retaining history")
+    app.deleting = sample; app.confirmDeletion(sample.id)
+    expect(app.deleting == nil && app.toast?.id == toast, "stale deletion ignored")
+    app.dismissToast(); app.open(nil)
+    app.adopt(sample)
+    func field(_ v: NSView) -> NSTextField? { (v as? NSTextField).flatMap { $0.isEditable ? $0 : nil } ?? v.subviews.lazy.compactMap(field).first }
+    func type(_ name: String) async {
+      app.renaming = sample.id; await wait(0.3)
+      if let f = field(content) { w.makeFirstResponder(f); f.currentEditor()?.selectAll(nil); (f.currentEditor() as? NSTextView)?.insertText(name, replacementRange: NSRange(location: NSNotFound, length: 0)) }
+      await wait(0.1)
+    }
+    var name: String? { Store.read(app.root).first { $0.id == sample.id }?.title }
+    await type("Typed"); app.newRecording(); await wait(0.6)
+    expect(name == "Typed" && app.renaming == nil, "leaving the transcript saves the name being typed")
+    app.show(app.sessions.first { $0.id == sample.id }); await wait(0.6)
+    await type("Clicked"); click(400, w.frame.height - 27); await wait(0.2)
+    expect(name == "Clicked" && app.renaming == nil, "a click elsewhere saves it")
+    await type("Dropped"); field(content)?.currentEditor()?.doCommand(by: #selector(NSResponder.cancelOperation(_:))); await wait(0.2)
+    expect(name == "Clicked" && app.renaming == nil, "Escape does not")
+    app.deleting = sample; await wait(0.4)
+    let escape = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [], timestamp: 0, windowNumber: w.windowNumber, context: nil, characters: "\u{1b}", charactersIgnoringModifiers: "\u{1b}", isARepeat: false, keyCode: 53)!
+    w.makeFirstResponder(nil); if !w.performKeyEquivalent(with: escape) { w.sendEvent(escape) }; await wait(0.1)
+    expect(app.deleting == nil && app.sessions.contains { $0.id == sample.id }, "Escape cancels deletion wherever the focus is")
+    app.delete(sample); app.dismissToast(); await wait(0.6); w.setFrame(old, display: false)
   }
 
   private func checkScroll(_ expect: (Bool, String) -> Void) async {

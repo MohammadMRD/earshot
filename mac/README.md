@@ -4,8 +4,8 @@ Transcribes calls in any app, dictation and files, entirely on this Mac. Your mi
 
 ## While recording
 
-The red menu bar item moves with the sound; its menu has the elapsed time. The bars flatten in silence. The Dock icon shows the same activity
-when the menu bar is crowded. With Reduce Motion on, the Dock keeps a still red dot.
+The red menu bar item moves with the sound. Its menu shows the elapsed time. The bars flatten in silence.
+In the Dock, the orange key inside the ear grows as the sound gets louder. With Reduce Motion on, the Dock keeps a still red dot.
 
 Choose a call app and use the microphone button beside it to decide whether Earshot records your side. Earshot remembers this
 choice. Starting with your microphone off skips microphone access. During a call, use the button beside Stop, the menu bar

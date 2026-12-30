@@ -1,7 +1,7 @@
 import SwiftUI
 import EarshotCore
 
-/// The string through the record key. Flat and still when idle. While recording, the voice leaves the key and travels to
+/// The recording waveform. Flat and still when idle. While recording, the voice leaves the key and travels to
 /// the edges; in a call Others go left and Me goes right, each in its own colour. While the app works, small waves run
 /// inwards; for files and downloads it fills left to right. The rings of the key are drawn here too, so that nothing
 /// but this canvas changes with the level.

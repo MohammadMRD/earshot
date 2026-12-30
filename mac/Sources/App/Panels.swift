@@ -1,24 +1,100 @@
 import SwiftUI
 import EarshotCore
 
+extension View {
+  func covered(_ covered: Bool) -> some View {
+    disabled(covered).allowsHitTesting(!covered).accessibilityHidden(covered)
+  }
+}
+
+/// Claim the click through mouse-up, even over a native scroll view or the title bar.
+private struct Backdrop: NSViewRepresentable {
+  let close: () -> Void
+  @Environment(\.isEnabled) private var enabled
+  final class Surface: NSView {
+    var close: () -> Void = {}
+    private var down: NSEvent?
+    var enabled = true
+    override func hitTest(_ point: NSPoint) -> NSView? { enabled ? super.hitTest(point) : nil }
+    override var mouseDownCanMoveWindow: Bool { false }
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+    override func mouseDown(with event: NSEvent) { down = event }
+    override func mouseDragged(with event: NSEvent) {
+      guard let start = down, let window else { return }
+      down = nil
+      if start.locationInWindow.y > window.contentLayoutRect.maxY { window.performDrag(with: start) }
+    }
+    override func mouseUp(with event: NSEvent) {
+      guard down != nil else { return }
+      down = nil; close()
+    }
+    override func scrollWheel(with event: NSEvent) {}
+  }
+  func makeNSView(context: Context) -> Surface { Surface() }
+  func updateNSView(_ v: Surface, context: Context) { v.close = close; v.enabled = enabled }
+}
+
+struct DeleteQuestion: View {
+  @EnvironmentObject var app: AppModel
+  let session: Session
+  @FocusState private var remove: Bool?
+  @AccessibilityFocusState private var announced: Bool
+  private let title = "Delete this transcript?"
+  private var message: String {
+    session.kind == .file ? "The text moves to the Trash. The audio or video file stays where it is." : "The text and its recording move to the Trash."
+  }
+  private func cancel() { app.deleting = nil }
+  var body: some View {
+    ZStack {
+      Backdrop(close: cancel).background(Color.black.opacity(0.38)).accessibilityHidden(true)
+      VStack(alignment: .leading, spacing: 10) {
+        Text(title).font(.ui(19, 600)).accessibilityAddTraits(.isHeader)
+        Text(session.name).font(.ui(15, 600)).lineLimit(2).environment(\.layoutDirection, hasArabic(session.name) ? .rightToLeft : .leftToRight)
+        Text(message).font(.ui(15)).lineSpacing(3).foregroundStyle(Theme.muted.color).fixedSize(horizontal: false, vertical: true)
+        HStack(spacing: 10) {
+          Spacer()
+          Button("Cancel", action: cancel).buttonStyle(Pill(kind: .soft)).keyboardShortcut(.defaultAction).focusable().focused($remove, equals: false)
+          Button("Delete", role: .destructive) { app.confirmDeletion(session.id) }
+            .buttonStyle(Pill(kind: .danger)).focusable().focused($remove, equals: true)
+        }
+        .padding(.top, 12)
+      }
+      .padding(24).frame(maxWidth: 384)
+      .background { RoundedRectangle(cornerRadius: 22).fill(Theme.card.color).shadow(color: Theme.shadow.opacity(0.32), radius: 24, y: 12) }
+      .contentShape(RoundedRectangle(cornerRadius: 22))
+      .accessibilityElement(children: .contain).accessibilityAddTraits(.isModal)
+      .accessibilityLabel("Dialog. \(title) \(session.name). \(message)").accessibilityFocused($announced)
+      .onAppear { remove = false; announced = true }
+      .background { Button("Cancel", action: cancel).keyboardShortcut(.cancelAction).opacity(0).accessibilityHidden(true) }  // Escape, wherever the focus is
+      .onKeyPress(.return) { cancel(); return .handled }
+      .onKeyPress(.space) {
+        if remove == true { app.confirmDeletion(session.id) } else { cancel() }
+        return .handled
+      }
+      .onKeyPress(.tab) { remove = remove != true; return .handled }
+    }
+  }
+}
+
 /// The rounded sheet at the right edge, on a spring that can be interrupted.
 struct Panels: View {
   @EnvironmentObject var app: AppModel
   let size: CGSize
   @State private var card: Panel?  // stays until the panel is out of sight, so it can be called back halfway
   @State private var out = false
+  @State private var renaming: UUID?
   @Environment(\.accessibilityReduceMotion) private var still
   var body: some View {
     ZStack(alignment: .trailing) {
-      Color(red: 0.01, green: 0.06, blue: 0.055).opacity(out ? 0.45 : 0).allowsHitTesting(out).onTapGesture { app.open(nil) }.accessibilityHidden(true)
+      Backdrop { app.open(nil) }.background(Color(red: 0.01, green: 0.06, blue: 0.055).opacity(out ? 0.45 : 0)).accessibilityHidden(true)
       if let p = card {
         let settings = Panel.settings.contains(p)
         VStack(alignment: .leading, spacing: 0) {
           HStack {
             Text(settings ? "Settings" : title(p)).font(.ui(23, 600)).tracking(-0.5).accessibilityAddTraits(.isHeader)
             Spacer()
-            Button { app.open(nil) } label: { Image(systemName: "xmark").font(.system(size: 14, weight: .semibold)) }
-              .buttonStyle(Pill(icon: true)).keyboardShortcut(.cancelAction).accessibilityLabel("Close \(settings ? "settings" : title(p).lowercased())")
+            Button { app.open(nil) } label: { Icon.x.view() }
+              .buttonStyle(Pill(icon: true)).keyboardShortcut(renaming == nil ? .cancelAction : nil).accessibilityLabel("Close \(settings ? "settings" : title(p).lowercased())")
           }
           .padding(.leading, 22).padding(.trailing, 12).padding(.top, 14)
           if settings {
@@ -26,7 +102,7 @@ struct Panels: View {
               .pickerStyle(.segmented).labelsHidden().controlSize(.large).padding(.horizontal, 22).padding(.top, 10).padding(.bottom, 4)
           }
           switch p {
-          case .history: HistoryList()
+          case .history: HistoryList(renaming: $renaming)
           case .languages: LanguageList()
           case .dictation: DictationSettings(dictation: app.dictation)
           case .general: General(updates: app.updates)
@@ -35,15 +111,15 @@ struct Panels: View {
           }
         }
         .frame(width: min(440, size.width - 24)).frame(maxHeight: .infinity, alignment: .top)
-        .background(Theme.card.color, in: RoundedRectangle(cornerRadius: 26)).clipShape(RoundedRectangle(cornerRadius: 26))
-        .shadow(color: Color(red: 0, green: 0.12, blue: 0.1).opacity(0.4), radius: 32, y: 18)
+        .background(Theme.card.color, in: RoundedRectangle(cornerRadius: 26)).clipShape(RoundedRectangle(cornerRadius: 26)).contentShape(RoundedRectangle(cornerRadius: 26))
+        .shadow(color: Theme.shadow.opacity(0.4), radius: 32, y: 18)
         .padding(12).padding(.top, size.width < 560 ? 40 : 0)  // clear of the window buttons
         .offset(x: out || still ? 0 : min(440, size.width - 24) + 80).opacity(still && !out ? 0 : 1)
         .accessibilityElement(children: .contain).accessibilityAddTraits(.isModal)
       }
     }
     .frame(maxWidth: .infinity, maxHeight: .infinity)
-    .onChange(of: app.panel) {
+    .onChange(of: app.panel, initial: true) {
       if let p = app.panel { card = p; DispatchQueue.main.async { withAnimation(Theme.panel) { out = app.panel != nil } } }
       else { withAnimation(Theme.panel) { out = false }; Task { try? await Task.sleep(for: .seconds(0.6)); if app.panel == nil { card = nil } } }
     }
@@ -61,11 +137,14 @@ struct SearchField: View {
   @Binding var text: String
   @FocusState private var focused: Bool
   var body: some View {
-    TextField(hint, text: $text, prompt: Text(hint).foregroundStyle(Theme.muted.color)).textFieldStyle(.plain).font(.ui(15)).focused($focused)
-      .padding(.horizontal, 18).frame(height: 42).background(Theme.secondary.color, in: Capsule())
-      .overlay(Capsule().strokeBorder(Theme.string.color, lineWidth: 2.5).opacity(focused ? 1 : 0))
-      .padding(.horizontal, 18).padding(.top, 10).padding(.bottom, 8)
-      .onAppear { if Launch.shots == nil { focused = true } }
+    HStack(spacing: 8) {
+      Icon.search.view().foregroundStyle(Theme.muted.color)
+      TextField(hint, text: $text, prompt: Text(hint).foregroundStyle(Theme.muted.color)).textFieldStyle(.plain).font(.ui(15)).focused($focused)
+    }
+    .padding(.horizontal, 14).frame(height: 40).background(Theme.secondary.color, in: Capsule())
+    .overlay(Capsule().strokeBorder(Theme.string.color, lineWidth: 1.5).opacity(focused ? 1 : 0))
+    .padding(.horizontal, 18).padding(.top, 10).padding(.bottom, 8)
+    .onAppear { if Launch.shots == nil { focused = true } }
   }
 }
 
@@ -77,7 +156,7 @@ private struct OutsideClick: NSViewRepresentable {
     override func viewDidMoveToWindow() {
       if let monitor { NSEvent.removeMonitor(monitor); self.monitor = nil }
       guard window != nil else { return }
-      monitor = NSEvent.addLocalMonitorForEvents(matching: .leftMouseDown) { [weak self] e in
+      monitor = NSEvent.addLocalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown]) { [weak self] e in
         if let self, e.window === self.window, !self.bounds.contains(self.convert(e.locationInWindow, from: nil)) { self.save() }
         return e
       }
@@ -92,54 +171,76 @@ struct TranscriptTitle: View {
   let session: Session
   @Binding var editing: Bool
   @State private var name = ""
-  @State private var over = false
   @FocusState private var typing: Bool
 
   /// What an empty name gives.
   private var automatic: String { var s = session; s.title = nil; return s.name }
+  /// Also when something else ends the renaming. Only Escape drops the name.
   private func save() {
-    guard editing else { return }
-    editing = false
-    app.rename(session.id, name)
+    if name != session.name { app.rename(session.id, name) }
+    if editing { editing = false }
   }
   var body: some View {
-    Group {
-      if editing {
-        HStack(spacing: 4) {
-          TextField("Name", text: $name, prompt: Text(automatic).foregroundStyle(Theme.muted.color)).textFieldStyle(.plain).focused($typing)
-            .padding(.horizontal, 10).frame(height: 30)
-            .background(Theme.background.color, in: RoundedRectangle(cornerRadius: 9)).overlay(RoundedRectangle(cornerRadius: 9).strokeBorder(Theme.string.color, lineWidth: 2))
-            .onAppear { name = session.name; typing = true }  // the whole name is selected, so typing replaces it
-            .onSubmit { save() }.onExitCommand { editing = false }
+    let direction: LayoutDirection = hasArabic(editing ? name : session.name) ? .rightToLeft : .leftToRight
+    Text(session.name).lineLimit(1).truncationMode(.middle).environment(\.layoutDirection, direction)
+      .opacity(editing ? 0 : 1)
+      .frame(maxWidth: .infinity, alignment: .leading)
+      .contentShape(Rectangle())
+      .onTapGesture { if !editing { editing = true } }
+      .accessibilityAction(named: "Rename") { editing = true }
+      .overlay {
+        if editing {
+          TextField("Name", text: $name, prompt: Text(automatic).foregroundStyle(Theme.muted.color))
+            .textFieldStyle(.plain).focused($typing)
+            .multilineTextAlignment(direction == .rightToLeft ? .trailing : .leading).environment(\.layoutDirection, direction)  // stays at the left, like the title
+            .background {
+              RoundedRectangle(cornerRadius: 6).fill(Theme.card.color)
+                .overlay(RoundedRectangle(cornerRadius: 6).stroke(Theme.string.color, lineWidth: 1))
+                .padding(.horizontal, -5).padding(.vertical, -2)
+            }
+            .background(OutsideClick { save() })
+            .onAppear { name = session.name; typing = true }
+            .onSubmit { save() }.onExitCommand { name = session.name; editing = false }
             .onChange(of: typing) { if !typing { save() } }
-          Group {
-            Button { save() } label: { Image(systemName: "checkmark") }.help("Save (Return)").accessibilityLabel("Save name")
-            Button { editing = false } label: { Image(systemName: "xmark") }.help("Cancel (Escape)").accessibilityLabel("Cancel renaming")
-          }
-          .font(.system(size: 13, weight: .semibold)).buttonStyle(Pill(icon: true))
+            .onDisappear { save() }
         }
-        .frame(maxWidth: 440).environment(\.layoutDirection, .leftToRight)
-        .background(OutsideClick { save() })
-        .onDisappear { save() }
-      } else {
-        HStack(spacing: 4) {
-          Text(session.name).lineLimit(1).truncationMode(.middle)
-          if over { Image(systemName: "pencil").font(.system(size: 12)) }
-        }
-        .contentShape(Rectangle()).help("Rename")
-        .onHover { inside in over = inside; if inside { NSCursor.iBeam.set() } else { NSCursor.arrow.set() } }
-        .onTapGesture { over = false; editing = true }
-        .accessibilityAction(named: "Rename") { editing = true }
       }
+      .font(.ui(15, 600))
+  }
+}
+
+struct TranscriptActions: View {
+  @EnvironmentObject var app: AppModel
+  let s: Session
+  let rename: () -> Void
+  var body: some View {
+    let live = app.page.live && app.page.session?.id == s.id
+    if app.panel == .history {
+      Button { app.show(s) } label: { Icon.fileHeadphone.label("Open") }.disabled(app.mode != .idle)
     }
-    .font(.ui(15, 600)).environment(\.layoutDirection, hasArabic(editing ? name : session.name) ? .rightToLeft : .leftToRight)
+    Button(action: rename) { Icon.pencil.label("Rename") }
+    Button { app.copy(s) } label: { Icon.copy.label("Copy Text") }.disabled(s.isEmpty || live)
+    Button { app.export(s) } label: { Icon.download.label("Save Text…") }.disabled(s.isEmpty || live)
+    if s.files != nil { Button { app.reveal(s) } label: { Icon.folderOpen.label("Show Audio in Finder") }.disabled(live) }
+    Divider()
+    Button(role: .destructive) { app.deleting = s } label: { Icon.trash.label("Delete…") }.disabled(live)
+  }
+}
+
+struct More: View {
+  let s: Session
+  let rename: () -> Void
+  var body: some View {
+    Menu { TranscriptActions(s: s, rename: rename) } label: { Icon.ellipsis.view(20) }
+      .menuStyle(.button).menuIndicator(.hidden).buttonStyle(Pill(tint: Theme.muted.color, icon: true))
+      .fixedSize().accessibilityLabel("More actions for \(s.name)")
   }
 }
 
 struct HistoryList: View {
   @EnvironmentObject var app: AppModel
   @State private var query = ""
-  @State private var renaming: UUID?
+  @Binding var renaming: UUID?
   var body: some View {
     let q = fold(query), shown = q.isEmpty ? app.sessions : app.sessions.filter { fold($0.name + " " + plain($0.me) + " " + plain($0.others)).contains(q) }
     SearchField(hint: "Search transcripts", text: $query)
@@ -173,6 +274,7 @@ struct HistoryList: View {
     @Binding var renaming: UUID?
     @State private var over = false
     @FocusState private var here: Bool
+    @FocusState private var menu: Bool
     /// In words, so that nobody takes it for a time of day.
     static func length(_ seconds: Double) -> String {
       let t = Int(seconds.rounded()), h = t / 3600, m = t % 3600 / 60
@@ -187,23 +289,24 @@ struct HistoryList: View {
       Group {
         if s.kind == .call, let icon = s.app.flatMap({ name in AppIcon.named(name, app.apps) }) { Image(nsImage: icon).resizable().frame(width: 32, height: 32) }
         else {
-          Image(systemName: s.kind == .call ? "phone.fill" : s.kind == .file ? "waveform" : "mic.fill").font(.system(size: 14, weight: .medium)).foregroundStyle(Theme.string.color)
-            .frame(width: 30, height: 30).background(app.page.session?.id == s.id ? Theme.card.color : Theme.secondary.color, in: RoundedRectangle(cornerRadius: 9)).frame(width: 32, height: 32)
+          (s.kind == .call ? Icon.phone : s.kind == .file ? .fileHeadphone : .mic).view(17).foregroundStyle(Theme.string.color)
+            .frame(width: 27, height: 27).background(app.page.session?.id == s.id ? Theme.card.color : Theme.secondary.color, in: RoundedRectangle(cornerRadius: 7))
+            .frame(width: 32, height: 32)  // an app icon has the same margin
         }
       }
       .accessibilityHidden(true)
     }
     var body: some View {
-      let live = app.page.live && app.page.session?.id == s.id, open = app.page.session?.id == s.id, tools = (over || here) && renaming != s.id && !live
+      let live = app.page.live && app.page.session?.id == s.id, open = app.page.session?.id == s.id, tools = (over || here || menu) && renaming != s.id
       HStack(alignment: .top, spacing: 12) {
-        tile.padding(.top, 1)
+        tile.padding(.top, -2)
         VStack(alignment: .leading, spacing: 3) {
           HStack(spacing: 10) {
             if renaming == s.id {
               TranscriptTitle(session: s, editing: Binding(get: { renaming == s.id }, set: { renaming = $0 ? s.id : nil }))
             } else { Text(s.name).lineLimit(1).truncationMode(.middle) }
             Spacer(minLength: 0)
-            Text(Date().timeIntervalSince(s.at) < 6 * 86400 ? s.at.formatted(date: .omitted, time: .shortened) : s.at.formatted(.dateTime.month(.abbreviated).day())).font(.ui(12.5, tabular: true)).foregroundStyle(Theme.muted.color).fixedSize().opacity(tools ? 0 : 1).frame(width: renaming == s.id ? 0 : nil).clipped()
+            Text(Date().timeIntervalSince(s.at) < 6 * 86400 ? s.at.formatted(date: .omitted, time: .shortened) : s.at.formatted(.dateTime.month(.abbreviated).day())).font(.ui(12.5, tabular: true)).foregroundStyle(Theme.muted.color).fixedSize().opacity(tools ? 0 : 1)
           }
           .font(.ui(15, 600))
           HStack(spacing: 10) {
@@ -220,36 +323,24 @@ struct HistoryList: View {
             .environment(\.layoutDirection, .leftToRight)
         }
       }
+      .padding(.horizontal, 12).padding(.vertical, 10)
+      .contentShape(Rectangle()).onTapGesture { if renaming == nil { app.show(s) } }
       .overlay(alignment: .topTrailing) {
         if tools {
-          HStack(spacing: 0) {
-            Button { renaming = s.id } label: { Image(systemName: "pencil") }.help("Rename").accessibilityLabel("Rename \(s.name)")
-            Button { app.deleting = s } label: { Image(systemName: "trash") }.help("Delete").accessibilityLabel("Delete \(s.name)")
-          }
-          .font(.system(size: 13, weight: .medium)).buttonStyle(Pill(tint: Theme.ink.color, icon: true))
-          .background(Theme.secondary.color, in: Capsule()).padding(.top, -7).padding(.trailing, -4).transition(.opacity)
+          More(s: s) { renaming = s.id }.focused($menu).padding(.top, 3).padding(.trailing, 8)
         }
       }
-      .padding(.horizontal, 12).padding(.vertical, 10)
       .background(Theme.accent.color.opacity(open ? 1 : over ? 0.5 : 0), in: RoundedRectangle(cornerRadius: 16))
       .overlay(RoundedRectangle(cornerRadius: 16).strokeBorder(Theme.string.color, lineWidth: 2).opacity(here && renaming != s.id ? 1 : 0))
       .contentShape(RoundedRectangle(cornerRadius: 16)).focusEffectDisabled()
       .onHover { over = $0 }.animation(.easeOut(duration: 0.15), value: over)
-      .onTapGesture { if renaming == nil { app.show(s) } }
+      .onChange(of: app.deleting?.id) { old, new in if old == s.id && new == nil { here = true } }
       .focusable(renaming != s.id).focused($here)  // arrows or Tab move here; Return opens, Delete deletes
-      .onKeyPress(keys: [.return, .space]) { _ in app.show(s); return .handled }
-      .onKeyPress(keys: [.delete]) { k in guard !live, k.modifiers.isEmpty else { return .ignored }; app.deleting = s; return .handled }
-      .accessibilityElement(children: .combine).accessibilityAddTraits(.isButton)
-      .accessibilityAction { app.show(s) }.accessibilityAction(named: "Rename") { renaming = s.id }.accessibilityAction(named: "Delete") { app.deleting = s }
-      .contextMenu {
-        Button("Open") { app.show(s) }.disabled(app.mode != .idle)
-        Button("Rename") { renaming = s.id }
-        Button("Copy Text") { app.copy(s) }
-        Button("Save Text…") { app.export(s) }
-        if s.files != nil { Button("Show Audio in Finder") { app.reveal(s) } }
-        Divider()
-        Button("Delete…", role: .destructive) { app.deleting = s }.disabled(live)
-      }
+      .onKeyPress(keys: [.return, .space]) { _ in guard here else { return .ignored }; app.show(s); return .handled }
+      .onKeyPress(keys: [.delete]) { k in guard here, !live, k.modifiers.isEmpty else { return .ignored }; app.deleting = s; return .handled }
+      .accessibilityElement(children: .contain).accessibilityLabel(s.name).accessibilityAddTraits(.isButton)
+      .accessibilityAction { app.show(s) }.accessibilityAction(named: "Rename") { renaming = s.id }.accessibilityAction(named: "Delete") { if !live { app.deleting = s } }
+      .contextMenu { TranscriptActions(s: s) { renaming = s.id } }
     }
   }
 }
@@ -284,7 +375,7 @@ struct LanguageList: View {
         Spacer(minLength: 4)
         if loading { Button("Cancel") { app.cancelInstall(p.file) }.buttonStyle(Pill(kind: .soft)).accessibilityLabel("Cancel \(p.name)") }
         else if !p.installed {
-          Button { app.install(p.file) } label: { HStack(spacing: 6) { Image(systemName: "arrow.down.to.line").font(.system(size: 12, weight: .semibold)).foregroundStyle(Theme.string.color); Text(st?.error == nil ? megabytes(p.bytes) : "Try again") } }
+          Button { app.install(p.file) } label: { HStack(spacing: 6) { Icon.arrowDownToLine.view(16).foregroundStyle(Theme.string.color); Text(st?.error == nil ? megabytes(p.bytes) : "Try again") } }
             .buttonStyle(Pill(kind: .soft)).accessibilityLabel("Download \(p.name), \(megabytes(p.bytes))")
         } else if asking == p.file {
           Button("Keep") { asking = nil }.buttonStyle(Pill())
@@ -311,21 +402,21 @@ struct Primer: View {
   let call: Bool
   var body: some View {
     VStack(alignment: .leading, spacing: 20) {
-      point("mic", "Your microphone", "macOS will ask to let Earshot use the microphone. It hears your side\(call ? ", shown as Me" : "").")
+      point(.mic, "Your microphone", "macOS will ask to let Earshot use the microphone. It hears your side\(call ? ", shown as Me" : "").")
       if call {
-        point("speaker.wave.2", app.callApp == "" ? "Sound from this Mac" : "Sound from \(app.appName)", "Then macOS will ask for system audio. Earshot listens to what the call plays, shown as Others. It does not record your screen.")
-        point("person.2", "Ask everyone first", "Tell the people on the call that you are recording, and get their consent.")
-        point("headphones", "Headphones help", "Through speakers, the microphone also hears the others, and their words can appear twice.")
+        point(.volume2, app.callApp == "" ? "Sound from this Mac" : "Sound from \(app.appName)", "Then macOS will ask for system audio. Earshot listens to what the call plays, shown as Others. It does not record your screen.")
+        point(.users, "Ask everyone first", "Tell the people on the call that you are recording, and get their consent.")
+        point(.headphones, "Headphones help", "Through speakers, the microphone also hears the others, and their words can appear twice.")
       }
-      point("lock", "It stays on this Mac", "Sound is saved and turned into text here. Nothing is uploaded.")
+      point(.lock, "It stays on this Mac", "Sound is saved and turned into text here. Nothing is uploaded.")
       Button { app.primed(call: call) } label: { Text("Continue").font(.ui(16, 600)).frame(maxWidth: .infinity).frame(height: 44) }
         .buttonStyle(Pill(kind: .filled)).keyboardShortcut(.defaultAction).padding(.top, 6)
     }
     .padding(.horizontal, 22).padding(.top, 20)
   }
-  private func point(_ icon: String, _ title: String, _ text: String) -> some View {
+  private func point(_ icon: Icon, _ title: String, _ text: String) -> some View {
     HStack(alignment: .top, spacing: 14) {
-      Image(systemName: icon).font(.system(size: 17, weight: .medium)).foregroundStyle(Theme.string.color).frame(width: 24, height: 22).accessibilityHidden(true)
+      icon.view(20).foregroundStyle(Theme.string.color).frame(width: 24, height: 22).accessibilityHidden(true)
       VStack(alignment: .leading, spacing: 3) { Text(title).font(.ui(15.5, 600)); Text(text).font(.ui(14.5)).lineSpacing(3.5).foregroundStyle(Theme.muted.color).fixedSize(horizontal: false, vertical: true) }
     }
     .accessibilityElement(children: .combine)
@@ -370,7 +461,7 @@ struct About: View {
       if !updates.notes.isEmpty { Text(verbatim: updates.notes).lineLimit(3) }
       Text("Audio, files and text stay on this Mac. Language packs you choose come from huggingface.co.")
       Text("Recordings and transcripts are kept in your Library, in Application Support, until you delete them.")
-      Text("Speech recognition is based on [tinyasr](https://github.com/dkaraush/tinyasr). Earshot is free software under the GPL-3.0: [source code](https://github.com/MohammadMRD/earshot). The Onest and Vazirmatn fonts are under the SIL Open Font License.")
+      Text("Speech recognition is based on [tinyasr](https://github.com/dkaraush/tinyasr). Earshot is free software under the GPL-3.0: [source code](https://github.com/MohammadMRD/earshot). The Onest and Vazirmatn fonts are under the SIL Open Font License. Icons by Lucide and Feather.")
       Button("Show licenses") { if let u = Bundle.main.resourceURL { NSWorkspace.shared.activateFileViewerSelecting([u.appending(path: "Licenses"), u.appending(path: "Fonts")]) } }.buttonStyle(Pill(kind: .soft))
     }
     .font(.ui(15.5)).lineSpacing(5).fixedSize(horizontal: false, vertical: true).padding(.horizontal, 22).padding(.top, 16)

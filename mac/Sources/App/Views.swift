@@ -6,15 +6,18 @@ struct RootView: View {
   @ObservedObject var page: Page
   @Environment(\.accessibilityReduceMotion) private var still
   @State private var dropping = false
+  @State private var toast = CGRect.zero
 
   var body: some View {
     GeometryReader { box in
       let blank = page.session == nil
+      let dropping = dropping && app.panel == nil && app.deleting == nil  // a panel takes no files
+      let blocked = app.deleting != nil || app.importing || app.exporting || dropping, covered = blocked || app.panel != nil
       ZStack {
         VStack(spacing: 0) {
           Header(wide: box.size.width >= 900)
           Notices()
-          if blank { Opening(size: box.size).frame(maxHeight: .infinity) } else { SessionView(page: page, wide: box.size.width >= 700, still: still) }
+          if blank { Opening(size: box.size).frame(maxHeight: .infinity) } else { SessionView(page: page, wide: box.size.width >= 700, still: still, toast: toast) }
           Dock(call: page.session?.kind == .call)
             .background(alignment: .top) {
               if !blank { LinearGradient(colors: [Theme.background.color.opacity(0), Theme.background.color], startPoint: .top, endPoint: .bottom).frame(height: 40).offset(y: -40).allowsHitTesting(false) }
@@ -22,11 +25,22 @@ struct RootView: View {
             .background(Theme.background.color)
           if blank { Color.clear.frame(height: box.size.height * 0.11) }  // the dock sinks to the edge when text arrives
         }
-        .disabled(app.panel != nil).accessibilityHidden(app.panel != nil)
-        Toasts().padding(.bottom, blank ? 20 : 178).frame(maxHeight: .infinity, alignment: .bottom)
+        .covered(covered)
+        Toasts()
+          .onGeometryChange(for: CGRect.self) { g in
+            let r = g.frame(in: .named("window"))
+            return CGRect(x: r.minX, y: box.size.height - r.maxY, width: r.width, height: r.height)
+          } action: { toast = $0 }
+          .padding(.horizontal, 24).padding(.bottom, blank ? 20 : 178).frame(maxHeight: .infinity, alignment: .bottom)
+          .covered(covered)
+        Panels(size: box.size).covered(blocked || app.panel == nil)
         if dropping { DropHint() }
-        Panels(size: box.size)
+        if let s = app.deleting {
+          DeleteQuestion(session: s).transition(still ? .opacity : .opacity.combined(with: .scale(scale: 0.98)))
+        }
       }
+      .coordinateSpace(name: "window")
+      .animation(still ? .easeOut(duration: 0.15) : Theme.panel, value: app.deleting?.id)
     }
     .background(Theme.background.color)
     .foregroundStyle(Theme.ink.color).font(.ui(14)).tint(Theme.string.color)
@@ -35,15 +49,9 @@ struct RootView: View {
     .onAppear { app.string.still = still; app.bar.still = still }.onChange(of: still) { app.string.still = still; app.bar.still = still }
     .background(WindowWatch { app.string.visible = $0; page.guess.visible = $0; if $0 { app.looked() } })
     .onDrop(of: [.fileURL], isTargeted: $dropping.animation(.easeOut(duration: 0.15))) { items in
-      guard let item = items.first else { return false }
+      guard app.deleting == nil, app.panel == nil, let item = items.first else { return false }
       _ = item.loadObject(ofClass: URL.self) { url, _ in if let url { Task { @MainActor in app.transcribe(url) } } }
       return true
-    }
-    .alert("Delete “\(app.deleting?.name ?? "")”?", isPresented: Binding(get: { app.deleting != nil }, set: { if !$0 { app.deleting = nil } }), presenting: app.deleting) { s in
-      Button("Delete", role: .destructive) { app.delete(s) }
-      Button("Cancel", role: .cancel) {}
-    } message: { s in
-      Text(s.kind == .file ? "The text moves to the Trash. The audio or video file stays where it is." : "The text and its recording move to the Trash.")
     }
     .fileImporter(isPresented: $app.importing, allowedContentTypes: AppModel.fileTypes) { if case .success(let url) = $0 { app.transcribe(url) } }
   }
@@ -69,21 +77,21 @@ struct WindowWatch: NSViewRepresentable {
   func updateNSView(_ v: V, context: Context) {}
 }
 
-/// The string through the key, as on the app icon.
+/// The string curled into an ear around the key, as on the app icon.
 struct Mark: View {
   var body: some View {
     Canvas { g, s in
-      let k = s.width / 40
+      let k = s.width / 24
       var p = Path()
-      for (x, d) in [(1.0, 1.0), (39.0, -1.0)] {
-        p.move(to: CGPoint(x: x, y: 12))
-        for (a, b) in [(2.5, -5.0), (5, 10), (4, -5)] { let c = p.currentPoint!
-          p.addCurve(to: CGPoint(x: c.x + d * a * (a == 4 ? 1 : a == 5 ? 1 : 2), y: c.y + d * b), control1: CGPoint(x: c.x + d * 2.5, y: c.y), control2: CGPoint(x: c.x + d * a * (a == 2.5 ? 1 : 0.5), y: c.y + d * b)) }
-      }
-      g.stroke(p.applying(CGAffineTransform(scaleX: k, y: k)), with: .color(Theme.string.color), style: StrokeStyle(lineWidth: 1.8 * k, lineCap: .round))
-      g.fill(Path(ellipseIn: CGRect(x: 13.5 * k, y: 5.5 * k, width: 13 * k, height: 13 * k)), with: .color(Theme.primary.color))
+      p.move(to: CGPoint(x: 1.92, y: 11.34))
+      p.addCurve(to: CGPoint(x: 13.18, y: 1.71), control1: CGPoint(x: 6.66, y: 11.34), control2: CGPoint(x: 3.85, y: 1.71))
+      p.addCurve(to: CGPoint(x: 22.08, y: 10.28), control1: CGPoint(x: 18.47, y: 1.71), control2: CGPoint(x: 22.08, y: 5.43))
+      p.addCurve(to: CGPoint(x: 17.09, y: 19.28), control1: CGPoint(x: 22.08, y: 14.54), control2: CGPoint(x: 18.76, y: 15.42))
+      p.addCurve(to: CGPoint(x: 7.57, y: 18.12), control1: CGPoint(x: 15.04, y: 23.91), control2: CGPoint(x: 8.37, y: 22.93))
+      g.stroke(p.applying(CGAffineTransform(scaleX: k, y: k)), with: .color(Theme.string.color), style: StrokeStyle(lineWidth: 3.43 * k, lineCap: .round))
+      g.fill(Path(ellipseIn: CGRect(x: 8.88 * k, y: 6.20 * k, width: 8.6 * k, height: 8.6 * k)), with: .color(Theme.primary.color))
     }
-    .aspectRatio(40 / 24, contentMode: .fit).accessibilityHidden(true)
+    .aspectRatio(1, contentMode: .fit).accessibilityHidden(true)
   }
 }
 
@@ -112,15 +120,24 @@ struct Header: View {
       }
       .padding(.leading, 88)  // clear of the window buttons
       Spacer(minLength: 8)
-      nav("Open file", "waveform.badge.plus") { app.importing = true }.disabled(app.mode != .idle || !app.ready)
-      nav("Transcripts", "clock.arrow.circlepath") { app.open(.history) }
-      nav("Settings", "gearshape") { app.openSettings() }
+      if #available(macOS 26, *), glass.enabled {
+        GlassEffectContainer() { HStack(spacing: 2) { actions } }
+      } else { actions }
     }
     .padding(.trailing, 14).frame(height: 54)
   }
-  private func nav(_ title: String, _ icon: String, _ act: @escaping () -> Void) -> some View {
-    Button(action: act) { if wide { Label(title, systemImage: icon) } else { Image(systemName: icon).font(.system(size: 15, weight: .medium)) } }
-      .buttonStyle(Pill(tint: Theme.muted.color, icon: !wide)).help(title).accessibilityLabel(title)
+  private var glass = GlassPreference()
+  @Namespace private var navigation
+  @ViewBuilder private var actions: some View {
+    nav("Open file", .fileHeadphone) { app.importing = true }.disabled(app.mode != .idle || !app.ready)
+    nav("Transcripts", .rotateCcwClock) { app.open(.history) }
+    nav("Settings", .settings) { app.openSettings() }
+  }
+  @ViewBuilder private func nav(_ title: String, _ icon: Icon, _ act: @escaping () -> Void) -> some View {
+    let button = Button(action: act) { icon.label(title, wide: wide) }
+      .buttonStyle(WindowButton(fallback: Pill(tint: Theme.muted.color, icon: !wide))).help(title).accessibilityLabel(title)
+    if #available(macOS 26, *), glass.enabled { button.glassEffectUnion(id: "header", namespace: navigation) }
+    else { button }
   }
 }
 
@@ -159,12 +176,13 @@ struct SessionView: View {
   @EnvironmentObject var app: AppModel
   @ObservedObject var page: Page
   let wide: Bool, still: Bool
+  let toast: CGRect
   @State private var copied = false
   var body: some View {
     if let s = page.session {
       VStack(spacing: 0) {
         HStack(spacing: 0) {
-          VStack(alignment: .leading, spacing: 1) {
+          VStack(alignment: .leading, spacing: 4) {
             TranscriptTitle(session: s, editing: Binding(get: { app.renaming == s.id }, set: { app.renaming = $0 ? s.id : nil }))
               .id(s.id)
             HStack(spacing: 10) {
@@ -175,10 +193,10 @@ struct SessionView: View {
           }
           Spacer(minLength: 8)
           if !page.live, app.renaming != s.id {
-            Button { app.newRecording() } label: { Label("New", systemImage: "plus") }
-              .buttonStyle(Pill(kind: .soft)).help("New recording").accessibilityLabel("New recording").disabled(app.dictation.busy)
+            Button { app.newRecording() } label: { Icon.plus.label("New") }
+              .buttonStyle(WindowButton(fallback: Pill(kind: .soft))).help("New recording").accessibilityLabel("New recording").disabled(app.dictation.busy)
           }
-          if app.renaming != s.id { tools(s) }
+          if app.renaming != s.id { tools(s) }  // room for a long name
         }
         .frame(maxWidth: 696).padding(.horizontal, 28).frame(height: 52).padding(.top, 6)
         if let gap = s.missing, !page.live {
@@ -189,7 +207,7 @@ struct SessionView: View {
           .padding(.leading, 16).padding([.trailing, .vertical], 8).background(Theme.secondary.color, in: RoundedRectangle(cornerRadius: 18)).frame(maxWidth: 712).padding(.horizontal, 18).padding(.vertical, 4)
         }
         ZStack(alignment: .top) {
-          TranscriptText(page: page, guess: page.guess, player: app.player, still: still, toast: app.toast != nil)
+          TranscriptText(page: page, guess: page.guess, player: app.player, still: still, toast: toast)
           if s.isEmpty, !page.live, s.missing == nil { Text("No speech recognized.").font(.ui(17)).foregroundStyle(Theme.muted.color).padding(.top, 24) }
         }
       }
@@ -206,23 +224,15 @@ struct SessionView: View {
       if !page.live, s.files != nil { PlayButton(player: app.player, wide: wide) }
       if !page.live, !s.isEmpty {
         Button { app.copy(s); copied = true; Task { try? await Task.sleep(for: .seconds(1.6)); copied = false } } label: {
-          tool(copied ? "Copied" : "Copy", copied ? "checkmark" : "doc.on.doc").contentTransition(.symbolEffect(.replace))
+          (copied ? Icon.check : .copy).label(copied ? "Copied" : "Copy", wide: wide)
         }
-        ShareLink(item: s.text) { tool("Share", "square.and.arrow.up") }
-        Button { app.export(s) } label: { tool("Save text", "arrow.down.to.line") }
+        ShareLink(item: s.text) { Icon.share.label("Share", wide: wide) }
+        Button { app.export(s) } label: { Icon.download.label("Save text", wide: wide) }
       }
-      Menu {
-        Button("Rename…") { app.renaming = s.id }
-        if !page.live {
-          if s.files != nil { Button("Show Audio in Finder") { app.reveal(s) } }
-          Button("Delete…", role: .destructive) { app.deleting = s }
-        }
-      } label: { Image(systemName: "ellipsis").font(.system(size: 14, weight: .medium)) }
-        .menuStyle(.button).menuIndicator(.hidden).buttonStyle(Pill(tint: Theme.muted.color, icon: true)).fixedSize().accessibilityLabel("More")
+      More(s: s) { app.renaming = s.id }
     }
     .buttonStyle(quiet)
   }
-  @ViewBuilder private func tool(_ t: String, _ i: String) -> some View { if wide { Label(t, systemImage: i) } else { Image(systemName: i).font(.system(size: 14, weight: .medium)).accessibilityLabel(t) } }
 }
 struct PlayButton: View {
   @ObservedObject var player: Player
@@ -230,8 +240,7 @@ struct PlayButton: View {
   var body: some View {
     let on = player.playing != nil
     Button { player.toggle() } label: {
-      if wide { Label(on ? "Pause" : "Play", systemImage: on ? "pause" : "play").contentTransition(.symbolEffect(.replace)) }
-      else { Image(systemName: on ? "pause" : "play").font(.system(size: 14, weight: .medium)).accessibilityLabel(on ? "Pause" : "Play") }
+      (on ? Icon.pause : .play).label(on ? "Pause" : "Play", wide: wide)
     }
   }
 }
@@ -288,7 +297,7 @@ struct Key: View {
       if let offer { loading ? app.cancelInstall(offer.file) : app.install(offer.file) } else { app.press() }
     } label: {
       ZStack {
-        if pill { Swap(text: name).font(.ui(17, 600)).foregroundStyle(loading ? Theme.ink.color : Theme.onPrimary.color).transition(.opacity) }
+        if pill { HStack(spacing: 7) { if !loading && !failed { Icon.arrowDownToLine.view(20) }; Swap(text: name) }.font(.ui(17, 600)).foregroundStyle(loading ? Theme.ink.color : Theme.onPrimary.color).transition(.opacity) }
         else { Lamp(mode: app.mode, done: app.done).transition(.opacity) }
       }
       .frame(width: pill ? (loading ? 130 : failed ? 150 : 220) : 84, height: pill ? 62 : 84)
@@ -314,13 +323,13 @@ struct Lamp: View {
     let size: CGFloat = check ? 0 : busy ? 12 : mode == .idle ? 30 : 26
     ZStack {
       RoundedRectangle(cornerRadius: busy || mode == .idle ? size / 2 : 7, style: .circular).fill(busy ? Theme.background.color : Theme.onPrimary.color).frame(width: size, height: size)
-      Check().trim(from: 0, to: check ? 1 : 0).stroke(Theme.background.color, style: StrokeStyle(lineWidth: 3.8, lineCap: .round, lineJoin: .round))
+      Check().trim(from: 0, to: check ? 1 : 0).stroke(Theme.background.color, style: StrokeStyle(lineWidth: 3, lineCap: .round, lineJoin: .round))
         .frame(width: 36, height: 36).opacity(check ? 1 : 0).animation(check ? .easeOut(duration: 0.35).delay(0.12) : .easeOut(duration: 0.12), value: check)
     }
     .animation(Theme.key, value: size)
   }
   struct Check: SwiftUI.Shape {
-    func path(in r: CGRect) -> Path { let k = r.width / 32; return Path { p in p.move(to: CGPoint(x: 7 * k, y: 17 * k)); p.addLine(to: CGPoint(x: 13 * k, y: 23 * k)); p.addLine(to: CGPoint(x: 25 * k, y: 10 * k)) } }
+    func path(in r: CGRect) -> Path { let k = r.width / 24; return Path { p in p.move(to: CGPoint(x: 4 * k, y: 12 * k)); p.addLine(to: CGPoint(x: 9 * k, y: 17 * k)); p.addLine(to: CGPoint(x: 20 * k, y: 6 * k)) } }
   }
 }
 
@@ -329,10 +338,10 @@ struct MicButton: View {
   let off: Bool
   var body: some View {
     Button { app.toggleMic() } label: {
-      Image(systemName: off ? "mic.slash.fill" : "mic.fill").font(.system(size: 19, weight: .medium))
+      (off ? Icon.micOff : .mic).view(22)
         .frame(width: 44, height: 44)
     }
-    .buttonStyle(Pill(kind: off ? .filled : .soft, icon: true))
+    .buttonStyle(WindowButton(fallback: Pill(kind: off ? .filled : .soft, icon: true)))
     .accessibilityLabel(app.micCommand).help("Only stops Earshot. Your call still hears you.")
   }
 }
@@ -369,12 +378,12 @@ struct Elapsed: View {
   }
 }
 struct MenuFace: View {
-  let title: String; var symbol: String? = nil; var image: NSImage? = nil
+  let title: String; var symbol: Icon? = nil; var image: NSImage? = nil
   var body: some View {
     HStack(spacing: 7) {
-      if let image { Image(nsImage: image).resizable().frame(width: 18, height: 18) } else if let symbol { Image(systemName: symbol).font(.system(size: 13, weight: .medium)) }
+      if let image { Image(nsImage: image).resizable().frame(width: 18, height: 18) } else if let symbol { symbol.view() }
       Text(title).lineLimit(1).truncationMode(.tail)
-      Image(systemName: "chevron.down").font(.system(size: 9.5, weight: .bold)).foregroundStyle(Theme.muted.color)
+      Icon.chevronDown.view(14).foregroundStyle(Theme.muted.color)
     }
   }
 }
@@ -383,13 +392,13 @@ struct SourceMenu: View {
   var body: some View {
     Menu {
       Picker("Source", selection: $app.callApp) {
-        Label("Microphone", systemImage: "mic").tag(String?.none)
+        Icon.mic.label("Microphone").tag(String?.none)
       }.pickerStyle(.inline).labelsHidden()
       Picker("Call: your microphone and", selection: $app.callApp) {
-        ForEach(choices) { a in Label { Text(a.playing ? "\(a.name), playing now" : a.name) } icon: { if let i = AppIcon.image(a.bundleID) { Image(nsImage: i) } else { Image(systemName: "app") } }.tag(String?.some(a.bundleID)) }
-        Label("All sound on this Mac", systemImage: "speaker.wave.2").tag(String?.some(""))
+        ForEach(choices) { a in Label { Text(a.playing ? "\(a.name), playing now" : a.name) } icon: { if let i = AppIcon.image(a.bundleID) { Image(nsImage: i) } else { Image(nsImage: Icon.phone.image) } }.tag(String?.some(a.bundleID)) }
+        Icon.volume2.label("All sound on this Mac").tag(String?.some(""))
       }.pickerStyle(.inline)
-    } label: { MenuFace(title: app.appName, symbol: app.callApp == nil ? "mic" : "speaker.wave.2", image: app.callApp.flatMap { $0.isEmpty ? nil : AppIcon.image($0) }) }
+    } label: { MenuFace(title: app.appName, symbol: app.callApp == nil ? .mic : .volume2, image: app.callApp.flatMap { $0.isEmpty ? nil : AppIcon.image($0) }) }
       .menuStyle(.button).menuIndicator(.hidden).buttonStyle(Pill()).labelStyle(.titleAndIcon)
       .onHover { if $0 { app.refreshApps() } }
       .accessibilityLabel("Record from: \(app.callApp == nil ? "microphone" : "call, \(app.appName)")").help("What to record")
@@ -408,7 +417,7 @@ struct LanguageMenu: View {
       ForEach(app.installed) { p in Picker(p.name, selection: $app.lang) { ForEach(p.langs, id: \.self) { Text(langName($0)).tag($0) } }.pickerStyle(.inline) }
       Divider()
       Button("More Languages…") { app.open(.languages) }
-    } label: { MenuFace(title: app.lang == "auto" ? "Auto-detect" : langName(app.lang), symbol: "character.bubble") }
+    } label: { MenuFace(title: app.lang == "auto" ? "Auto-detect" : langName(app.lang), symbol: .languages) }
       .menuStyle(.button).menuIndicator(.hidden).buttonStyle(Pill())
       .accessibilityLabel("Spoken language: \(app.lang == "auto" ? "detected automatically" : langName(app.lang))").help("Spoken language")
   }
@@ -464,7 +473,7 @@ struct Notices: View {
         HStack(spacing: 12) { words.frame(minWidth: 280); buttons }
         VStack(alignment: .leading, spacing: 2) { words; buttons }
       }
-      if let close { Button(action: close) { Image(systemName: "xmark").font(.system(size: 12, weight: .semibold)) }.buttonStyle(Pill(icon: true)).accessibilityLabel("Dismiss message") }
+      if let close { Button(action: close) { Icon.x.view() }.buttonStyle(Pill(icon: true)).accessibilityLabel("Dismiss message") }
     }
     .padding(.leading, 16).padding([.trailing, .vertical], 6)
     .background(bad ? Theme.primary.color.opacity(0.14) : Theme.secondary.color, in: RoundedRectangle(cornerRadius: 18))
@@ -480,15 +489,14 @@ struct Toasts: View {
           Text(t.text).font(.ui(14)).lineLimit(1).truncationMode(.middle).padding(.trailing, t.undo == nil ? 14 : 4)
           if let undo = t.undo {
             Button("Undo") { undo() }.buttonStyle(Pill(tint: Theme.background.color)).fontWeight(.semibold)
-            Button { app.dismissToast() } label: { Image(systemName: "xmark").font(.system(size: 12, weight: .semibold)) }.buttonStyle(Pill(tint: Theme.background.color, icon: true)).accessibilityLabel("Dismiss")
+            Button { app.dismissToast() } label: { Icon.x.view() }.buttonStyle(Pill(tint: Theme.background.color, icon: true)).accessibilityLabel("Dismiss")
           }
         }
         .foregroundStyle(Theme.background.color).padding(.leading, 18).padding(.trailing, 4).frame(minHeight: 42)
-        .background(Theme.ink.color, in: Capsule()).shadow(color: Color(red: 0, green: 0.12, blue: 0.1).opacity(0.35), radius: 14, y: 9)
+        .background(Theme.ink.color, in: Capsule()).shadow(color: Theme.shadow.opacity(0.35), radius: 14, y: 9)
         .id(t.id).transition(.opacity.combined(with: .offset(y: 18)).combined(with: .scale(scale: 0.94)))
       }
     }
-    .padding(.horizontal, 24)
   }
 }
 struct DropHint: View {

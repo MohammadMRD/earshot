@@ -54,6 +54,7 @@ enum Panel: Hashable {
   @Published var deleting: Session?  // waits for the user to confirm
   var stopLimit = 45.0
   @Published var importing = false
+  @Published private(set) var exporting = false
   @Published var lang: String { didSet { prefs.set(lang, forKey: "lang") } }
   @Published var startMuted: Bool { didSet { prefs.set(startMuted, forKey: "startMuted") } }
   @Published private(set) var muted = false { didSet { bar.muted = muted; string.muted = muted } }
@@ -251,7 +252,7 @@ enum Panel: Hashable {
     if undo == nil { toastTask = Task { try? await Task.sleep(for: .seconds(4)); if !Task.isCancelled { dismissToast() } } }
   }
   func dismissToast() { toastGone?(); toastGone = nil; withAnimation(Theme.key) { toast = nil } }
-  func open(_ p: Panel?) { panel = p; if let p, Panel.settings.contains(p) { settingsPage = p } }
+  func open(_ p: Panel?) { guard deleting == nil else { return }; panel = p; if let p, Panel.settings.contains(p) { settingsPage = p } }
   /// Settings, at the page seen last.
   func openSettings() { open(settingsPage) }
 
@@ -412,7 +413,7 @@ enum Panel: Hashable {
   /// Lets the events sent so far arrive.
   private func events() async { await withCheckedContinuation { c in DispatchQueue.main.async { c.resume() } } }
   private func begin(_ s: Session, _ m: Mode) {
-    updates.interrupt()
+    deleting = nil; updates.interrupt()
     waiting = []; asked = []; pending = [:]; offered = nil; present(nil)
     before = page.session; page.guess.partial = [:]
     withAnimation(Theme.sink) { page.session = s; page.live = true; mode = m; done = false; run += 1; behind = 0; lag = 0; progress = 0 }
@@ -482,7 +483,7 @@ enum Panel: Hashable {
   func transcribe(_ url: URL) {
     guard mode == .idle else { return say("Finish the current transcription first, then open the file.") }
     guard ready else { return say("Download a language first, then open the file.") }
-    open(nil)
+    deleting = nil; open(nil)
     begin(Session(kind: .file, title: url.lastPathComponent, lang: lang == "auto" ? nil : lang, files: RecordingFiles(me: url, others: nil, duration: 0)), .file)
     transcribeTracks([(url, .me, lang)], ended: "Transcription finished.")
   }
@@ -572,20 +573,26 @@ enum Panel: Hashable {
   }
   func newRecording() {
     guard mode == .idle, !dictation.busy else { return }
-    renaming = nil; open(nil); show(nil)
+    open(nil); show(nil)
   }
   func rename(_ id: UUID, _ name: String) {
     let t = name.trimmingCharacters(in: .whitespacesAndNewlines)
     let title = t.isEmpty ? nil : t
     if page.session?.id == id { page.session?.title = title }
     if old?.id == id { old?.title = title }
-    if let i = sessions.firstIndex(where: { $0.id == id }) { sessions[i].title = title; save([id]) }
+    if let i = sessions.firstIndex(where: { $0.id == id }) { if sessions[i].title != title { sessions[i].title = title; save([id]) } }
     else if let s = page.session, s.id == id, page.live, mode != .starting { keep(s) }
   }
+  func confirmDeletion(_ id: UUID) {
+    guard deleting?.id == id else { return }
+    deleting = nil
+    if let current = sessions.first(where: { $0.id == id }) { delete(current) }
+  }
   func delete(_ s: Session) {
-    guard !(page.live && page.session?.id == s.id) else { return }
+    if deleting?.id == s.id { deleting = nil }
+    guard sessions.contains(where: { $0.id == s.id }), !(page.live && page.session?.id == s.id) else { return }
     let open = page.session?.id == s.id
-    if open { player.pause(); show(nil) }
+    if open { player.open(nil); withAnimation(Theme.sink) { page.session = nil; page.guess.partial = [:] } }
     withAnimation(Theme.row) { sessions.removeAll { $0.id == s.id } }
     toast("“\(s.name)” deleted.", undo: { [weak self] in
       withAnimation(Theme.row) { self?.keep(s) }
@@ -596,9 +603,11 @@ enum Panel: Hashable {
   // ---- what to do with the text ----
   func copy(_ s: Session) { NSPasteboard.general.clearContents(); NSPasteboard.general.setString(s.text, forType: .string) }
   func export(_ s: Session) {
+    guard !exporting else { return }
     let p = NSSavePanel()
     p.allowedContentTypes = [.plainText]; p.nameFieldStringValue = "\(s.name.replacingOccurrences(of: "/", with: "-")) \(s.at.formatted(.iso8601.year().month().day())).txt"
-    p.begin { if $0 == .OK, let url = p.url { do { try s.export.write(to: url, atomically: true, encoding: .utf8) } catch { self.fail(error) } } }
+    exporting = true
+    p.begin { self.exporting = false; if $0 == .OK, let url = p.url { do { try s.export.write(to: url, atomically: true, encoding: .utf8) } catch { self.fail(error) } } }
   }
   func exportUnsaved() { if let s = sessions.first(where: { unsaved.contains($0.id) }) { export(s) } }
   func reveal(_ s: Session) { NSWorkspace.shared.activateFileViewerSelecting([s.files?.me, s.files?.others].compactMap { $0 }) }
