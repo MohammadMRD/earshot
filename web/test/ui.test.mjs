@@ -166,12 +166,61 @@ test("UI flows on the real engine", { timeout: 170000, concurrency: 3 }, async t
     await page.context().close();
   });
 
-  flow("a page that closes while recording keeps the words on it", async () => {
-    const page = await open();
-    await page.click("#rec"); await page.waitForSelector(".tail, .open"); await page.waitForTimeout(1500);
-    const shown = await page.evaluate(() => { const words = document.querySelector(".words").innerText; dispatchEvent(new Event("pagehide")); return words; });
-    const [s] = await stored(page, 1);
-    assert.ok(s.words.map(w => w.text).join(" ").startsWith(shown.trim().split(/\s+/).slice(0, 2).join(" ")), shown);
+  // From here a page that leaves can no longer write to the database, as it happens when the browser is quick.
+  const cutOff = () => {
+    const put = IDBObjectStore.prototype.put; let gone = false;
+    IDBObjectStore.prototype.put = function (...a) { const r = put.apply(this, a); if (gone) this.transaction.abort(); return r; };
+    addEventListener("pagehide", () => { gone = true; localStorage.setItem("seen", document.querySelector(".words")?.innerText ?? ""); }, true);
+  };
+  const flat = s => s.replace(/\s+/g, " ").trim(), shown = page => page.evaluate(() => localStorage.getItem("seen")).then(flat);
+
+  flow("the words on the page survive leaving, reloading and closing it, and another open tab shows them", async () => {
+    const b = await open(), leave = {
+      navigate: p => p.goto("about:blank"), reload: p => p.reload(), close: p => p.close({ runBeforeUnload: true }),
+      later: async p => { await p.waitForTimeout(3300); await p.goto("about:blank"); },
+    };
+    await history(b);
+    for (const [how, go] of Object.entries(leave)) {
+      const a = await b.context().newPage(); await a.addInitScript(cutOff); a.on("dialog", d => d.accept());
+      await a.goto(h.home); await label(a, "Record"); await a.click("#rec");
+      await a.waitForFunction(() => /\w/.test(document.querySelector(".words")?.innerText)); await go(a);
+      await rows(b, 1); const words = await b.waitForFunction(() => localStorage.getItem("seen")).then(() => shown(b));
+      await b.waitForFunction(() => !Object.keys(localStorage).some(k => k.startsWith("earshot.left")));
+      const [s] = await stored(b, 1); assert.equal(flat(s.words.map(w => w.text).join(" ")), words, how);
+      await b.waitForSelector("#history li .text-destructive", { state: "detached" });
+      await b.click("#history li button >> nth=0"); await b.waitForSelector(".words"); assert.equal(flat(await text(b, ".words")), words, how + ", in the other tab");
+      if (how === "reload") { await a.waitForSelector(".words"); await a.waitForFunction(w => document.querySelector(".words")?.innerText.replace(/\s+/g, " ").trim() === w, words); }
+      await choose(b, "main", "Delete"); await b.click("#confirm-delete"); await stored(b, 0); await b.click("[aria-label=Dismiss]"); await b.evaluate(() => localStorage.removeItem("seen")); await history(b);
+      if (how !== "close") await a.close();
+    }
+    await b.context().close();
+  });
+
+  flow("a crash costs a second of text at most, also right after the first words", async () => {
+    const b = await open(); await history(b);
+    for (const wait of [0, 3000]) {
+      const a = await b.context().newPage(); await a.goto(h.home); await label(a, "Record"); await a.click("#rec");
+      await a.waitForFunction(() => /\w/.test(document.querySelector(".words")?.innerText)); await a.waitForTimeout(wait);
+      const before = flat(await text(a, ".words")).split(" "); await a.waitForTimeout(1000);
+      a.goto("chrome://crash").catch(() => {}); await a.waitForEvent("crash"); await a.close();
+      await rows(b, 1); await b.waitForSelector("#history li .text-destructive", { state: "detached" });
+      const [s] = await stored(b, 1); assert.ok(s.words.length >= before.length - 1, `${s.words.length} of ${before.length} words`);  // the guess may still shrink
+      await choose(b, "#history li", "Delete"); await b.click("#confirm-delete"); await stored(b, 0); await b.click("[role=dialog] [aria-label=Dismiss]");
+    }
+    await b.context().close();
+  });
+
+  flow("text gives way only to later text, a name only to renaming: whatever a closed page left behind", async () => {
+    const page = await open({ install: false }), words = t => t.split(" ").map((text, start) => ({ text, start }));
+    await page.evaluate(all => new Promise(done => {
+      const q = indexedDB.open("earshot", 1);
+      q.onsuccess = () => { const tx = q.result.transaction("sessions", "readwrite"); for (const s of all) tx.objectStore("sessions").put({ at: 9, lang: "en", file: null, seconds: 1, ...s }); tx.oncomplete = () => { q.result.close(); done(); }; };
+    }), [{ id: "newer", title: "Given", rev: 5, words: words("stored text wins") }, { id: "older", title: "Given", rev: 5, words: words("stored text") }]);
+    await page.evaluate(all => { for (const s of all) localStorage.setItem("earshot.left:" + s.id, JSON.stringify({ at: 9, lang: "en", title: null, file: null, seconds: null, ...s })); localStorage.setItem("earshot.left:broken", "{"); },
+      [{ id: "newer", rev: 4, words: words("left") }, { id: "older", rev: 6, words: words("left text wins") }, { id: "never", rev: 6, words: words("only left") }]);
+    await page.reload(); const all = Object.fromEntries((await stored(page, 3)).map(s => [s.id, [s.name ?? s.title, s.words.map(w => w.text).join(" ")]]));
+    assert.deepEqual(all, { newer: ["Given", "stored text wins"], older: ["Given", "left text wins"], never: [null, "only left"] });
+    await history(page); await rows(page, 3); await page.waitForFunction(() => !Object.keys(localStorage).some(k => k.startsWith("earshot.left")));
     await page.context().close();
   });
 
@@ -359,9 +408,19 @@ test("UI flows on the real engine", { timeout: 170000, concurrency: 3 }, async t
     await a.click("#rec"); await label(a, "New recording"); await a.waitForTimeout(500);
     const [full] = await stored(a, 1); assert.equal(full.title, "During"); assert.ok(full.seconds > 1);
     await call("After"); await a.waitForFunction(() => document.querySelector("#title").innerText === "After");
-    assert.deepEqual((await stored(a, 1))[0], { ...full, title: "After" });
+    assert.deepEqual((await stored(a, 1))[0], { ...full, title: "After", name: "After" });
     assert.ok(await a.isVisible("#play"), "the recording stays");
     await a.context().close();
+  });
+
+  flow("a page that leaves keeps a name it never heard of", async () => {
+    const b = await open(), a = await b.context().newPage(); await a.addInitScript(deaf); a.on("dialog", d => d.accept());
+    await a.goto(h.home); await label(a, "Record"); await a.click("#rec"); await a.waitForSelector(".open, .tail"); await stored(a, 1);
+    await history(b); await rows(b, 1); await choose(b, "#history li", "Rename"); await b.fill("[data-rename]", "Given"); await b.keyboard.press("Enter"); await b.waitForTimeout(300);
+    const n = (await stored(b, 1))[0].words.length; await a.waitForTimeout(2500); assert.notEqual(await text(a, "#title"), "Given");
+    await a.goto("about:blank"); await b.waitForTimeout(1500);
+    const [s] = await stored(b, 1); assert.equal(s.title, "Given"); assert.ok(s.words.length > n); await names(b, "Given");
+    await b.context().close();
   });
 
   flow("a recording is freed when the tab that deleted it can no longer undo", async () => {
@@ -390,6 +449,9 @@ test("UI flows on the real engine", { timeout: 170000, concurrency: 3 }, async t
     const fail = kind => page.evaluate(k => { window.fail = k; }, kind), says = async t => { await page.waitForSelector(`[role=dialog] .notice:has-text("${t}")`); await page.click("[role=dialog] .notice [aria-label='Dismiss message']"); };
     await fail("delete"); await page.click("#delete-all"); await page.click("#confirm-delete"); await says("could not be deleted");
     await rows(page, 25); await stored(page, 25); assert.equal(await page.locator(".toast").count(), 0, "no success");
+    // the second of 25 throws at once: the first must not be gone
+    await page.evaluate(() => { const real = IDBObjectStore.prototype.delete; let n = 0; window.fail = ""; IDBObjectStore.prototype.delete = function (...a) { if (++n === 2) { IDBObjectStore.prototype.delete = real; throw new Error("broken"); } return real.apply(this, a); }; });
+    await page.click("#delete-all"); await page.click("#confirm-delete"); await says("could not be deleted"); await rows(page, 25); await stored(page, 25);
     await fail("put"); await choose(page, "#history li[data-session=s1]", "Rename"); await page.fill("[data-rename]", "New"); await page.keyboard.press("Enter"); await says("could not be stored");
     assert.equal(await text(page, "#history li[data-session=s1] .name"), "name1");
     await fail(""); await choose(page, "#history li[data-session=s1]", "Delete"); await page.click("#confirm-delete"); await stored(page, 24);

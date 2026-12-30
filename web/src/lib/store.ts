@@ -6,6 +6,7 @@ export type Saved = {
   title: string | null;    // the name the user gave
   file: string | null;     // the name of the audio file; null for a recording
   seconds: number | null;
+  rev: number;             // grows with each snapshot of the text
 };
 const LEGACY = "earshot.transcripts";  // before the database: every session in one localStorage value
 
@@ -13,10 +14,11 @@ const text = (v: unknown) => typeof v === "string" ? v : null;
 function clean(s: any, id: string): Saved | null {
   const words = Array.isArray(s?.words) ? s.words.filter((w: any) => typeof w?.text === "string") : [];
   if (!words.length) return null;
-  // before transcripts could be renamed, `title` was the name of the file
-  const named = "file" in s;
-  return { id, at: +s.at || 0, lang: text(s.lang), words, title: named ? text(s.title) : null, file: text(named ? s.file : s.title), seconds: +s.seconds || null };
+  // The first version knew only `title`: the name of the file. Records still have it, so that version can read them.
+  const [title, file] = "name" in s ? [s.name, s.file] : "file" in s ? [s.title, s.file] : [null, s.title];
+  return { id, at: +s.at || 0, lang: text(s.lang), words, title: text(title), file: text(file), seconds: +s.seconds || null, rev: +s.rev || 0 };
 }
+const record = (s: Saved) => ({ ...s, title: s.title ?? s.file, name: s.title });
 export function legacy(): Saved[] {
   try {
     return (JSON.parse(localStorage.getItem(LEGACY) || "[]") as unknown[])
@@ -38,45 +40,59 @@ const open = () => opening ||= new Promise<IDBDatabase>((resolve, reject) => {
   req.onerror = () => reject(req.error);
 }).catch(err => { opening = undefined; throw err; });
 
-/** One transaction: it happens whole or not at all. `more` when `work` goes on after an answer. */
-async function run<T>(mode: IDBTransactionMode, work: (s: IDBObjectStore) => IDBRequest<T> | void, more = false): Promise<T> {
+/** One transaction: it happens whole or not at all, also when `work` throws. */
+async function run<T>(mode: IDBTransactionMode, work: (s: IDBObjectStore) => IDBRequest<T> | void): Promise<T> {
   let tx: IDBTransaction;
-  // no wait once open: a save from pagehide must start at once
   try { tx = (db ?? await open()).transaction("sessions", mode); }
   catch {  // Safari can drop the connection while the page is in the background
     db = opening = undefined;
     tx = (await open()).transaction("sessions", mode);
   }
   return new Promise((resolve, reject) => {
-    const req = work(tx.objectStore("sessions"));
+    let req: IDBRequest<T> | void;
     tx.oncomplete = () => resolve(req?.result as T);
     tx.onabort = () => reject(tx.error);
-    if (!more) tx.commit?.();
+    try { req = work(tx.objectStore("sessions")); } catch (err) { reject(err); tx.abort(); }
   });
 }
 
 const channel = new BroadcastChannel("earshot.sessions");
-/** Another tab saved or deleted these sessions; read them again. */
+/** Another tab changed these sessions, or began to record one; read them again. */
 export const onRemote = (f: (ids: string[]) => void) => { channel.onmessage = ev => f(ev.data); };
+export const tell = (ids: string[]) => channel.postMessage(ids);
 
 export const loadAll = async () => (await run("readonly", s => s.getAll())).map(s => clean(s, s.id)).filter(s => s !== null);
 export const load = async (id: string) => clean(await run("readonly", s => s.get(id)), id);
 
-// Several tabs change the same record: the one that records writes the text, any of them the name. So each write
-// changes its own part of what is stored at that moment, never a whole record from memory.
-function edit(o: IDBObjectStore, id: string, f: (was: Saved | null) => Saved | null) {
-  const req = o.get(id);
-  req.onsuccess = () => { const now = f(clean(req.result, id)); if (now) o.put(now); };
+// No write puts a whole record from memory over a stored one. Each changes its own part of what is stored at that
+// moment: text gives way only to a later snapshot of the text, and only rename() changes the name.
+async function edit(list: { id: string }[], f: (was: Saved | null, i: number) => Saved | null) {
+  await run("readwrite", o => list.forEach(({ id }, i) => {
+    const req = o.get(id);
+    req.onsuccess = () => { const now = f(clean(req.result, id), i); if (now) o.put(record(now)); };
+  }));
+  tell(list.map(s => s.id));
 }
-/** The text and all but the name, from the tab that recorded it. A page that is closing cannot wait for a read. */
-export async function save(s: Saved, closing: boolean) {
-  await run("readwrite", o => closing ? void o.put(s) : edit(o, s.id, was => was ? { ...s, title: was.title } : s), !closing);
-  channel.postMessage([s.id]);
+export const save = (s: Saved) => edit([s], was => !was ? s : s.rev > was.rev ? { ...s, title: was.title } : null);
+export const rename = (id: string, title: string | null) => edit([{ id }], was => was && { ...was, title });
+/** Undoes a deletion. What is there already stays. */
+export const restore = (list: Saved[]) => edit(list, (was, i) => was ? null : list[i]);
+export async function remove(ids: string[]) {
+  await run("readwrite", o => { for (const id of ids) o.delete(id); });
+  ids.forEach(forget);
+  tell(ids);
 }
-export async function rename(id: string, title: string | null) { await run("readwrite", o => edit(o, id, was => was && { ...was, title }), true); channel.postMessage([id]); }
-/** Undoes a deletion. What is there already is newer and stays. */
-export async function restore(list: Saved[]) {
-  await run("readwrite", o => { for (const s of list) edit(o, s.id, was => was ? null : s); }, true);
-  channel.postMessage(list.map(s => s.id));
+
+// A page that closes cannot count on the database any more, but localStorage is written before the call returns. The
+// snapshot left there goes through save() like any other, so it is harmless if it is old or read twice.
+const LEFT = "earshot.left:";
+export function leave(s: Saved) { try { localStorage.setItem(LEFT + s.id, JSON.stringify(s)); } catch (err) { console.warn("leave:", err); } }
+export function forget(id: string) { try { localStorage.removeItem(LEFT + id); } catch {} }
+export function left(id: string) { try { return clean(JSON.parse(localStorage.getItem(LEFT + id)!), id); } catch { return null; } }
+export function allLeft() { try { return Object.keys(localStorage).filter(k => k.startsWith(LEFT)).map(k => k.slice(LEFT.length)); } catch { return []; } }
+export const onLeft = (f: (id: string) => void) => addEventListener("storage", ev => { if (ev.newValue && ev.key?.startsWith(LEFT)) f(ev.key.slice(LEFT.length)); });
+export async function recover(id: string) {
+  const s = left(id);
+  if (s) await save(s);
+  forget(id);
 }
-export async function remove(ids: string[]) { await run("readwrite", o => { for (const id of ids) o.delete(id); }); channel.postMessage(ids); }

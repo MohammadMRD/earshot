@@ -8,7 +8,7 @@ const LANG = "earshot.lang", LOOK = "earshot.look", OPEN = "earshot.open";
 // ---- state ----
 export type Install = { done: number; total: number; ctrl?: AbortController; error?: string; soft?: boolean };
 export type Session = {
-  id: string; at: number; lang: string | null; title: string | null; file: string | null; seconds: number | null;
+  id: string; at: number; lang: string | null; title: string | null; file: string | null; seconds: number | null; rev: number;
   batches: Word[][];  // words as they were committed; a batch never changes, so its rendering is memoized
   open: Word[]; tail: Word[]; live: boolean;
   url?: string; wav?: Blob;  // in memory only
@@ -96,7 +96,7 @@ function toast(text: string, undo?: () => void, gone?: () => void) {
 export function dismissToast() { toastGone?.(); toastGone = undefined; set({ toast: null }); }
 
 let opener: Element | null = null;
-export function openSheet(sheet: State["sheet"]) { if (!state.sheet) opener = document.activeElement; set({ sheet }); }
+export function openSheet(sheet: State["sheet"]) { if (!state.sheet) opener = document.activeElement; if (sheet === "history") syncAll(); set({ sheet }); }
 /** Back to what opened the sheet. Safari does not focus a clicked button, and a notice is gone by now. */
 export function focusOpener() {
   const to = opener instanceof HTMLElement && opener.isConnected && opener !== document.body ? opener : document.getElementById("main");
@@ -190,34 +190,68 @@ async function recordedElsewhere() {
 async function watchOthers() {
   for (const id of await recordedElsewhere()) if (!state.elsewhere.includes(id)) {
     set({ elsewhere: [...state.elsewhere, id] });
-    whenFree(LIVE + id).then(() => { set({ elsewhere: state.elsewhere.filter(x => x !== id) }); syncSession(id); });
+    takeOver(id);
   }
 }
+const waiting = new Set<string>();
+/** Once the tab that records a session is done or gone: stores what it left behind and shows the result. */
+async function takeOver(id: string) {
+  if (waiting.has(id)) return;
+  waiting.add(id);
+  try { await navigator.locks.request(LIVE + id, () => store.recover(id)); }
+  catch (err) {
+    console.warn("recover:", err);
+    const s = store.left(id);
+    if (s) set({ sessions: sorted([...state.sessions.filter(s => s.id !== id), restore(s)]), unsaved: [...new Set([...state.unsaved, id])] });
+  }
+  waiting.delete(id);
+  set({ elsewhere: state.elsewhere.filter(x => x !== id) });
+  syncSession(id);
+}
 
-const toSave = (s: Session, words: Word[]): store.Saved =>
-  ({ id: s.id, at: s.at, lang: s.lang, title: s.title, file: s.file, seconds: s.seconds, words: words.map(({ text, start, join }) => ({ text, start, join })) });
+const toSave = (s: Session, words = wordsOf(s)): store.Saved =>
+  ({ id: s.id, at: s.at, lang: s.lang, title: s.title, file: s.file, seconds: s.seconds, rev: s.rev, words: words.map(({ text, start, join }) => ({ text, start, join })) });
+let rev = 0;
+/** All words on the page, the guess too. Only the tab that records makes later snapshots. */
+function snapshot(s: Session) {
+  if (held.has(s.id)) rev = Math.max(rev + 1, Date.now());
+  return { ...toSave(s, [...wordsOf(s), ...s.open, ...s.tail]), ...(held.has(s.id) && { rev }) };
+}
+const EVERY = 1000;  // the most a crash can cost
 const dirty = new Set<string>();  // sessions of this tab whose text differs from the stored record
-let saveTimer: ReturnType<typeof setTimeout> | undefined;
-const saveSoon = (id: string) => { dirty.add(id); saveTimer ||= setTimeout(() => flush(), 500); };
+let saveTimer: ReturnType<typeof setTimeout> | undefined, flushed = -EVERY;
+const saveSoon = (id: string) => { dirty.add(id); saveTimer ??= setTimeout(flush, Math.max(0, flushed + EVERY - performance.now())); };  // the first words at once
 /** Writes each changed session on its own, so one that does not fit cannot hold back the others. */
-export async function flush(closing = false) {
-  clearTimeout(saveTimer); saveTimer = undefined;
-  const ids = [...new Set([...dirty, ...state.unsaved, ...(closing ? held.keys() : [])])], failed = new Set<string>();
+export async function flush() {
+  clearTimeout(saveTimer); saveTimer = undefined; flushed = performance.now();
+  const ids = [...new Set([...dirty, ...state.unsaved])], failed = new Set<string>();
   dirty.clear();
   await Promise.all(ids.map(async id => {
-    const s = get(id), words = s ? [...wordsOf(s), ...s.open, ...s.tail] : [];  // a page that closes while recording keeps the guess too
+    const s = get(id), now = s && snapshot(s);
+    if (s?.live && !now.words.length) return;
     try {
-      if (words.length) await store.save(toSave(s, words), closing); else await store.remove([id]);
+      if (now?.words.length) await store.save(now); else await store.remove([id]);
     } catch (err) {
       console.warn("save:", err);
-      if (words.length) failed.add(id); else notDeleted([id]);
+      if (now?.words.length) failed.add(id); else notDeleted([id]);
     }
-    if (!failed.has(id) && !dirty.has(id) && !get(id)?.live) letGo(id);
+    if (failed.has(id) || dirty.has(id) || get(id)?.live) return;
+    if (now) patch(id, () => ({ rev: now.rev }));
+    if (held.has(id)) store.forget(id);
+    letGo(id);
   }));
   const unsaved = [...state.unsaved.filter(id => !ids.includes(id)), ...failed].filter(id => { const s = get(id); return s && hasWords(s); });
   if (unsaved.length || state.unsaved.length) set({ unsaved });
 }
-addEventListener("pagehide", () => { flush(true); });
+function leave() {
+  for (const id of held.keys()) {
+    const s = get(id), now = s && snapshot(s);
+    if (now?.words.length) store.leave(now);
+  }
+  flush();
+}
+addEventListener("pagehide", leave);
+document.addEventListener("visibilitychange", () => { if (document.hidden) leave(); else syncAll(); });
 /** Says so, and shows what is still there. */
 function notDeleted(ids: string[]) {
   notice(ids.length === 1 ? "The transcript could not be deleted. Try again." : "The transcripts could not be deleted. Try again.", { bad: true });
@@ -228,11 +262,21 @@ const audio = new Map<string, Partial<Session>>();  // recordings of sessions an
 /** Another tab changed this session, or a change of this tab failed. */
 async function syncSession(id: string) {
   watchOthers();
-  let saved: store.Saved | null;
-  try { saved = await store.load(id); } catch { return; }
+  try { take(id, await store.load(id)); } catch (err) { console.warn("sync:", err); }
+}
+/** Does not rely on messages: a tab can close after it stored something and before it told the others. */
+async function syncAll() {
+  watchOthers();
+  try {
+    const all = new Map((await store.loadAll()).map(s => [s.id, s]));
+    for (const id of new Set([...all.keys(), ...state.sessions.map(s => s.id)])) take(id, all.get(id) ?? null);
+  } catch (err) { console.warn("sync:", err); }
+}
+function take(id: string, saved: store.Saved | null) {
   const mine = get(id);
-  // the text is newer here, or was never stored; the name may still come from another tab
-  if (mine && (held.has(id) || state.unsaved.includes(id) || !hasWords(mine))) return saved && patch(id, () => ({ title: saved.title }));
+  if (mine && saved && mine.title !== saved.title) patch(id, () => ({ title: saved.title }));
+  // the text is the same, is newer here, or was never stored
+  if (mine && (mine.rev === saved?.rev || held.has(id) || state.unsaved.includes(id) || !hasWords(mine))) return;
   if (!saved) {
     if (mine?.url) {
       if (state.playing === id) player.pause();
@@ -278,6 +322,7 @@ export async function rename(id: string, name: string) {
     patch(id, () => ({ title: s.title }));
     notice("The new name could not be stored. Try again.", { bad: true });
   }
+  syncSession(id);
 }
 
 const patch = (id: string, f: (s: Session) => Partial<Session>) =>
@@ -304,7 +349,11 @@ function onEvent(id: string, e: EngineEvent) {
         p && { action: `Download ${mb(p.bytes)}`, run: () => { openSheet("languages"); installPack(e.file); } });
     }
     case "lang": return patch(id, () => ({ lang: e.lang }));
-    case "partial": return patch(id, () => ({ open: e.open || [], tail: e.tail || [] }));
+    case "partial": {
+      const s = get(id), open = e.open || [], tail = e.tail || [], same = plain([...s.open, ...s.tail]) === plain([...open, ...tail]);
+      patch(id, () => ({ open, tail }));
+      return same ? undefined : saveSoon(id);
+    }
     case "commit": patch(id, s => ({ batches: e.words.length ? [...s.batches, e.words] : s.batches, ...clear })); return saveSoon(id);
     case "replace": patch(id, () => ({ batches: split(e.words), ...clear })); return saveSoon(id);
     case "reset": patch(id, () => ({ batches: [], ...clear })); return saveSoon(id);
@@ -314,9 +363,11 @@ let before: string | null = null;  // shown before the current recording or file
 function begin(more: Partial<Session> = {}) {
   player.pause();
   const { lang } = engineChoice();
-  const s: Session = { id: crypto.randomUUID(), at: Date.now(), lang: lang === "auto" ? null : lang, title: null, file: null, seconds: null, batches: [], open: [], tail: [], live: true, ...more };
+  const s: Session = { id: crypto.randomUUID(), at: Date.now(), lang: lang === "auto" ? null : lang, title: null, file: null, seconds: null, rev: 0, batches: [], open: [], tail: [], live: true, ...more };
   before = state.open;
-  held.set(s.id, hold(LIVE + s.id));
+  const lock = hold(LIVE + s.id);
+  held.set(s.id, lock);
+  lock.then(() => store.tell([s.id]));  // the others wait for its end, however it comes
   set({ sessions: [...state.sessions, s], open: s.id, notice: null, run: state.run + 1 });
   return s.id;
 }
@@ -463,7 +514,7 @@ export async function confirmDelete() {
     toast(old.length === 1 ? "Transcript deleted." : `${old.length} transcripts deleted.`, async () => {
       set({ sessions: sorted([...old.filter(s => !get(s.id)), ...state.sessions]), ...(ids.includes(wasOpen!) && !state.open && { open: wasOpen }) });
       const texts = old.filter(hasWords);
-      try { await store.restore(texts.map(s => toSave(s, wordsOf(s)))); for (const s of texts) syncSession(s.id); }
+      try { await store.restore(texts.map(s => toSave(s))); for (const s of texts) syncSession(s.id); }
       catch (err) { console.warn("undo:", err); set({ unsaved: [...new Set([...state.unsaved, ...texts.map(s => s.id)])] }); }
       over();
     }, () => { over(); for (const s of old) if (s.url) URL.revokeObjectURL(s.url); });
@@ -482,6 +533,8 @@ export async function start() {
   set({ sessions: sorted(saved.map(restore)) });
   try { const id = sessionStorage.getItem(OPEN); if (id && get(id)) set({ open: id }); } catch {}
   store.onRemote(ids => { for (const id of ids) syncSession(id); });
+  store.onLeft(takeOver);
+  store.allLeft().forEach(takeOver);
   watchOthers();
   try {
     await loadEngine();
