@@ -108,9 +108,7 @@ struct Header: View {
       Spacer(minLength: 8)
       nav("Open file", "waveform.badge.plus") { app.importing = true }.disabled(app.mode != .idle || !app.ready)
       nav("Transcripts", "clock.arrow.circlepath") { app.open(.history) }
-      nav("Dictation", "text.cursor") { app.open(.dictation) }
-      nav("Languages", "character.bubble") { app.open(.languages) }
-      nav("About", "info.circle") { app.open(.about) }
+      nav("Settings", "gearshape") { app.openSettings() }
     }
     .padding(.trailing, 14).frame(height: 54)
   }

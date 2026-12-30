@@ -107,6 +107,7 @@ struct Commands: SwiftUI.Commands {
         Task { await app.updates.check(manual: true) }
       }
     }
+    CommandGroup(replacing: .appSettings) { Button("Settings…") { openWindow(id: "main"); app.openSettings() }.keyboardShortcut(",") }
     CommandGroup(replacing: .help) {}
   }
 }
@@ -139,10 +140,10 @@ struct BarMenu: View {
       Button(app.micCommand) { app.toggleMic() }
     }
     switch app.mode {
-    case .live: Text(app.page.session?.kind == .call ? "Recording a call" : "Recording"); Button("Stop") { app.press() }
+    case .live: Text((app.page.session?.kind == .call ? "Recording a call" : "Recording") + (app.startedAt.map { ", " + clock(Date().timeIntervalSince($0)) } ?? "")); Button("Stop") { app.press() }
     case .starting: Text("Starting"); Button("Cancel") { app.press() }
     case .stopping: Text("Finishing the text")
-    case .file: Text("Transcribing a file")
+    case .file: Text("Transcribing a file, \(Int(app.progress * 100))%")
     case .idle:
       Text(app.ready ? "Ready" : "Needs a language pack")
       if app.ready { Button(app.callApp == nil ? "Record Microphone" : "Record Call: \(app.appName)") {

@@ -604,13 +604,10 @@ struct DictationSettings: View {
   @State private var monitor: Any?
   @State private var refused = false
   var body: some View {
-    // Scrolls only when it must: right under the title bar, macOS 26 gives a scroll view an edge effect that hid the panel.
+    // Scrolls only when it must, see NoEdgeEffect.
     ViewThatFits(in: .vertical) { content; ScrollView { content }.modifier(NoEdgeEffect()) }
       .task { while !Task.isCancelled { dictation.refresh(); try? await Task.sleep(for: .seconds(1)) } }  // notices the switch in System Settings
       .onDisappear { quiet() }
-  }
-  private struct NoEdgeEffect: ViewModifier {
-    func body(content: Content) -> some View { if #available(macOS 26, *) { content.scrollEdgeEffectHidden() } else { content } }
   }
   private var content: some View {
     let d = dictation

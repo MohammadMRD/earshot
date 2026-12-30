@@ -12,19 +12,24 @@ struct Panels: View {
     ZStack(alignment: .trailing) {
       Color(red: 0.01, green: 0.06, blue: 0.055).opacity(out ? 0.45 : 0).allowsHitTesting(out).onTapGesture { app.open(nil) }.accessibilityHidden(true)
       if let p = card {
+        let settings = Panel.settings.contains(p)
         VStack(alignment: .leading, spacing: 0) {
           HStack {
-            Text(title(p)).font(.ui(23, 600)).tracking(-0.5).accessibilityAddTraits(.isHeader)
+            Text(settings ? "Settings" : title(p)).font(.ui(23, 600)).tracking(-0.5).accessibilityAddTraits(.isHeader)
             Spacer()
             Button { app.open(nil) } label: { Image(systemName: "xmark").font(.system(size: 14, weight: .semibold)) }
-              .buttonStyle(Pill(icon: true)).keyboardShortcut(.cancelAction).accessibilityLabel("Close \(title(p).lowercased())")
+              .buttonStyle(Pill(icon: true)).keyboardShortcut(.cancelAction).accessibilityLabel("Close \(settings ? "settings" : title(p).lowercased())")
           }
           .padding(.leading, 22).padding(.trailing, 12).padding(.top, 14)
+          if settings {
+            Picker("Page", selection: Binding(get: { p }, set: { app.open($0) })) { ForEach(Panel.settings, id: \.self) { Text(title($0)).tag($0) } }
+              .pickerStyle(.segmented).labelsHidden().controlSize(.large).padding(.horizontal, 22).padding(.top, 10).padding(.bottom, 4)
+          }
           switch p {
           case .history: HistoryList()
           case .languages: LanguageList()
           case .dictation: DictationSettings(dictation: app.dictation)
-          case .about: ScrollView { About(updates: app.updates) }
+          case .about: ViewThatFits(in: .vertical) { About(updates: app.updates); ScrollView { About(updates: app.updates) }.modifier(NoEdgeEffect()) }
           case .primer(let call): Primer(call: call)
           }
         }
@@ -43,6 +48,11 @@ struct Panels: View {
     }
   }
   private func title(_ p: Panel) -> String { switch p { case .history: "Transcripts"; case .languages: "Languages"; case .about: "About"; case .dictation: "Dictation"; case .primer(let call): call ? "Before your first call" : "Before you record" } }
+}
+
+/// Right under the title bar, macOS 26 gives a scroll view an edge effect that hides the head of the panel with its close button.
+struct NoEdgeEffect: ViewModifier {
+  func body(content: Content) -> some View { if #available(macOS 26, *) { content.scrollEdgeEffectHidden() } else { content } }
 }
 
 struct SearchField: View {
@@ -267,7 +277,7 @@ struct About: View {
         Button(updates.checking ? "Checking…" : "Check now") { Task { await updates.check(manual: true) } }
           .buttonStyle(Pill(kind: .soft)).disabled(updates.checking)
       }
-      Toggle("Check for updates once a day", isOn: $updates.daily).toggleStyle(.switch)
+      HStack { Text("Check for updates once a day").accessibilityHidden(true); Spacer(); Toggle("Check for updates once a day", isOn: $updates.daily).labelsHidden().toggleStyle(Lever()) }
       if !updates.status.isEmpty { Text(verbatim: updates.status).font(.ui(15, 600)) }
       if !updates.notes.isEmpty { Text(verbatim: updates.notes).lineLimit(3) }
       Text("Earshot checks GitHub for a list of versions once a day when idle. GitHub sees your IP address like any web server. Turn off daily checks above.")

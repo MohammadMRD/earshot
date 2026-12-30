@@ -13,7 +13,11 @@ struct Notice: Identifiable {
   var priority = Priority.quiet, side: Speaker?, file: String?, update = false
 }
 struct Toast: Identifiable { let id = UUID(); var text: String; var undo: (@MainActor () -> Void)? }
-enum Panel: Equatable { case history, languages, about, dictation, primer(call: Bool) }
+enum Panel: Hashable {
+  case history, languages, about, dictation, primer(call: Bool)
+  /// The pages of Settings, in order.
+  static let settings = [Panel.dictation, .languages, .about]
+}
 
 @MainActor final class AppModel: ObservableObject {
   enum Mode { case idle, starting, live, stopping, file }
@@ -38,6 +42,7 @@ enum Panel: Equatable { case history, languages, about, dictation, primer(call: 
   private var lastSpeech = 0.0, remindAt = 0.0
   @Published private(set) var toast: Toast?
   @Published private(set) var panel: Panel?
+  private var settingsPage = Panel.dictation
   @Published private(set) var run = 0  // counts recordings and files, so a press can tell which one it was meant for
   @Published var renaming: UUID?
   var stopLimit = 45.0
@@ -117,7 +122,7 @@ enum Panel: Equatable { case history, languages, about, dictation, primer(call: 
     case .integrity: "The download arrived damaged, so it was discarded. Try again."
     case .diskFull: "Not enough space on this Mac. Free some space, then try again."
     case .aborted: "Download cancelled."
-    case .noPack: "No downloaded language fits. Open Languages and download one."
+    case .noPack: "No downloaded language fits. Open Settings, then Languages, and download one."
     case .micDenied: "Microphone access is off. In System Settings, open Privacy & Security, then Microphone, and turn on Earshot."
     case .systemAudioDenied: "Earshot may not hear other apps yet. In System Settings, open Privacy & Security, then Screen & System Audio Recording, and turn on Earshot under System Audio Recording Only."
     case .micMissing: "No microphone found. Connect one, then press Record."
@@ -237,7 +242,9 @@ enum Panel: Equatable { case history, languages, about, dictation, primer(call: 
     if undo == nil { toastTask = Task { try? await Task.sleep(for: .seconds(4)); if !Task.isCancelled { dismissToast() } } }
   }
   func dismissToast() { toastGone?(); toastGone = nil; withAnimation(Theme.key) { toast = nil } }
-  func open(_ p: Panel?) { panel = p }
+  func open(_ p: Panel?) { panel = p; if let p, Panel.settings.contains(p) { settingsPage = p } }
+  /// Settings, at the page seen last.
+  func openSettings() { open(settingsPage) }
 
   // ---- languages ----
   private func refreshPacks() async {

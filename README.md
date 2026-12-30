@@ -61,7 +61,7 @@ A native SwiftUI app. It records your microphone as **Me** and the sound of the 
   </picture>
 </p>
 
-**See that it works.** A red badge in the menu bar shows the time and moves with the sound, and so does the Dock icon. If somebody speaks another language, a side goes silent or nobody has spoken for five minutes, Earshot tells you on top of any app and lets you switch the language or stop.
+**See that it works.** A red badge in the menu bar moves with the sound, and so does the Dock icon. If somebody speaks another language, a side goes silent or nobody has spoken for five minutes, Earshot tells you on top of any app and lets you switch the language or stop.
 
 **Stay in control.** Mute your own microphone for Earshot with <kbd>⌘</kbd><kbd>⇧</kbd><kbd>M</kbd>, name a meeting while it runs, scroll back to read earlier words, and start the next recording with one press.
 

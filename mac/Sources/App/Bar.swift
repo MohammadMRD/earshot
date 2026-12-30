@@ -65,7 +65,7 @@ import EarshotCore
     let key = "\(muted) \(face) \(label) \(pulse)" + (face == .live ? "\(bars)" : "")
     if key != last {
       last = key
-      image = face == .idle ? nil : Self.draw(face, label, bars, pulse, muted: muted)
+      image = face == .idle ? nil : Self.draw(face, bars, pulse, muted: muted)
     }
     let strength = face == .live || face == .dictating ? level : face == .file ? progress : 0
     if icon.face != face || icon.strength != strength {
@@ -78,43 +78,36 @@ import EarshotCore
   }
 
   static let red = RGB(0xc92d28).ns, amber = RGB(0xffb636).ns
-  static func draw(_ state: Face, _ label: String, _ bars: [Int], _ pulse: Int = 0, muted: Bool = false) -> NSImage {
-    let size = NSSize(width: 100, height: 18)
-    return NSImage(size: size, flipped: false) { rect in
+  /// As narrow as other icons: macOS hides a wide item when the menu bar is nearly full. The time is in the menu.
+  static func draw(_ state: Face, _ bars: [Int], _ pulse: Int = 0, muted: Bool = false) -> NSImage {
+    NSImage(size: NSSize(width: 26, height: 18), flipped: false) { rect in
       let urgent = state == .attention
       let color = urgent ? amber.blended(withFraction: (1 - cos(Double(pulse) * .pi / 3)) * 0.19, of: .white)! :
         state == .file ? Theme.string.light.ns : red
       color.setFill(); NSBezierPath(roundedRect: rect, xRadius: 9, yRadius: 9).fill()
       let ink: NSColor = urgent ? Theme.ink.light.ns : .white
       ink.setFill()
-      let symbol: String
+      func symbol(_ name: String, _ box: NSRect) {
+        NSImage(systemSymbolName: name, accessibilityDescription: nil)?.withSymbolConfiguration(.init(paletteColors: [ink]))?.draw(in: box)
+      }
+      func write(_ value: String) {
+        let s = NSAttributedString(string: value, attributes: [.font: NSFont.systemFont(ofSize: 14, weight: .heavy), .foregroundColor: ink])
+        s.draw(at: NSPoint(x: ((26 - s.size().width) / 2).rounded(), y: ((18 - s.size().height) / 2).rounded()))
+      }
       switch state {
-      case .attention: symbol = "!"
-      case .starting: symbol = "•••"
-      case .stopping: symbol = "▪"
-      case .dictating: symbol = "mic.fill"
-      case .file: symbol = "doc.fill"
-      default: symbol = ""
-      }
-      func write(_ value: String, _ center: CGFloat, _ font: NSFont) {
-        let s = NSAttributedString(string: value, attributes: [.font: font, .foregroundColor: ink])
-        s.draw(at: NSPoint(x: (center - s.size().width/2).rounded(), y: ((18 - s.size().height)/2).rounded()))
-      }
-      let x: CGFloat = label.isEmpty ? 50 : 15
-      if state == .live {
-        for (i, v) in bars.enumerated() {
+      case .idle: break
+      case .attention: write("!")
+      case .starting: write("•••")
+      case .stopping: write("▪")
+      case .dictating: symbol("mic.fill", NSRect(x: 7, y: 2, width: 12, height: 14))
+      case .file: symbol("doc.fill", NSRect(x: 7, y: 2, width: 12, height: 14))
+      case .live:
+        if muted { symbol("mic.slash.fill", NSRect(x: 3, y: 3, width: 12, height: 12)) }
+        for (i, v) in bars.suffix(muted ? 2 : 4).enumerated() {
           let h = CGFloat(v + 2)
-          NSBezierPath(roundedRect: NSRect(x: 6 + CGFloat(i)*4, y: 9 - h/2, width: 2.5, height: h), xRadius: 1.25, yRadius: 1.25).fill()
+          NSBezierPath(roundedRect: NSRect(x: (muted ? 16.5 : 5.75) + CGFloat(i) * 4, y: 9 - h / 2, width: 2.5, height: h), xRadius: 1.25, yRadius: 1.25).fill()
         }
-      } else if state == .dictating || state == .file {
-        let glyph = NSImage(systemSymbolName: symbol, accessibilityDescription: nil)?.withSymbolConfiguration(.init(paletteColors: [.white]))
-        glyph?.draw(in: NSRect(x: x-6, y: 2, width: 12, height: 14))
-      } else { write(symbol, x, .systemFont(ofSize: 14, weight: .heavy)) }
-      if muted {
-        let glyph = NSImage(systemSymbolName: "mic.slash.fill", accessibilityDescription: nil)?.withSymbolConfiguration(.init(paletteColors: [ink]))
-        glyph?.draw(in: NSRect(x: 80, y: 2, width: 14, height: 14))
       }
-      write(label, muted ? 52 : 59, .monospacedDigitSystemFont(ofSize: label.count > 7 ? 10 : 12, weight: .semibold))
       return true
     }
   }

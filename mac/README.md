@@ -4,7 +4,7 @@ Transcribes calls in any app, dictation and files, entirely on this Mac. Your mi
 
 ## While recording
 
-The red menu bar item shows elapsed time and sound level. The bars flatten in silence. The Dock icon shows the same activity
+The red menu bar item moves with the sound; its menu has the elapsed time. The bars flatten in silence. The Dock icon shows the same activity
 when the menu bar is crowded. With Reduce Motion on, the Dock keeps a still red dot.
 
 Choose a call app and use the microphone button beside it to decide whether Earshot records your side. Earshot remembers this
@@ -80,7 +80,7 @@ is rebuilt, and asks again, only when `Devices.swift` or `TapTest.swift` changed
 - Whether system audio is allowed is asked through a private macOS function (`TCCAccessPreflight`), and helper processes are
   matched to apps through another (`responsibility_get_pid_responsible_for_pid`), because there is no public one. Without them
   Earshot falls back to a hint after ten seconds of silence while an app plays, and to process parents, paths and bundle ids.
-- The only network use is downloading language packs from huggingface.co and, once a day unless turned off in About, asking GitHub for the newest version.
+- The only network use is downloading language packs from huggingface.co and, once a day unless turned off in Settings, About, asking GitHub for the newest version.
 
 ## Licences
 
