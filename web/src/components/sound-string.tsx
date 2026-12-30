@@ -9,7 +9,7 @@ const STRANDS = 5, SPEED = 340 /* px a second */, Q = (2 * Math.PI) / 170, STEP 
 const rgb = (hex: string) => [1, 3, 5].map(i => parseInt(hex.slice(i, i + 2), 16));
 
 /**
- * The string through the record key. Flat and still when idle; while recording, the voice leaves the key and
+ * The recording waveform. Flat and still when idle; while recording, the voice leaves the key and
  * travels to both edges; while the app works, small waves run inwards; for files and downloads it fills left to right.
  */
 export function SoundString({ mode, progress, energy, className }: Props) {

@@ -261,7 +261,7 @@ fun About(app: AppModel) = Page("About", app::back) {
     val c = LocalPalette.current
     val updates = app.updates
     Column(Modifier.verticalScroll(rememberScrollState()).padding(horizontal = 24.dp).padding(top = 12.dp, bottom = bottom() + 32.dp), Arrangement.spacedBy(18.dp)) {
-        Mark(Modifier.size(96.dp, 57.6.dp))
+        Mark(Modifier.size(72.dp))
         val body = type(16, line = 1.55)
         Text("Version ${updates.installed}", color = c.muted, style = type(14))
         Row(Modifier.fillMaxWidth().toggleable(updates.daily, role = Role.Switch, onValueChange = updates::enable),

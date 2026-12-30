@@ -245,7 +245,7 @@ private fun Header(app: AppModel, panes: Boolean) {
         else -> "Needs a language"
     }
     Row(Modifier.fillMaxWidth().padding(start = 20.dp, end = 6.dp).heightIn(min = 64.dp), verticalAlignment = Alignment.CenterVertically) {
-        Mark(Modifier.size(44.dp, 26.4.dp))
+        Mark(Modifier.size(32.dp))
         Column(Modifier.weight(1f).padding(start = 12.dp)) {
             Text("Earshot", Modifier.semantics { heading() }, style = type(18, 600, 1.2), maxLines = 1)
             AnimatedContent(status, transitionSpec = { fadeIn(tween(200)) togetherWith fadeOut(tween(100)) }, label = "status") { Text(it, style = type(13, line = 1.25, digits = true), color = c.muted, maxLines = 1, overflow = TextOverflow.Ellipsis) }

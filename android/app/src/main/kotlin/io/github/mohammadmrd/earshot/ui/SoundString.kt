@@ -29,7 +29,7 @@ import kotlin.math.sin
 import kotlin.math.sqrt
 
 /**
- * The string through the record key. Flat and still when idle. While recording, the voice leaves the key and travels to
+ * The recording waveform. Flat and still when idle. While recording, the voice leaves the key and travels to
  * the edges. While the app works, small waves run inwards; for files and downloads it fills left to right. The rings of
  * the key are drawn here too, so that nothing but this canvas changes with the level.
  */
@@ -192,21 +192,20 @@ fun SoundString(motion: StringMotion, rings: Boolean, modifier: Modifier = Modif
     Canvas(modifier) { motion.frame; motion.draw(this, c, still, rings, clearing) }
 }
 
-/** The string through the key, as on the app icon. */
+/** The string curled into an ear around the key, as on the app icon. */
 @Composable
 fun Mark(modifier: Modifier = Modifier) {
     val c = LocalPalette.current
     Canvas(modifier) {
-        val k = size.width / 40
-        for ((x, d) in listOf(1f to 1f, 39f to -1f)) {
-            val p = Path().apply {
-                moveTo(x * k, 12 * k)
-                relativeCubicTo(2.5f * d * k, 0f, 2.5f * d * k, -5 * d * k, 5 * d * k, -5 * d * k)
-                relativeCubicTo(2.5f * d * k, 0f, 2.5f * d * k, 10 * d * k, 5 * d * k, 10 * d * k)
-                relativeCubicTo(2.5f * d * k, 0f, 2.5f * d * k, -5 * d * k, 4 * d * k, -5 * d * k)
-            }
-            drawPath(p, c.string, style = Stroke(1.8f * k, cap = StrokeCap.Round))
+        val k = size.width / 24
+        val ear = Path().apply {
+            moveTo(1.92f * k, 11.34f * k)
+            cubicTo(6.66f * k, 11.34f * k, 3.85f * k, 1.71f * k, 13.18f * k, 1.71f * k)
+            cubicTo(18.47f * k, 1.71f * k, 22.08f * k, 5.43f * k, 22.08f * k, 10.28f * k)
+            cubicTo(22.08f * k, 14.54f * k, 18.76f * k, 15.42f * k, 17.09f * k, 19.28f * k)
+            cubicTo(15.04f * k, 23.91f * k, 8.37f * k, 22.93f * k, 7.57f * k, 18.12f * k)
         }
-        drawCircle(c.primary, 6.5f * k, Offset(20 * k, 12 * k))
+        drawPath(ear, c.string, style = Stroke(3.43f * k, cap = StrokeCap.Round))
+        drawCircle(c.primary, 4.3f * k, Offset(13.18f * k, 10.5f * k))
     }
 }
