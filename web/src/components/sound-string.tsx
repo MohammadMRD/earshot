@@ -18,7 +18,7 @@ export function SoundString({ mode, progress, energy, className }: Props) {
 
   useEffect(() => {
     const c = ref.current!, g = c.getContext("2d")!, s = live.current;
-    const still = matchMedia("(prefers-reduced-motion: reduce)"), dark = matchMedia("(prefers-color-scheme: dark)");
+    const still = matchMedia("(prefers-reduced-motion: reduce)");
     const hist = new Float32Array(HIST);  // hist[0] is now
     let w = 0, h = 0, frame = 0, last = 0, t = 0, debt = 0, env = 0, swing = 0, busy = 0, mix = 0, shown = 0, fill = 0;
     let line = [0, 0, 0], voice = [0, 0, 0];
@@ -107,11 +107,12 @@ export function SoundString({ mode, progress, energy, className }: Props) {
       w = c.clientWidth; h = c.clientHeight; c.width = w * dpr; c.height = h * dpr; draw();
     });
     const theme = () => { colors(); draw(); };
-    colors(); size.observe(c); dark.addEventListener("change", theme);
+    colors(); size.observe(c);
+    const look = new MutationObserver(theme); look.observe(document.documentElement, { attributeFilter: ["class"] });
     const calm = () => { hist.fill(0); busy = mix = env = swing = 0; bar = ""; energy.set(0); s.wake(); };
     still.addEventListener("change", calm);
     const off = onMeter(() => s.wake());
-    return () => { cancelAnimationFrame(frame); s.wake = () => {}; size.disconnect(); dark.removeEventListener("change", theme); still.removeEventListener("change", calm); off(); };
+    return () => { cancelAnimationFrame(frame); s.wake = () => {}; size.disconnect(); look.disconnect(); still.removeEventListener("change", calm); off(); };
   }, [energy]);
 
   useEffect(() => { Object.assign(live.current, { mode, progress }); live.current.wake(); }, [mode, progress]);

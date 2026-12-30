@@ -9,10 +9,11 @@ export type EngineEvent =
   | { type: "lang"; lang: string; p: number | null }
   | { type: "missing-pack"; lang: string; file: string }
   | { type: "level"; rms: number }
+  | { type: "quiet"; on: boolean }
   | { type: "progress"; done: number }
   | { type: "error"; message: string };
 type Choice = { file?: string; lang: string; onEvent(e: EngineEvent): void };
-export type LiveSession = { stop(): Promise<{ wav: Blob }> };
+export type LiveSession = { stop(): Promise<{ wav: Blob; seconds: number }> };
 export type Engine = {
   registerServiceWorker(): Promise<unknown>;
   listPacks(): Promise<Pack[]>;
@@ -24,7 +25,7 @@ export type Engine = {
   requestPersistence(): Promise<boolean>;
   init(): Promise<unknown>;
   startLive(o: Choice): Promise<LiveSession>;
-  transcribeFile(f: Blob, o: Choice & { signal: AbortSignal }): Promise<{ lang?: string }>;
+  transcribeFile(f: Blob, o: Choice & { signal: AbortSignal }): Promise<{ lang: string; seconds: number }>;
 };
 
 export let engine: Engine;
@@ -50,3 +51,5 @@ export function nativeNames(p: Pack) {
   return [...seen].map(([name, code]) => ({ name, code }));
 }
 export const mb = (n: number) => `${(n / 1e6).toFixed(n < 1e8 ? 1 : 0)} MB`;
+/** For searching: without case, accents, half-spaces, and the two ways to write some Persian letters. */
+export const fold = (s: string) => s.trim().normalize("NFD").replace(/[\p{M}\u200c]/gu, "").replace(/ي|ى/g, "ی").replace(/ك/g, "ک").toLowerCase();

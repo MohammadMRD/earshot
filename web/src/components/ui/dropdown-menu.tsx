@@ -16,8 +16,11 @@ export const DropdownMenuContent = ({ className, ...props }: ComponentProps<type
 export const DropdownMenuLabel = ({ className, ...props }: ComponentProps<typeof Menu.Label>) => (
   <Menu.Label className={cn("px-3 pt-3 pb-1 text-[0.8125rem] text-muted-foreground", className)} {...props} />
 );
+export const DropdownMenuItem = ({ className, ...props }: ComponentProps<typeof Menu.Item>) => (
+  <Menu.Item className={cn("flex min-h-11 cursor-default items-center gap-3 rounded-md px-3 text-[0.9375rem] outline-hidden select-none focus:bg-accent focus:text-accent-foreground data-disabled:opacity-50 [&_svg]:size-4 [&_svg]:text-muted-foreground", className)} {...props} />
+);
 export const DropdownMenuRadioItem = ({ className, children, ...props }: ComponentProps<typeof Menu.RadioItem>) => (
-  <Menu.RadioItem className={cn("relative flex cursor-default items-center rounded-md py-2.5 pr-9 pl-3 text-[0.9375rem] outline-hidden select-none focus:bg-accent focus:text-accent-foreground", className)} {...props}>
+  <Menu.RadioItem className={cn("relative flex cursor-default min-h-11 items-center rounded-md py-1.5 pr-9 pl-3 text-[0.9375rem] outline-hidden select-none focus:bg-accent focus:text-accent-foreground", className)} {...props}>
     {children}
     <Menu.ItemIndicator className="absolute right-2.5"><CheckIcon className="size-4 text-muted-foreground" /></Menu.ItemIndicator>
   </Menu.RadioItem>

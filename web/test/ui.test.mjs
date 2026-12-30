@@ -13,7 +13,16 @@ function repeated(n) {
   return long;
 }
 const mode = (page, m) => page.waitForFunction(m => document.querySelector("#rec")?.dataset.mode === m, m);
-const sessions = (page, n) => page.waitForFunction(n => document.querySelectorAll(".session").length === n, n);
+/** The stored transcripts, once there are n. */
+const stored = (page, n) => page.waitForFunction(n => new Promise(done => {
+  const q = indexedDB.open("earshot", 1);
+  q.onsuccess = () => { const all = q.result.transaction("sessions").objectStore("sessions").getAll(); all.onsuccess = () => { q.result.close(); done(all.result.length === n && all.result); }; };
+}), n).then(h => h.jsonValue());
+const history = async page => { await page.click("#open-history"); await page.waitForSelector("#history"); };
+const rows = (page, n) => page.waitForFunction(n => document.querySelectorAll("#history li").length === n, n);
+const choose = async (page, id, item) => { await page.click(`${id} [data-more]`); await page.click(`[role=menuitem]:has-text("${item}")`); };
+const languages = async page => { await page.click("#open-settings"); await page.click("[role=tab]:has-text('Languages')"); await page.waitForSelector("#packs .pack"); };
+const file = name => ({ name, mimeType: "audio/wav", buffer: readFileSync(voice) });
 const spoken = /hello.*world.*test.*speech.*today/is;
 
 test("UI flows on the real engine", { timeout: 170000, concurrency: 3 }, async t => {
@@ -35,7 +44,7 @@ test("UI flows on the real engine", { timeout: 170000, concurrency: 3 }, async t
 
   flow("first run: cancel, every error, retry, then ready", async () => {
     const page = await open({ install: false }), c = page.context();
-    await status(page, "Needs a language pack");
+    await status(page, "Needs a language");
     assert.ok(!await page.isVisible("#rec"));
     const attempt = async (handler, expected) => {
       await c.unrouteAll(); await c.route(packUrl, handler);
@@ -45,11 +54,12 @@ test("UI flows on the real engine", { timeout: 170000, concurrency: 3 }, async t
     const cors = { "Access-Control-Allow-Origin": "*" };
     await attempt(r => r.fulfill({ status: 503, headers: cors }), "server did not answer");
     await attempt(r => r.fulfill({ body: "cut short", headers: cors }), "arrived damaged");
-    await attempt(r => r.abort("internetdisconnected"), "No connection");
+    await attempt(r => r.abort("internetdisconnected"), "cannot be reached");
+    await c.setOffline(true); await attempt(r => r.abort("internetdisconnected"), "No connection"); await c.setOffline(false);
     await c.unrouteAll(); await c.route(packUrl, () => {});  // hangs
     await page.click("#first-download"); await page.click("#first-download:has-text('Cancel')");
     await page.waitForFunction(() => document.querySelector("#first-error")?.textContent === "Download cancelled.");
-    await status(page, "Needs a language pack");
+    await status(page, "Needs a language");
     await c.unrouteAll(); await servePack(c);
     await installFirst(page);
     assert.equal(await page.evaluate(() => document.activeElement.id), "rec");
@@ -66,32 +76,115 @@ test("UI flows on the real engine", { timeout: 170000, concurrency: 3 }, async t
     await page.context().close();
   });
 
-  flow("record, words, WAV, playback, keyboard, copy, save, reload, clear, undo", async () => {
+  flow("record, words, WAV, playback, keyboard, copy, save, reload, new, delete, undo", async () => {
     const page = await open();
     await page.click("#rec"); await label(page, "Stop recording");
     await page.waitForSelector(".open, .tail");
     await page.waitForTimeout(4500);
     assert.equal(await page.getAttribute("canvas", "data-mode"), "live");
     await fits(page);
-    await page.click("#rec"); await page.waitForSelector(".w");
+    await page.click("#rec"); await page.waitForSelector(".w"); await label(page, "New recording");
     assert.match(await text(page, ".words"), /hello|speech|weather/i);  // the fake microphone may start mid-sentence
-    let [d] = await Promise.all([page.waitForEvent("download"), page.click("text=Save WAV")]);
+    let [d] = await Promise.all([page.waitForEvent("download"), choose(page, "main", "Save recording")]);
     assert.equal(readFileSync(await d.path()).toString("latin1", 0, 4), "RIFF");
-    [d] = await Promise.all([page.waitForEvent("download"), page.click("#save-txt")]);
+    [d] = await Promise.all([page.waitForEvent("download"), choose(page, "main", "Save text")]);
     assert.equal(readFileSync(await d.path(), "utf8").trim(), (await text(page, ".words")).trim());
-    await page.click("#copy"); await page.waitForSelector("text=Copied");
+    await page.click("#copy"); await page.waitForSelector("#copy[aria-label=Copied]");
     assert.match(await page.evaluate(() => navigator.clipboard.readText()), /hello|speech|weather/i);
-    await page.click(".w >> nth=3"); await page.waitForSelector(".w[data-now]"); await page.waitForSelector("text=Pause");
+    await page.click(".w >> nth=3"); await page.waitForSelector(".w[data-now]"); await page.waitForSelector("#play[aria-label=Pause]");
     await page.focus(".w >> nth=0"); await page.keyboard.press("ArrowRight"); await page.keyboard.press("ArrowRight");
     assert.equal(await page.evaluate(() => document.activeElement.dataset.i), "2");
     await page.keyboard.press("Enter");
     const before = await text(page, ".words");
     await page.reload(); await page.waitForSelector(".words");
-    assert.equal(await text(page, ".words"), before);
+    assert.equal(await text(page, ".words"), before, "a reload comes back to the transcript");
     assert.equal(await page.locator(".w").count(), 0, "no audio after a reload");
-    await page.click("#clear"); await page.waitForSelector("#empty");
-    await page.click("text=Undo"); await page.waitForSelector(".words");
-    await page.click("#clear"); await page.waitForSelector("#empty"); await page.reload(); await page.waitForSelector("#empty");
+    await page.click("#new"); await page.waitForSelector("#empty"); await label(page, "Record");
+    await stored(page, 1);
+    await history(page); await page.click("#history li button >> nth=0"); await page.waitForSelector(".words");
+    await choose(page, "main", "Delete"); await page.click("#ask >> text=Cancel"); await page.waitForSelector("#ask", { state: "detached" });
+    assert.ok(await page.evaluate(() => document.activeElement.matches("[data-more]")), "focus returns to the menu");
+    await choose(page, "main", "Delete"); await page.click("#confirm-delete"); await page.waitForSelector("#empty");
+    await page.click("text=Undo"); await page.waitForSelector(".words"); assert.equal(await text(page, ".words"), before);
+    await choose(page, "main", "Delete"); await page.click("#confirm-delete"); await page.waitForSelector("#empty");
+    await stored(page, 0); await page.reload(); await page.waitForSelector("#empty");
+    await page.context().close();
+  });
+
+  flow("the list: days, search, rename, delete with undo", async () => {
+    const day = 864e5, noon = new Date().setHours(12, 0, 0, 0), words = t => t.split(" ").map((text, i) => ({ text, start: i }));
+    const page = await open({ install: false });
+    await page.evaluate(all => new Promise(done => {
+      const q = indexedDB.open("earshot", 1);
+      q.onsuccess = () => { const tx = q.result.transaction("sessions", "readwrite"); for (const s of all) tx.objectStore("sessions").put(s); tx.oncomplete = () => { q.result.close(); done(); }; };
+    }), [
+      { id: "a", at: noon, lang: "fa", title: "گفت‌وگو", file: null, seconds: 95, words: words("سلام دوستان می‌رویم") },
+      { id: "b", at: noon - day, lang: "en", title: "talk.mp3", words: words("an older record without a file field") },
+      { id: "c", at: noon - 3 * day, lang: "en", title: null, file: null, seconds: 4000, words: words("three days ago") },
+      { id: "d", at: noon - 400 * day, lang: "en", title: null, file: "lecture.wav", seconds: 7, words: words("long ago") }]);
+    await page.reload(); await page.waitForSelector("#setup, #empty"); await history(page); await rows(page, 4);
+    const weekday = new Date(noon - 3 * day).toLocaleString("en", { weekday: "long" }), month = new Date(noon - 400 * day).toLocaleString("en", { month: "long", year: "numeric" });
+    assert.deepEqual(await page.locator("#history h3").allInnerTexts(), ["Today", "Yesterday", weekday, month]);
+    assert.deepEqual(await page.locator("#history .name").allInnerTexts(), ["گفت‌وگو", "talk.mp3", "Recording", "lecture.wav"]);
+    const list = await text(page, "#history"); for (const s of ["1 min", "1 h 6 min", "7 s", "three days ago"]) assert.ok(list.includes(s), s);
+    for (const [q, n] of [["OLDER", 1], ["ميرويم", 1], ["lecture", 1], ["zzz", 0]]) { await page.fill("#find", q); await rows(page, n); }  // Arabic letters, no half-space
+    assert.ok(await page.isVisible("text=Nothing matches."));
+    await page.fill("#find", ""); await rows(page, 4);
+
+    const row = "#history li[data-session=b]", name = () => page.locator(`${row} .name`).innerText(), field = `${row} [data-rename]`;
+    await choose(page, row, "Rename"); await page.fill(field, "  Budget  "); await page.keyboard.press("Enter"); await page.waitForSelector(field, { state: "detached" });
+    assert.equal(await name(), "Budget"); await page.waitForFunction(r => document.activeElement.matches(r + " [data-more]"), row);
+    await choose(page, row, "Rename"); await page.fill(field, "dropped"); await page.keyboard.press("Escape"); await page.waitForSelector(field, { state: "detached" });
+    assert.equal(await name(), "Budget"); assert.ok(await page.isVisible("#history"), "Escape ends the renaming only");
+    await page.waitForTimeout(700); await page.reload(); await page.waitForSelector("#setup"); await history(page);
+    assert.equal(await name(), "Budget", "kept");
+    await choose(page, row, "Rename"); await page.fill(field, ""); await page.click("[role=dialog] h2"); await page.waitForSelector(field, { state: "detached" });
+    assert.equal(await name(), "talk.mp3", "an empty name gives the file name back");
+
+    await choose(page, row, "Delete"); assert.match(await text(page, "#ask"), /Delete this transcript\?\s+talk\.mp3/);
+    await page.click("#confirm-delete"); await rows(page, 3); await page.click("[role=dialog] >> text=Undo"); await rows(page, 4);
+    await page.click("#delete-all"); await page.click("#confirm-delete"); await rows(page, 0); await stored(page, 0);
+    await page.click("[role=dialog] >> text=Undo"); await rows(page, 4); await stored(page, 4);
+    await page.context().close();
+  });
+
+  flow("light and dark: the choice holds, from the first paint", async () => {
+    const page = await open({ install: false, colorScheme: "dark", init: () => new MutationObserver((_, o) => { if (document.body) { window.first = document.documentElement.classList.contains("dark"); o.disconnect(); } }).observe(document, { childList: true, subtree: true }) }), dark = () => page.evaluate(() => [document.documentElement.classList.contains("dark"), getComputedStyle(document.body).backgroundColor, document.querySelector("meta[name=theme-color]").content]);
+    const night = [true, "rgb(7, 22, 20)", "#071614"], day = [false, "rgb(239, 244, 242)", "#eff4f2"];
+    assert.deepEqual(await dark(), night, "follows the system");
+    await page.click("#open-settings"); await page.click("[role=radio]:has-text('Light')"); assert.deepEqual(await dark(), day);
+    await page.reload(); assert.equal(await page.evaluate(() => window.first), false, "before the body is there"); assert.deepEqual(await dark(), day);
+    await page.click("#open-settings"); await page.click("[role=radio]:has-text('System')"); assert.deepEqual(await dark(), night);
+    await page.emulateMedia({ colorScheme: "light" }); await page.waitForFunction(() => !document.documentElement.classList.contains("dark")); assert.deepEqual(await dark(), day);
+    await page.context().close();
+  });
+
+  flow("a page that closes while recording keeps the words on it", async () => {
+    const page = await open();
+    await page.click("#rec"); await page.waitForSelector(".tail, .open"); await page.waitForTimeout(1500);
+    const shown = await page.evaluate(() => { const words = document.querySelector(".words").innerText; dispatchEvent(new Event("pagehide")); return words; });
+    const [s] = await stored(page, 1);
+    assert.ok(s.words.map(w => w.text).join(" ").startsWith(shown.trim().split(/\s+/).slice(0, 2).join(" ")), shown);
+    await page.context().close();
+  });
+
+  flow("a microphone that goes quiet is mentioned, until it is heard again", async () => {
+    const page = await open({ init: () => { navigator.mediaDevices.getUserMedia = async () => { const c = new AudioContext(), g = c.createGain(), o = c.createOscillator(), d = c.createMediaStreamDestination(); g.gain.value = 0.05; o.connect(g).connect(d); o.start(); window.volume = v => { g.gain.value = v; }; return d.stream; }; } });
+    await page.click("#rec"); await label(page, "Stop recording"); await page.waitForTimeout(1000);
+    await page.evaluate(() => window.volume(0)); await page.waitForTimeout(6000); assert.equal(await page.locator(".notice").count(), 0, "a pause is no fault");
+    await page.waitForSelector(".notice:has-text('No sound')"); assert.equal(await page.getAttribute("#rec", "data-mode"), "live");
+    await page.evaluate(() => window.volume(0.05)); await page.waitForSelector(".notice", { state: "detached" });
+    await page.context().close();
+  });
+
+  flow("a message is in view at the end of a long text", async () => {
+    const page = await open({ init: () => { if (!sessionStorage.seeded) localStorage.setItem("earshot.transcripts", JSON.stringify([{ at: Date.now(), lang: "en", title: "long.wav", words: Array.from({ length: 3000 }, (_, i) => ({ text: "word", start: i })) }])); sessionStorage.seeded = 1; } });
+    await history(page); await page.click("#history li button >> nth=0"); await page.waitForSelector(".words");
+    await page.evaluate(() => scrollTo(0, 1e9)); await page.waitForTimeout(100); assert.ok(await page.evaluate(() => scrollY > 5000));
+    await page.setInputFiles("#file", { name: "bad.wav", mimeType: "audio/wav", buffer: Buffer.from("not audio") });
+    await page.waitForSelector(".notice"); await label(page, "New recording");
+    const { y } = await page.locator(".notice").boundingBox(); assert.ok(y >= 0 && y < 100, "message at " + y);
+    assert.match(await text(page, "#title"), /long\.wav/, "the transcript from before is back");
     await page.context().close();
   });
 
@@ -99,10 +192,10 @@ test("UI flows on the real engine", { timeout: 170000, concurrency: 3 }, async t
     const page = await open();
     await page.click("#rec"); await label(page, "Stop recording"); await page.waitForSelector(".open, .tail"); await page.waitForTimeout(1500);
     await page.evaluate(() => { Object.defineProperty(document, "hidden", { value: true, configurable: true }); document.dispatchEvent(new Event("visibilitychange")); });
-    await label(page, "Record");
+    await label(page, "New recording");
     await page.evaluate(() => { delete document.hidden; });
-    assert.ok(await page.isVisible("text=Save WAV"));
-    assert.match(await text(page, ".notice"), /interrupted|stopped/i);
+    assert.ok(await page.isVisible("#play"));
+    assert.match(await text(page, ".notice"), /no longer in view/);
     await page.context().close();
   });
 
@@ -110,6 +203,8 @@ test("UI flows on the real engine", { timeout: 170000, concurrency: 3 }, async t
     const page = await open({ init: () => { navigator.mediaDevices.getUserMedia = () => Promise.reject(new DOMException("no", "NotAllowedError")); } });
     await page.click("#rec"); await page.waitForSelector("text=Microphone access is blocked");
     await label(page, "Record"); assert.ok(await page.isVisible("#empty"));
+    await page.evaluate(() => { navigator.mediaDevices.getUserMedia = () => Promise.reject(new DOMException("in use", "NotReadableError")); });
+    await page.click("#rec"); await page.waitForSelector("text=Close other apps that use it");
     await page.context().close();
   });
 
@@ -118,10 +213,10 @@ test("UI flows on the real engine", { timeout: 170000, concurrency: 3 }, async t
     await page.setInputFiles("#file", { name: "<img src=x>.wav", mimeType: "audio/wav", buffer: readFileSync(voice) });
     await page.waitForSelector(".w");
     assert.match(await text(page, ".words"), spoken);
-    assert.match(await text(page, ".meta"), /<img src=x>\.wav/); assert.equal(await page.locator(".meta img").count(), 0);
+    assert.equal(await text(page, "#title"), "<img src=x>.wav"); assert.equal(await page.locator("#title img").count(), 0);
     await page.setInputFiles("#file", { name: "bad.wav", mimeType: "audio/wav", buffer: Buffer.from("not audio") });
     await page.waitForSelector("text=could not be read as audio");
-    await page.waitForFunction(() => document.querySelectorAll(".session").length === 1);
+    await stored(page, 1);
     const drop = data => page.evaluate(async data => {
       const dt = new DataTransfer(); dt.items.add(new File([Uint8Array.from(atob(data), c => c.charCodeAt(0))], "dropped.wav", { type: "audio/wav" }));
       dispatchEvent(new DragEvent("dragover", { dataTransfer: dt, cancelable: true })); await new Promise(r => setTimeout(r, 100));
@@ -130,23 +225,22 @@ test("UI flows on the real engine", { timeout: 170000, concurrency: 3 }, async t
     }, data);
     await drop(repeated(40).toString("base64"));
     await page.waitForFunction(() => document.querySelector("#rec").getAttribute("aria-label") === "Cancel transcription");
-    await page.click("#rec"); await label(page, "Record");
-    await page.waitForSelector("text=/cancelled|so far/");
+    await page.click("#rec"); await label(page, "New recording");
     await page.context().close();
   });
 
   flow("languages: search, focus, remove; the transcript survives", async () => {
     const page = await open({ viewport: { width: 1280, height: 800 } });
     await page.setInputFiles("#file", voice); await page.waitForSelector(".w");
-    await page.click("#open-packs"); await page.waitForSelector("#packs .pack");
-    assert.match(await text(page, "#storage"), /used of/);
+    await page.click("#open-settings"); await page.waitForSelector("#storage"); assert.match(await text(page, "#storage"), /used of/);
+    await page.click("[role=tab]:has-text('Languages')"); await page.waitForSelector("#packs .pack");
     for (const [q, name] of [["فارسی", "Persian"], ["persian", "Persian"], ["deutsch", "French, German"]]) {
       await page.fill("#search", q); await page.waitForFunction(n => document.querySelector("#packs .pack .sub")?.textContent.startsWith(n) && document.querySelectorAll("#packs .pack").length < 4, name);
     }
     await page.fill("#search", "zzz"); await page.waitForSelector("text=No language matches");
     await page.fill("#search", "ukrainian"); await page.click("#packs [data-act=main]");
     assert.equal(await page.evaluate(() => document.activeElement.textContent), "Keep");
-    await page.click("#packs [data-act=remove]"); await status(page, "Needs a language pack");
+    await page.click("#packs [data-act=remove]"); await status(page, "Needs a language");
     await page.keyboard.press("Escape"); await page.waitForSelector("#packs", { state: "detached" });
     assert.match(await text(page, ".words"), spoken);
     await page.waitForSelector("#first-download");
@@ -162,13 +256,16 @@ test("UI flows on the real engine", { timeout: 170000, concurrency: 3 }, async t
     await fits(page);
     await page.click("#lang"); await page.click("[role=menuitemradio]:has-text('Русский')");
     await page.reload(); await page.waitForSelector("#lang"); assert.match(await text(page, "#lang"), /Русский/);
-    await page.reload(); await page.waitForSelector(".words");
-    assert.equal(await page.locator(".words").count(), 2);
-    assert.deepEqual(await page.locator(".words").evaluateAll(p => p.map(n => [n.lang, n.dir])), [["ckb", "rtl"], ["fa", "rtl"]], "oldest first");
-    assert.equal(await page.locator(".words b").count(), 0);
+    await page.reload(); await page.waitForSelector("#lang");
+    for (const [i, lang] of ["fa", "ckb"].entries()) {  // newest first
+      await history(page); await rows(page, 2); await fits(page); await page.locator("#history li button:not([data-more])").nth(i).click(); await page.waitForSelector("[role=dialog]", { state: "detached" });
+      assert.deepEqual(await page.locator(".words").evaluateAll(p => p.map(n => [n.lang, n.dir])), [[lang, "rtl"]]);
+      assert.equal(await page.locator(".words b").count(), 0);
+      await fits(page);
+    }
     assert.equal(await page.evaluate(() => localStorage.getItem("earshot.transcripts")), null, "moved to the database");
     await fits(page);
-    await page.click("#open-packs"); await page.waitForSelector("#packs .pack"); await fits(page);
+    await languages(page); await fits(page);
     await page.context().close();
   });
 
@@ -182,28 +279,26 @@ test("UI flows on the real engine", { timeout: 170000, concurrency: 3 }, async t
   flow("install button, iOS hint, reduced motion", async () => {
     let page = await open({ reducedMotion: "reduce" });
     await page.evaluate(() => { const e = new Event("beforeinstallprompt", { cancelable: true }); e.prompt = async () => { window.prompted = true; }; dispatchEvent(e); });
-    await page.click("#install"); assert.ok(await page.evaluate(() => window.prompted));
-    await page.click("#rec"); await label(page, "Stop recording"); await page.waitForTimeout(800); await page.click("#rec"); await label(page, "Record");
+    await page.click("#open-settings"); await page.click("#install"); assert.ok(await page.evaluate(() => window.prompted)); await page.keyboard.press("Escape"); await page.waitForSelector("[role=dialog]", { state: "detached" });
+    await page.click("#rec"); await label(page, "Stop recording"); await page.waitForTimeout(800); await page.click("#rec"); await label(page, "New recording");
     await page.context().close();
     page = await open({ install: false, userAgent: "Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X)" });
     await page.waitForSelector(".ios"); await page.context().close();
   });
   // ---- review findings ----
-  flow("two tabs keep both transcripts, and share clearing and undo", async () => {
+  flow("two tabs keep both transcripts, and share deleting and undo", async () => {
     const a = await open(), b = await a.context().newPage();
     await b.goto(h.home); await label(b, "Record");
-    const file = name => ({ name, mimeType: "audio/wav", buffer: readFileSync(voice) });
     await Promise.all([a.setInputFiles("#file", file("a.wav")), b.setInputFiles("#file", file("b.wav"))]);
-    await Promise.all([sessions(a, 2), sessions(b, 2), a.waitForSelector(".w"), b.waitForSelector(".w")]);
-    await label(a, "Record"); await label(b, "Record");
-    await b.reload(); await sessions(b, 2);
-    assert.match(await text(b, "main"), /a\.wav[^]*b\.wav|b\.wav[^]*a\.wav/);
-    await a.click("#clear"); await sessions(b, 0);
-    await b.setInputFiles("#file", file("c.wav")); await sessions(a, 1);  // a stale tab must not bring the cleared ones back
-    await b.reload(); await sessions(b, 1);
-    await a.click("text=Undo"); await sessions(a, 3); await sessions(b, 3);
-    assert.equal(await a.locator(".session:has-text('a.wav') .w").first().count(), 1, "undo keeps the audio");
-    await b.reload(); await sessions(b, 3);
+    await Promise.all([a.waitForSelector(".w"), b.waitForSelector(".w")]);
+    await stored(a, 2); await b.reload(); await history(b); await rows(b, 2);
+    assert.match(await text(b, "#history"), /a\.wav[^]*b\.wav|b\.wav[^]*a\.wav/);
+    await history(a); await rows(a, 2);
+    await a.click("#delete-all"); await a.click("#confirm-delete"); await rows(b, 0);
+    assert.ok(await b.locator("#empty").count(), "the page of a deleted transcript closes");
+    await b.setInputFiles("#file", file("c.wav")); await rows(a, 1); await stored(b, 1);  // a stale tab must not bring the deleted ones back
+    await a.click("text=Undo"); await rows(a, 3); await stored(b, 3);
+    await a.click("#history li:has-text('a.wav') button >> nth=0"); assert.ok(await a.locator(".w").count(), "undo keeps the audio");
     await a.context().close();
   });
 
@@ -211,15 +306,23 @@ test("UI flows on the real engine", { timeout: 170000, concurrency: 3 }, async t
     const page = await open(), cdp = await page.context().newCDPSession(page), origin = new URL(h.home).origin;
     await cdp.send("Storage.overrideQuotaForOrigin", { origin, quotaSize: 1 });
     for (const n of [1, 2]) {  // the second failure must be as visible as the first
-      await page.setInputFiles("#file", voice); await sessions(page, n); await label(page, "Record");
+      await page.setInputFiles("#file", voice); await page.waitForSelector(".w"); await label(page, "New recording");
       await page.waitForFunction(n => document.querySelector("#unsaved")?.textContent.startsWith(n === 1 ? "One transcript" : "2 transcripts"), n);
     }
     const [d] = await Promise.all([page.waitForEvent("download"), page.click("#unsaved >> text=Save text")]);
-    assert.match(readFileSync(await d.path(), "utf8"), /hello[^]*hello/i);
+    assert.match(readFileSync(await d.path(), "utf8"), /voice\.wav[^]*hello[^]*voice\.wav[^]*hello/i);
     await page.click("#unsaved >> text=Try again"); await page.waitForTimeout(300); assert.ok(await page.isVisible("#unsaved"));
     await cdp.send("Storage.overrideQuotaForOrigin", { origin });
     await page.click("#unsaved >> text=Try again"); await page.waitForSelector("#unsaved", { state: "detached" });
-    await page.reload(); await sessions(page, 2);
+    await stored(page, 2);
+    await page.context().close();
+  });
+
+  flow("a dead database connection is opened again", async () => {
+    const page = await open({ init: () => { const real = IDBDatabase.prototype.transaction; window.broken = 0; IDBDatabase.prototype.transaction = function (...a) { if (window.kill === undefined && window.armed) window.kill = this; if (this === window.kill) { window.broken++; throw new DOMException("The connection was lost", "InvalidStateError"); } return real.apply(this, a); }; } });
+    await page.evaluate(() => { window.armed = true; });
+    await page.setInputFiles("#file", voice); await page.waitForSelector(".w"); await label(page, "New recording");
+    await page.waitForFunction(() => window.broken > 0); await page.reload(); await stored(page, 1);
     await page.context().close();
   });
 
@@ -260,26 +363,26 @@ test("UI flows on the real engine", { timeout: 170000, concurrency: 3 }, async t
     await page.click("#first-download"); await page.click("#first-download:has-text('Cancel')"); await page.waitForSelector("#first-error");
     await context.unrouteAll(); await servePack(context);
     await page.reload(); await page.waitForFunction(() => document.querySelector("#first-download")?.disabled === false); await page.waitForTimeout(1500);
-    assert.match(await text(page, "#first-download"), /Download/); await status(page, "Needs a language pack");
+    assert.match(await text(page, "#first-download"), /Download/); await status(page, "Needs a language");
     await context.close();
   });
 
   flow("installs and removals show in other tabs", async () => {
     const a = await open(), b = await a.context().newPage();
     await b.goto(h.home); await label(b, "Record");
-    await a.click("#open-packs"); await a.click("#packs [data-act=main]"); await a.click("#packs [data-act=remove]");
-    await status(b, "Needs a language pack"); await b.waitForSelector("#first-download");
+    await languages(a); await a.click("#packs [data-act=main]"); await a.click("#packs [data-act=remove]");
+    await status(b, "Needs a language"); await b.waitForSelector("#first-download");
     await b.click("#first-download"); await b.waitForSelector("#rec"); await status(a, "Ready for offline use");
     // a tab that missed the message catches up when it is shown
     await b.evaluate(async () => { for (const n of await caches.keys()) if (n.startsWith("tinyasr-packs:")) await caches.delete(n); document.dispatchEvent(new Event("visibilitychange")); });
-    await status(b, "Needs a language pack");
+    await status(b, "Needs a language");
     await a.context().close();
   });
 
   flow("the policy allows no inline style, and nothing needs one", async () => {
     assert.doesNotMatch(readFileSync("dist/index.html", "utf8"), /nonce|unsafe-inline/);
     const page = await open();  // open() fails on any policy violation
-    await page.click("#open-packs"); await page.waitForSelector("#packs .pack");
+    await languages(page);
     assert.equal(await page.evaluate(() => getComputedStyle(document.documentElement).overflow), "hidden", "the page behind does not scroll");
     await page.keyboard.press("Escape"); await page.waitForSelector("#packs", { state: "detached" });
     assert.equal(await page.evaluate(() => getComputedStyle(document.documentElement).overflow), "visible");
@@ -290,7 +393,7 @@ test("UI flows on the real engine", { timeout: 170000, concurrency: 3 }, async t
 
   flow("closing a sheet returns focus to its opener", async () => {
     const page = await open();
-    for (const id of ["open-packs", "open-about"]) for (const how of ["Escape", "Close", "swipe", "outside"]) {
+    for (const id of ["open-history", "open-settings"]) for (const how of ["Escape", "Close", "swipe", "outside"]) {
       await page.focus("#" + id); await page.keyboard.press("Enter"); await page.waitForSelector("[role=dialog] h2"); await page.waitForTimeout(700);
       if (how === "Escape") await page.keyboard.press("Escape");
       if (how === "Close") await page.click("[role=dialog] button[aria-label^=Close]");
@@ -307,26 +410,26 @@ test("UI flows on the real engine", { timeout: 170000, concurrency: 3 }, async t
     await page.click("#rec"); await label(page, "Stop recording"); await page.waitForTimeout(1500);
     const scales = await page.evaluate(async () => { const out = new Set(); for (let i = 0; i < 20; i++) { for (const n of [...document.querySelectorAll("#rec > span")].slice(0, 2)) out.add(n.style.transform); await new Promise(r => setTimeout(r, 50)); } return [...out]; });
     assert.ok(scales.every(s => !s || s === "none"), scales.join());
-    await page.click("#rec"); await label(page, "Record");
+    await page.click("#rec"); await label(page, "New recording");
     const frames = () => page.evaluate(async () => { const n = window.frames; await new Promise(r => setTimeout(r, 1000)); return window.frames - n; });
     await page.setInputFiles("#file", { name: "l.wav", mimeType: "audio/wav", buffer: repeated(60) }); await mode(page, "file"); await page.waitForTimeout(600);
     const during = await frames(); assert.ok(during < 40, during + " frames in a second of file progress");  // only as it advances
-    await page.click("#rec"); await label(page, "Record"); await page.waitForTimeout(2500);
+    await page.click("#rec"); await page.waitForFunction(() => document.querySelector("#rec").dataset.mode === "idle"); await page.waitForTimeout(2500);
     assert.ok(await frames() < 10, "idle");  // a loop makes 60; a toast leaving makes one or two
     // a download that is waiting: shown as progress, but nothing changes
-    await page.click("#open-packs"); await page.click("#packs [data-act=main]"); await page.click("#packs [data-act=remove]"); await page.keyboard.press("Escape");
+    await languages(page); await page.click("#packs [data-act=main]"); await page.click("#packs [data-act=remove]"); await page.keyboard.press("Escape");
     await page.context().unrouteAll(); await page.context().route(packUrl, () => {});
     await page.click("#first-download"); await page.waitForSelector("text=Connecting"); await page.waitForTimeout(1500);
     assert.ok(await frames() < 10, "waiting download");
     await page.context().close();
   });
 
-  flow("a finished recording without text can be cleared", async () => {
+  flow("a finished recording without text can be deleted", async () => {
     const page = await open({ init: () => { navigator.mediaDevices.getUserMedia = async () => { const c = new AudioContext(), g = c.createGain(), o = c.createOscillator(), d = c.createMediaStreamDestination(); g.gain.value = 0.02; o.connect(g).connect(d); o.start(); return d.stream; }; } });
     await page.click("#rec"); await label(page, "Stop recording"); await page.waitForTimeout(1500);
-    assert.ok(!await page.isVisible("#clear")); await page.click("#rec"); await label(page, "Record");
-    await page.waitForSelector("text=No speech recognized");
-    assert.ok(!await page.isVisible("#copy")); await page.click("#clear"); await page.waitForSelector("#empty");
+    await page.click("#rec"); await label(page, "New recording");
+    await page.waitForSelector("text=No speech recognized"); assert.ok(await page.isDisabled("#copy"));
+    await choose(page, "main", "Delete"); await page.click("#confirm-delete"); await page.waitForSelector("#empty");
     await page.context().close();
   });
 

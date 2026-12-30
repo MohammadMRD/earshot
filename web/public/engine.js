@@ -408,7 +408,7 @@ export async function transcribeFile(blob, options) {
   const rec = await begin(options);
   const { signal, emit } = rec;
   try {
-    const x = await decode(blob);
+    const x = await decode(blob), seconds = x.length / 16000;
     check(signal);
     if (rec.auto) {
       const speech = speechOnly(x);
@@ -424,7 +424,7 @@ export async function transcribeFile(blob, options) {
     await load(rec.file, signal);
     const { rtf } = await send(asr, { type: "file", x, file: rec.file, lang: rec.lang }, "filedone", signal);
     emit({ type: "progress", done: 1 });
-    return { lang: rec.lang, rtf };
+    return { lang: rec.lang, seconds, rtf };
   } catch (err) {
     if (err.code !== "decode") shutdown();
     throw err;
@@ -436,6 +436,8 @@ export async function transcribeFile(blob, options) {
 // Bound detection scans and replay, even on a silent input.
 const DETECTION_LIMIT = 60 * 16000;
 const RECORDING_LIMIT = 30 * 60 * 16000;
+const QUIET = 10 * 16000;
+const HIDDEN = "Recording stopped because Earshot was no longer in view.";
 function allSpeech(rec) {
   const x = new Float32Array(rec.length);
   let offset = 0;
@@ -462,14 +464,14 @@ export async function startLive(options) {
   const rec = await begin(options);
   Object.assign(rec, { live: true, chunks: [], length: 0, step: 0, next: 0 });
   let stream, ctx, node, source, stopping, watch, flushed, reason;
-  let peak = 0, heard = 0, retrying = false, retried = false;
+  let peak = 0, heard = 0, quiet = 0, retrying = false, retried = false;
   const stop = () => stopping ||= finish();
   function end(message) {
     reason ||= message;
     stop();
   }
   const interrupted = () => end("Microphone interrupted. Recording stopped.");
-  const hidden = () => { if (document.hidden) interrupted(); };
+  const hidden = () => { if (document.hidden) end(HIDDEN); };
 
   function close() {
     clearInterval(watch);
@@ -506,7 +508,7 @@ export async function startLive(options) {
       if (rec.failed) shutdown();
       active = null;
     }
-    const result = { wav: wav(rec.chunks) };
+    const result = { wav: wav(rec.chunks), seconds: rec.length / 16000 };
     rec.chunks = [];
     if (reason) rec.emit({ type: "error", message: reason });
     return result;
@@ -514,7 +516,8 @@ export async function startLive(options) {
 
   function connect() {
     const track = stream.getAudioTracks()[0];
-    if (!track || track.readyState === "ended" || document.hidden) throw failure("mic-missing");
+    if (document.hidden) throw failure("hidden", HIDDEN);
+    if (!track || track.readyState === "ended") throw failure("mic-missing");
     track.onended = interrupted;
     source = ctx.createMediaStreamSource(stream);
     source.connect(node);
@@ -530,8 +533,8 @@ export async function startLive(options) {
       stream = next;
       heard = peak = 0;
       connect();
-    } catch (err) {
-      if (!stopping) end(err.message);
+    } catch {
+      if (!stopping) interrupted();
     } finally {
       retrying = false;
     }
@@ -541,13 +544,14 @@ export async function startLive(options) {
     if (data === "flushed") return flushed?.();
     const x = data.subarray(0, RECORDING_LIMIT - rec.length);
     if (!x.length) return;
-    let energy = 0;
+    let energy = 0, loudest = 0;
     const pcm = new Int16Array(x.length);
     for (let i = 0; i < x.length; i++) {
-      peak = Math.max(peak, Math.abs(x[i]));
+      loudest = Math.max(loudest, Math.abs(x[i]));
       energy += x[i] * x[i];
       pcm[i] = Math.max(-32768, Math.min(32767, Math.round(x[i] * 32768)));
     }
+    peak = Math.max(peak, loudest);
     rec.chunks.push(pcm);
     rec.length += x.length;
     heard += x.length;
@@ -556,6 +560,9 @@ export async function startLive(options) {
     rec.emit({ type: "level", rms: Math.min(1, Math.sqrt(energy / pcm.length)) });
     if (stopping) return;
     if (rec.length >= RECORDING_LIMIT) return end("Recording stopped at the 30-minute limit.");
+    const silent = quiet >= QUIET;
+    quiet = loudest < 0.001 ? quiet + pcm.length : 0;
+    if (silent !== (quiet >= QUIET)) rec.emit({ type: "quiet", on: !silent });
     if (!retrying && heard >= 32000 && peak < 0.001) {
       if (!retried) return void retryInput();
       return end('No sound from microphone "' + (stream.getAudioTracks()[0]?.label || "default") + '". Check mute and input settings.');
@@ -569,7 +576,8 @@ export async function startLive(options) {
         audio: { echoCancellation: false, noiseSuppression: false, autoGainControl: false }
       });
     } catch (err) {
-      throw failure(["NotAllowedError", "SecurityError"].includes(err.name) ? "mic-denied" : "mic-missing", err.message);
+      throw failure(["NotAllowedError", "SecurityError"].includes(err.name) ? "mic-denied"
+        : ["NotReadableError", "AbortError"].includes(err.name) ? "mic-busy" : "mic-missing", err.message);
     }
     ctx = new AudioContext();
     await Promise.all([ctx.resume(), ctx.audioWorklet.addModule(url("workers/mic.js")), load(rec.file)]);

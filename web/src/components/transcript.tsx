@@ -1,93 +1,72 @@
 import { memo, useState, type KeyboardEvent, type MouseEvent } from "react";
-import { AnimatePresence, motion } from "motion/react";
-import { CheckIcon, CopyIcon, DownloadIcon, PauseIcon, PlayIcon, ShareIcon, Trash2Icon } from "lucide-react";
+import { CheckIcon, CopyIcon, PauseIcon, PlayIcon, PlusIcon, ShareIcon } from "lucide-react";
+import { More, Rename } from "@/components/history";
 import { Button } from "@/components/ui/button";
-import { BREAK, clearAll, copyText, gap, hasWords, plain, playFrom, saveText, saveWav, shareText, togglePlay, useApp, wordsOf, type Session } from "@/lib/app";
+import { BREAK, copyText, gap, hasWords, length, nameOf, plain, playFrom, shareText, show, togglePlay, useApp, when, wordsOf, type Session } from "@/lib/app";
 import { dirOf, engine, htmlLang, type Word } from "@/lib/engine";
 
-export function Transcript() {
-  const sessions = useApp(s => s.sessions);
+export const Transcript = ({ s }: { s: Session }) => (
+  <article aria-label={nameOf(s)} data-session={s.id} className="session mx-auto w-full max-w-3xl px-5 pb-10 sm:px-9">
+    <Head s={s} />
+    <Text s={s} />
+  </article>
+);
+
+/** Stays at the top. On a phone the name scrolls away and the actions stay. */
+function Head({ s }: { s: Session }) {
+  const [editing, edit] = useState(false), [copied, setCopied] = useState(false), playing = useApp(x => x.playing === s.id), idle = useApp(x => x.mode === "idle");
+  const some = hasWords(s);
   return (
-    <section aria-label="Transcript" className="mx-auto w-full max-w-3xl px-5 pb-10 sm:px-9">
-      <Tools />
-      <AnimatePresence initial={false}>
-        {sessions.map(s => (
-          <motion.div key={s.id} initial={{ opacity: 0, y: 24 }} animate={{ opacity: 1, y: 0 }} exit={{ opacity: 0, transition: { duration: 0.15 } }} transition={{ type: "spring", stiffness: 260, damping: 28 }}>
-            <SessionView s={s} />
-          </motion.div>
-        ))}
-      </AnimatePresence>
-    </section>
+    <header className="sticky -top-15 z-10 bg-background sm:top-0 sm:flex sm:items-center sm:gap-4 sm:py-2">
+      <div className="h-15 min-w-0 flex-1 pt-2 sm:h-auto sm:pt-0">
+        <h2 className="flex text-[1.0625rem] leading-7 font-semibold">
+          {editing ? <Rename s={s} done={() => edit(false)} />
+            : <button type="button" id="title" title="Rename" dir="auto" onClick={() => edit(true)} className="-my-2 min-w-0 cursor-text truncate rounded-md py-2 text-left outline-none focus-visible:ring-[3px] focus-visible:ring-ring">{nameOf(s)}</button>}
+        </h2>
+        <p className="meta flex gap-3 text-sm whitespace-nowrap text-muted-foreground tabular-nums">
+          {s.lang && <bdi lang={htmlLang(s.lang)} className="truncate">{engine.langName(s.lang)}</bdi>}
+          <span>{when(s.at)}</span>
+          {s.seconds && <span>{length(s.seconds)}</span>}
+        </p>
+      </div>
+      <div role="group" aria-label="Transcript actions" className="-mx-3 flex flex-wrap text-muted-foreground sm:mx-0 sm:-me-3">
+        {idle && <Button id="new" variant="ghost" className="me-auto text-foreground" onClick={() => { show(null); document.getElementById("main")!.focus(); }}><PlusIcon />New</Button>}
+        <span className="me-auto sm:hidden" />
+        {s.url && !s.live && <Button id="play" variant="ghost" size="icon" aria-label={playing ? "Pause" : "Play"} onClick={() => togglePlay(s)}>{playing ? <PauseIcon className="size-5" /> : <PlayIcon className="size-5" />}</Button>}
+        <Button id="copy" variant="ghost" size="icon" aria-label={copied ? "Copied" : "Copy text"} disabled={!some} onClick={async () => { if (await copyText(s)) { setCopied(true); setTimeout(() => setCopied(false), 1600); } }}>
+          {copied ? <CheckIcon className="size-5 text-string" /> : <CopyIcon className="size-5" />}
+        </Button>
+        <span role="status" className="sr-only">{copied && "Copied"}</span>
+        {"share" in navigator && <Button id="share" variant="ghost" size="icon" aria-label="Share text" disabled={!some} onClick={() => shareText(s)}><ShareIcon className="size-5" /></Button>}
+        <More s={s} onRename={() => { scrollTo(0, 0); edit(true); }} />
+      </div>
+    </header>
   );
 }
 
-function Tools() {
-  const some = useApp(s => s.sessions.some(x => hasWords(x))), any = useApp(s => s.sessions.some(x => !x.live)), idle = useApp(s => s.mode === "idle");
-  const [copied, setCopied] = useState(false);
-  const quiet = "text-muted-foreground hover:text-accent-foreground max-[26rem]:px-2.5";
-  if (!some && !any) return <div className="h-4" />;
-  return (
-    <div role="group" aria-label="Transcript actions" id="tools" className="sticky top-0 z-10 -mx-3.5 flex bg-background py-1.5 max-[26rem]:-mx-2.5">
-      {some && <>
-      <Button id="copy" variant="ghost" className={quiet} onClick={async () => { if (await copyText()) { setCopied(true); setTimeout(() => setCopied(false), 1600); } }}>
-        <span className="relative grid size-4 place-items-center *:absolute max-[26rem]:hidden">
-          <AnimatePresence initial={false}>
-            <motion.span key={String(copied)} initial={{ scale: 0.4, opacity: 0 }} animate={{ scale: 1, opacity: 1 }} exit={{ scale: 0.4, opacity: 0 }} transition={{ type: "spring", stiffness: 500, damping: 28 }}>
-              {copied ? <CheckIcon className="text-string" /> : <CopyIcon />}
-            </motion.span>
-          </AnimatePresence>
-        </span>
-        <span aria-live="polite">{copied ? "Copied" : "Copy"}</span>
-      </Button>
-      {"share" in navigator && <Button id="share" variant="ghost" className={quiet} onClick={shareText}><ShareIcon className="max-[26rem]:hidden" />Share</Button>}
-      <Button id="save-txt" variant="ghost" className={quiet} onClick={saveText}><DownloadIcon className="max-[26rem]:hidden" />Save text</Button>
-      </>}
-      <Button id="clear" variant="ghost" className={`${quiet} ms-auto`} disabled={!idle} onClick={() => { clearAll(); document.getElementById("main")!.focus(); }}><Trash2Icon className="max-[26rem]:hidden" />Clear</Button>
-    </div>
-  );
-}
-
-function when(at: number) {
-  const d = new Date(at), time = d.toLocaleTimeString("en", { timeStyle: "short" });
-  return d.toDateString() === new Date().toDateString() ? `Today, ${time}` : `${d.toLocaleDateString("en", { month: "short", day: "numeric", year: "numeric" })}, ${time}`;
-}
-
-const SessionView = memo(function SessionView({ s }: { s: Session }) {
-  const playing = useApp(x => x.playing === s.id), dir = dirOf(s.lang), last = s.batches.at(-1)?.at(-1);
+function Text({ s }: { s: Session }) {
+  const dir = dirOf(s.lang), last = s.batches.at(-1)?.at(-1);
   let base = 0;
   return (
-    <article className="session py-5" data-session={s.id}>
-      <header dir={dir === "auto" ? "ltr" : dir} className="mb-1.5 flex min-h-11 flex-wrap items-center gap-x-3">
-        <p dir="ltr" className="meta min-w-0 text-[0.9375rem] text-muted-foreground tabular-nums">
-          {s.lang && <bdi lang={htmlLang(s.lang)} dir={dir} className="mr-2 font-semibold text-foreground">{engine.langName(s.lang)}</bdi>}
-          {s.title && <bdi className="mr-2 font-medium text-foreground">{s.title}</bdi>}
-          <span className="whitespace-nowrap">{when(s.at)}</span>
-        </p>
-        <div dir="ltr" className="ms-auto -me-3.5 max-[26rem]:-me-2.5 flex text-muted-foreground empty:hidden">
-          {s.url && !s.live && <Button variant="ghost" className="gap-1.5 max-[26rem]:px-2.5" onClick={() => togglePlay(s)}>{playing ? <PauseIcon /> : <PlayIcon />}{playing ? "Pause" : "Play"}</Button>}
-          {s.wav && <Button variant="ghost" className="gap-1.5 max-[26rem]:px-2.5" onClick={() => saveWav(s)}><DownloadIcon /><span><span className="max-[26rem]:sr-only">Save </span>WAV</span></Button>}
-        </div>
-      </header>
-      <p className="words" lang={s.lang ? htmlLang(s.lang) : undefined} dir={dir} onClick={tap} onKeyDown={keys(s)}>
-        {s.batches.map((b, i) => { const at = base; base += b.length; return <Batch key={i} words={b} prev={s.batches[i - 1]?.at(-1)} base={at} heard={!!s.url && !s.live} settle={!s.live ? "" : s.title ? "settle" : "settle settle-voice"} />; })}
-        {s.live && <>
-          {s.open.length > 0 && <>{gap(last, s.open[0])}<span className="open text-muted-foreground">{plain(s.open)}</span></>}
-          {s.tail.length > 0 && <>{gap(s.open.at(-1) || last, s.tail[0])}<span className="tail text-muted-foreground underline decoration-dotted decoration-1 underline-offset-[0.35em]">{plain(s.tail)}</span></>}
-          <span className="caret" aria-hidden="true" />
-        </>}
-        {!s.live && !hasWords(s) && <span lang="en" className="text-lg text-muted-foreground">No speech recognized.</span>}
-      </p>
-    </article>
+    <p className="words pt-3" lang={s.lang ? htmlLang(s.lang) : undefined} dir={dir} onClick={tap} onKeyDown={keys(s)}>
+      {s.batches.map((b, i) => { const at = base; base += b.length; return <Batch key={i} words={b} prev={s.batches[i - 1]?.at(-1)} base={at} heard={!!s.url && !s.live} settle={s.live ? "settle" : undefined} />; })}
+      {s.live && <>
+        {s.open.length > 0 && <>{gap(last, s.open[0])}<span className="open text-muted-foreground">{plain(s.open)}</span></>}
+        {s.tail.length > 0 && <>{gap(s.open.at(-1) || last, s.tail[0])}<span className="tail text-muted-foreground underline decoration-dotted decoration-1 underline-offset-[0.35em]">{plain(s.tail)}</span></>}
+        <span className="caret" aria-hidden="true" />
+      </>}
+      {!s.live && !hasWords(s) && <span lang="en" className="text-lg text-muted-foreground">No speech recognized.</span>}
+    </p>
   );
   function tap(ev: MouseEvent) {
     const w = (ev.target as Element).closest<HTMLElement>(".w");
     if (w && getSelection()?.isCollapsed !== false) hear(s, w);  // selecting text is not a tap
   }
-});
+}
 const hear = (s: Session, w: HTMLElement) => playFrom(s, wordsOf(s)[+w.dataset.i!].start);
 
-const Batch = memo(function Batch({ words, prev, base, heard, settle }: { words: Word[]; prev?: Word; base: number; heard: boolean; settle: string }) {
-  if (!heard) return <span className={settle || undefined}>{gap(prev, words[0]) + plain(words)}</span>;
+const Batch = memo(function Batch({ words, prev, base, heard, settle }: { words: Word[]; prev?: Word; base: number; heard: boolean; settle?: string }) {
+  if (!heard) return <span className={settle}>{gap(prev, words[0]) + plain(words)}</span>;
   return words.map((w, i) => {
     const space = gap(i ? words[i - 1] : prev, w), n = base + i;
     if (BREAK.test(w.text)) return space + w.text;

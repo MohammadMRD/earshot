@@ -1,13 +1,21 @@
 // Transcripts in IndexedDB, one record per session, so tabs never overwrite each other's work. Text only.
 import type { Word } from "./engine";
 
-export type Saved = { id: string; at: number; lang: string | null; title: string | null; words: Word[] };
-const LEGACY = "earshot.transcripts";  // until now: every session in one localStorage value
+export type Saved = {
+  id: string; at: number; lang: string | null; words: Word[];
+  title: string | null;    // the name the user gave
+  file: string | null;     // the name of the audio file; null for a recording
+  seconds: number | null;
+};
+const LEGACY = "earshot.transcripts";  // before the database: every session in one localStorage value
 
 const text = (v: unknown) => typeof v === "string" ? v : null;
 function clean(s: any, id: string): Saved | null {
   const words = Array.isArray(s?.words) ? s.words.filter((w: any) => typeof w?.text === "string") : [];
-  return words.length ? { id, at: +s.at || 0, lang: text(s.lang), title: text(s.title), words } : null;
+  if (!words.length) return null;
+  // before transcripts could be renamed, `title` was the name of the file
+  const named = "file" in s;
+  return { id, at: +s.at || 0, lang: text(s.lang), words, title: named ? text(s.title) : null, file: text(named ? s.file : s.title), seconds: +s.seconds || null };
 }
 function legacy(): Saved[] {
   try {
@@ -31,9 +39,15 @@ const open = () => opening ||= new Promise<IDBDatabase>((resolve, reject) => {
 }).catch(err => { opening = undefined; throw err; });
 
 async function run<T>(mode: IDBTransactionMode, work: (s: IDBObjectStore) => IDBRequest<T> | void): Promise<T> {
-  const on = db ?? await open();  // no wait once open: a save from pagehide must start at once
+  let tx: IDBTransaction;
+  // no wait once open: a save from pagehide must start at once
+  try { tx = (db ?? await open()).transaction("sessions", mode); }
+  catch {  // Safari can drop the connection while the page is in the background
+    db = opening = undefined;
+    tx = (await open()).transaction("sessions", mode);
+  }
   return new Promise((resolve, reject) => {
-    const tx = on.transaction("sessions", mode), req = work(tx.objectStore("sessions"));
+    const req = work(tx.objectStore("sessions"));
     tx.oncomplete = () => resolve(req?.result as T);
     tx.onabort = () => reject(tx.error);
     tx.commit?.();
@@ -48,6 +62,6 @@ export async function loadAll(): Promise<Saved[]> {
   try { return (await run("readonly", s => s.getAll())).map(s => clean(s, s.id)).filter(s => s !== null); }
   catch (err) { console.warn("transcripts:", err); return legacy(); }
 }
-export const load = (id: string) => run<Saved | undefined>("readonly", s => s.get(id));
+export const load = async (id: string) => clean(await run("readonly", s => s.get(id)), id) ?? undefined;
 export async function put(s: Saved) { await run("readwrite", o => { o.put(s); }); channel.postMessage([s.id]); }
 export async function remove(ids: string[]) { await run("readwrite", o => { for (const id of ids) o.delete(id); }); channel.postMessage(ids); }

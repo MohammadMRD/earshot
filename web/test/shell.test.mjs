@@ -20,7 +20,6 @@ test("the service worker lists every built file and hashes their contents", t =>
   const one = stampServiceWorker(dir);
   assert.equal(one.files.length, files - 1);
   assert.equal(sw(), built, "stamping again changes nothing");
-  assert.ok(one.files.some(f => /assets\/languages-.*\.js/.test(f)), "lazy views are listed");
   writeFileSync(dir + "/engine.js", readFileSync(dir + "/engine.js", "utf8") + "\n");
   const two = stampServiceWorker(dir);
   writeFileSync(dir + "/sw.js", sw() + "\n// changed\n");
@@ -174,7 +173,6 @@ test("Vary headers, other pages in scope, and a browser restart with the server 
   page.on("requestfailed", r => errors.push(r.url())); page.on("pageerror", e => errors.push(e.message));
   await page.goto(h.home + "?source=pwa");
   await status(page, "Ready for offline use");
-  await page.click("#open-packs"); await page.waitForSelector("#packs .pack"); await page.keyboard.press("Escape");  // lazy chunk
   await page.setInputFiles("#file", voice);
   await page.waitForSelector(".w");
   assert.match(await page.innerText(".words"), /hello.*world.*test.*speech.*today/is);

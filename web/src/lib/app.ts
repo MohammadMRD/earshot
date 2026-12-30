@@ -3,30 +3,36 @@ import { engine, loadEngine, mb, type EngineEvent, type LiveSession, type Pack, 
 import { pluck, setLevel } from "./meter";
 import * as store from "./store";
 
-const LANG = "earshot.lang";
+const LANG = "earshot.lang", LOOK = "earshot.look", OPEN = "earshot.open";
 
 // ---- state ----
 export type Install = { done: number; total: number; ctrl?: AbortController; error?: string; soft?: boolean };
 export type Session = {
-  id: string; at: number; lang: string | null; title: string | null;
+  id: string; at: number; lang: string | null; title: string | null; file: string | null; seconds: number | null;
   batches: Word[][];  // words as they were committed; a batch never changes, so its rendering is memoized
   open: Word[]; tail: Word[]; live: boolean;
   url?: string; wav?: Blob;  // in memory only
 };
 export type Mode = "idle" | "starting" | "live" | "stopping" | "file";
-export type Notice = { id: number; text: string; bad?: boolean; action?: string; run?: () => void };
+export type Look = "system" | "light" | "dark";
+export type Panel = "history" | "general" | "languages" | "about";
+export type Notice = { id: number; text: string; bad?: boolean; quiet?: boolean; action?: string; run?: () => void };
 export type Toast = { id: number; text: string; undo?: () => void };
 type State = {
   phase: "loading" | "ready" | "failed"; packs: Pack[]; shell: "pending" | "ready" | "failed"; suggested: string;
   installs: Record<string, Install>; choice: string; mode: Mode; done: boolean; startedAt: number; progress: number;
   sessions: Session[]; notice: Notice | null; toast: Toast | null; canInstall: boolean;
-  sheet: "packs" | "about" | null; playing: string | null;
+  sheet: Panel | null; look: Look;
+  open: string | null;      // the transcript on the page; null is the start screen
+  deleting: string[] | null;  // asked about right now
+  playing: string | null;
   run: number;        // counts recordings and files, so a press can tell which one it was meant for
   unsaved: string[];  // sessions the browser refused to store; kept trying
 };
 let state: State = {
   phase: "loading", packs: [], shell: "pending", suggested: "", installs: {}, choice: "auto", mode: "idle", done: false,
-  startedAt: 0, progress: 0, sessions: [], notice: null, toast: null, canInstall: false, sheet: null, playing: null, run: 0, unsaved: [],
+  startedAt: 0, progress: 0, sessions: [], notice: null, toast: null, canInstall: false, sheet: null,
+  look: "system", open: null, deleting: null, playing: null, run: 0, unsaved: [],
 };
 const listeners = new Set<() => void>();
 const set = (patch: Partial<State>) => { state = { ...state, ...patch }; for (const l of listeners) l(); };
@@ -37,23 +43,34 @@ export const useApp = <T,>(pick: (s: State) => T) => useSyncExternalStore(subscr
 export const hasPack = (s: State) => s.packs.some(p => p.installed);
 export const wordsOf = (s: Session) => s.batches.flat();
 export const hasWords = (s: Session) => s.batches.length > 0;
+export const openSession = (s: State) => s.sessions.find(x => x.id === s.open);
+/** What a transcript is called when it has no name of its own. */
+export const autoName = (s: Session) => s.file || "Recording";
+export const nameOf = (s: Session) => s.title || autoName(s);
 
 const read = (k: string) => { try { return localStorage.getItem(k); } catch { return null; } };
 const write = (k: string, v: string) => { try { localStorage.setItem(k, v); } catch {} };
+const readLook = () => { const l = read(LOOK); return l === "light" || l === "dark" ? l : "system"; };
+/** theme.js, which runs before the first paint, does the painting. */
+export function setLook(look: Look) { write(LOOK, look); (window as any).applyLook(look); set({ look }); }
+addEventListener("storage", ev => { if (ev.key === LOOK) set({ look: readLook() }); });
 
 // ---- messages ----
 const ERRORS: Record<string, string> = {
   offline: "No connection. Connect to the internet for this one download, then try again.",
+  unreachable: "huggingface.co, where the languages come from, cannot be reached. Try again later or on another network.",
   quota: "Not enough storage on this device. Free some space or remove another language, then try again.",
   integrity: "The download arrived damaged, so it was discarded. Try again.",
   http: "The download server did not answer properly. Try again in a few minutes.",
   aborted: "Download cancelled.",
   "mic-denied": "Microphone access is blocked. Allow it for this site in your browser settings, then press Record.",
   "mic-missing": "No microphone found. Connect one, then press Record.",
+  "mic-busy": "The microphone could not be opened. Close other apps that use it, then press Record.",
+  hidden: "Keep Earshot in view while it records, then press Record again.",
   decode: "This file could not be read as audio. Try another format, such as MP3, M4A or WAV.",
   "no-pack": "No downloaded language fits. Open Languages and download one.",
 };
-const explain = (err: any) => ERRORS[err?.code] || `Something went wrong: ${err?.message || err}`;
+const explain = (err: any) => ERRORS[err?.code === "offline" && navigator.onLine ? "unreachable" : err?.code] || `Something went wrong: ${err?.message || err}`;
 let nextId = 1;
 const notice = (text: string, more: Omit<Notice, "id" | "text"> = {}) => set({ notice: { id: nextId++, text, ...more } });
 const fail = (err: unknown) => notice(explain(err), { bad: true });
@@ -69,10 +86,10 @@ function toast(text: string, undo?: () => void, gone?: () => void) {
 export function dismissToast() { toastGone?.(); toastGone = undefined; set({ toast: null }); }
 
 let opener: Element | null = null;
-export function openSheet(sheet: State["sheet"]) { if (sheet) opener = document.activeElement; set({ sheet }); }
+export function openSheet(sheet: State["sheet"]) { if (!state.sheet) opener = document.activeElement; set({ sheet }); }
 /** Back to what opened the sheet. Safari does not focus a clicked button, and a notice is gone by now. */
-export function focusOpener(sheet: "packs" | "about") {
-  const to = opener instanceof HTMLElement && opener.isConnected && opener !== document.body ? opener : document.getElementById(`open-${sheet}`);
+export function focusOpener() {
+  const to = opener instanceof HTMLElement && opener.isConnected && opener !== document.body ? opener : document.getElementById("main");
   to?.focus({ preventScroll: true });
 }
 
@@ -113,7 +130,7 @@ export async function installPack(file: string) {
     const { [file]: _, ...installs } = state.installs;
     set({ packs, installs });
     if (first) pluck();
-    toast(state.shell === "ready" ? `${pack.name} is ready for offline use.` : `${pack.name} is downloaded.`);
+    else if (!state.sheet) toast(`Downloaded: ${pack.name}`);
     engine.requestPersistence().catch(() => false);
     engine.init().catch(fail);
   } catch (err) {
@@ -158,14 +175,19 @@ export async function flush() {
   await Promise.all(ids.map(async id => {
     const s = get(id);
     try {
-      if (s && hasWords(s)) await store.put({ id, at: s.at, lang: s.lang, title: s.title, words: wordsOf(s).map(({ text, start, join }) => ({ text, start, join })) });
+      const words = s ? [...wordsOf(s), ...s.open, ...s.tail] : [];  // a page that closes while recording keeps the guess too
+      if (words.length) await store.put({ id, at: s.at, lang: s.lang, title: s.title, file: s.file, seconds: s.seconds, words: words.map(({ text, start, join }) => ({ text, start, join })) });
       else await store.remove([id]);
     } catch (err) { console.warn("save:", err); failed.add(id); }
   }));
   const unsaved = [...state.unsaved.filter(id => !ids.includes(id)), ...failed].filter(id => { const s = get(id); return s && hasWords(s); });
   if (unsaved.length || state.unsaved.length) set({ unsaved });
 }
-addEventListener("pagehide", () => { if (dirty.size) flush(); });
+addEventListener("pagehide", () => {
+  const live = state.sessions.find(s => s.live);
+  if (live) dirty.add(live.id);
+  if (dirty.size) flush();
+});
 
 const audio = new Map<string, Partial<Session>>();  // recordings of sessions another tab cleared, in case it undoes that
 async function syncSession(id: string) {
@@ -173,7 +195,7 @@ async function syncSession(id: string) {
   if (saved === null || mine?.live || dirty.has(id)) return;  // this tab has the newer version
   if (!saved) {
     if (mine?.url) { audio.set(id, { url: mine.url, wav: mine.wav }); if (state.playing === id) player.pause(); }
-    return set({ sessions: state.sessions.filter(s => s.id !== id) });
+    return set({ sessions: state.sessions.filter(s => s.id !== id), open: state.open === id ? null : state.open });
   }
   const s = { ...restore(saved), ...(mine ? { url: mine.url, wav: mine.wav } : audio.get(id)) };
   set({ sessions: sorted([...state.sessions.filter(s => s.id !== id), s]) });
@@ -187,7 +209,21 @@ function split(words: Word[], size = 200) {
 export const BREAK = /^\n+$/;
 export const gap = (prev: Word | undefined, w: Word) => !prev || w.join || BREAK.test(w.text) || BREAK.test(prev.text) ? "" : " ";
 export const plain = (words: Word[]) => words.map((w, i) => gap(words[i - 1], w) + w.text).join("");
-const allText = () => state.sessions.filter(hasWords).map(s => plain(wordsOf(s))).join("\n\n");
+const textOf = (s: Session) => plain(wordsOf(s));
+
+/** Shows a transcript, or the start screen. Not while something runs: that is what the page shows then. */
+export function show(id: string | null) {
+  if (state.mode !== "idle") return;
+  if (state.open !== id) player.pause();
+  set({ open: id });
+}
+/** A tab that reloads, also because the system discarded it, comes back to its transcript. */
+subscribe(() => { try { if (state.phase === "ready" && state.open !== sessionStorage.getItem(OPEN)) { if (state.open) sessionStorage.setItem(OPEN, state.open); else sessionStorage.removeItem(OPEN); } } catch {} });
+export function rename(id: string, name: string) {
+  const title = name.trim();
+  patch(id, s => ({ title: title === autoName(s) ? null : title || null }));
+  saveSoon(id);
+}
 
 const patch = (id: string, f: (s: Session) => Partial<Session>) =>
   set({ sessions: state.sessions.map(s => s.id === id ? { ...s, ...f(s) } : s) });
@@ -197,6 +233,10 @@ let lastLevel = 0;
 function onEvent(id: string, e: EngineEvent) {
   const clear = { open: [], tail: [] };
   switch (e.type) {
+    case "quiet":
+      if (e.on) notice("No sound for 10 seconds. Check that the microphone is not muted.", { bad: true, quiet: true });
+      else if (state.notice?.quiet) dismissNotice();
+      return;
     case "level": lastLevel = performance.now(); return setLevel(Math.min(1, Math.max(0, e.rms || 0)));
     case "progress": return set({ progress: e.done });
     case "error":
@@ -206,7 +246,7 @@ function onEvent(id: string, e: EngineEvent) {
     case "missing-pack": {
       const p = state.packs.find(p => p.file === e.file);
       return notice(`This sounds like ${engine.langName(e.lang)}, which is not downloaded yet.`,
-        p && { action: `Download ${mb(p.bytes)}`, run: () => { openSheet("packs"); installPack(e.file); } });
+        p && { action: `Download ${mb(p.bytes)}`, run: () => { openSheet("languages"); installPack(e.file); } });
     }
     case "lang": return patch(id, () => ({ lang: e.lang }));
     case "partial": return patch(id, () => ({ open: e.open || [], tail: e.tail || [] }));
@@ -215,11 +255,13 @@ function onEvent(id: string, e: EngineEvent) {
     case "reset": patch(id, () => ({ batches: [], ...clear })); return saveSoon(id);
   }
 }
+let before: string | null = null;  // shown before the current recording or file
 function begin(more: Partial<Session> = {}) {
   player.pause();
   const { lang } = engineChoice();
-  const s: Session = { id: crypto.randomUUID(), at: Date.now(), lang: lang === "auto" ? null : lang, title: null, batches: [], open: [], tail: [], live: true, ...more };
-  set({ sessions: [...state.sessions, s], notice: null, run: state.run + 1 });
+  const s: Session = { id: crypto.randomUUID(), at: Date.now(), lang: lang === "auto" ? null : lang, title: null, file: null, seconds: null, batches: [], open: [], tail: [], live: true, ...more };
+  before = state.open;
+  set({ sessions: [...state.sessions, s], open: s.id, notice: null, run: state.run + 1 });
   return s.id;
 }
 let doneTimer: ReturnType<typeof setTimeout> | undefined;
@@ -232,7 +274,7 @@ function finish(id: string, more: Partial<Session> = {}) {
 function drop(id: string) {
   const s = get(id);
   if (s?.url) URL.revokeObjectURL(s.url);
-  set({ sessions: state.sessions.filter(s => s.id !== id), mode: "idle" });
+  set({ sessions: state.sessions.filter(s => s.id !== id), mode: "idle", open: get(before!) ? before : null });
   dirty.add(id); flush();
 }
 
@@ -257,13 +299,13 @@ async function stop() {
   set({ mode: "stopping" });
   let more: Partial<Session> = {};
   try {
-    const { wav } = await session!.stop();
-    more = { wav, url: URL.createObjectURL(wav) };
+    const { wav, seconds } = await session!.stop();
+    more = { wav, seconds, url: URL.createObjectURL(wav) };
   } catch (err) { fail(err); }
   session = null; setLevel(0); wake?.release().catch(() => {}); wake = null;
   finish(id, more);
 }
-addEventListener("beforeunload", ev => { if (state.mode === "live" || state.mode === "stopping" || state.unsaved.length) ev.preventDefault(); });
+addEventListener("beforeunload", ev => { if (state.mode !== "idle" || state.unsaved.length) ev.preventDefault(); });
 
 // ---- files ----
 export async function openFile(f: File | undefined) {
@@ -273,14 +315,13 @@ export async function openFile(f: File | undefined) {
   if (!hasPack(state)) return notice("Download a language first, then open the file.");
   const ctrl = fileCtrl = new AbortController();
   set({ mode: "file", progress: 0, done: false });
-  const id = begin({ title: f.name, url: URL.createObjectURL(f) });
+  const id = begin({ file: f.name, url: URL.createObjectURL(f) });
   try {
-    const r = await engine.transcribeFile(f, { ...engineChoice(), signal: ctrl.signal, onEvent: e => onEvent(id, e) });
-    toast("Transcription finished.");
-    finish(id, r?.lang ? { lang: r.lang } : {});
+    const { lang, seconds } = await engine.transcribeFile(f, { ...engineChoice(), signal: ctrl.signal, onEvent: e => onEvent(id, e) });
+    finish(id, { lang, seconds });
   } catch (err) {
     const kept = hasWords(get(id));
-    if (ctrl.signal.aborted) toast(kept ? "Stopped. The text so far is kept." : "Transcription cancelled."); else fail(err);
+    if (!ctrl.signal.aborted) fail(err); else if (kept) toast("Stopped. The text so far is kept.");
     if (kept) finish(id); else drop(id);
   }
 }
@@ -291,7 +332,7 @@ const playingSession = () => state.sessions.find(s => s.url && s.url === player.
 export function playFrom(s: Session, t: number | null = null) {
   const go = () => { if (t !== null) player.currentTime = t; player.play().catch(cannotPlay); };
   if (player.src === s.url) return go();
-  player.src = s.url!;
+  player.src = s.url!; player.load();  // Safari allows the later play() only if the press itself touched the player
   if (t === null) go(); else player.addEventListener("loadedmetadata", go, { once: true });
 }
 const cannotPlay = (err?: any) => { if (err?.name !== "AbortError" && playingSession()) notice("This file can be transcribed but not played in this browser."); };
@@ -308,33 +349,60 @@ player.ontimeupdate = () => {
   document.querySelector(`[data-session="${s.id}"] .w[data-i="${i}"]`)?.setAttribute("data-now", "");
 };
 
+// ---- dates and lengths ----
+// In the language of the interface, with the 12 or 24 hours of the device.
+const { hourCycle } = new Intl.DateTimeFormat(undefined, { hour: "numeric" }).resolvedOptions();
+const format = (at: number, o: Intl.DateTimeFormatOptions) => new Date(at).toLocaleString("en", o);
+const time = (at: number) => format(at, { hour: "numeric", minute: "2-digit", hourCycle });
+const daysAgo = (at: number) => Math.round((new Date().setHours(0, 0, 0, 0) - new Date(at).setHours(0, 0, 0, 0)) / 864e5);
+/** The group in the list: Today, Yesterday, the days of this week, then months. */
+export function dayName(at: number) {
+  const ago = daysAgo(at);
+  return ago <= 0 ? "Today" : ago === 1 ? "Yesterday" : ago < 7 ? format(at, { weekday: "long" }) : format(at, { month: "long", year: "numeric" });
+}
+export const when = (at: number) => `${daysAgo(at) < 2 ? dayName(at) : format(at, { month: "short", day: "numeric", year: "numeric" })}, ${time(at)}`;
+/** Beside its row: the time within a week, the date after that, as the group no longer tells the day. */
+export const rowTime = (at: number) => daysAgo(at) < 7 ? time(at) : format(at, { month: "short", day: "numeric" });
+/** In words, so that nobody takes it for a time of day. */
+export function length(seconds: number) {
+  const t = Math.round(seconds), h = Math.floor(t / 3600), m = Math.floor(t % 3600 / 60);
+  return h ? `${h} h${m ? ` ${m} min` : ""}` : m ? `${m} min` : `${Math.max(1, t)} s`;
+}
+
 // ---- text actions ----
 const stamp = (at: number) => { const d = new Date(at), p = (n: number) => String(n).padStart(2, "0"); return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}-${p(d.getHours())}${p(d.getMinutes())}`; };
+const fileName = (s: Session) => (s.title || s.file?.replace(/\.[^.]*$/, "") || `earshot-${stamp(s.at)}`).replace(/[\\/:*?"<>|\p{Cc}]/gu, "-").slice(0, 100);
 function download(blob: Blob, name: string) {
   const a = document.createElement("a");
   a.href = URL.createObjectURL(blob); a.download = name; a.click();
   setTimeout(() => URL.revokeObjectURL(a.href), 60000);
 }
-export const saveWav = (s: Session) => download(s.wav!, `earshot-${stamp(s.at)}.wav`);
-export const saveText = () => download(new Blob([allText() + "\n"], { type: "text/plain;charset=utf-8" }), `earshot-${stamp(Date.now())}.txt`);
-export async function copyText() {
-  try { await navigator.clipboard.writeText(allText()); return true; }
+const downloadText = (text: string, name: string) => download(new Blob([text + "\n"], { type: "text/plain;charset=utf-8" }), `${name}.txt`);
+export const saveWav = (s: Session) => download(s.wav!, `${fileName(s)}.wav`);
+export const saveText = (s: Session) => downloadText(textOf(s), fileName(s));
+export const saveAll = () => downloadText(state.sessions.filter(hasWords).map(s => `${nameOf(s)}\n${when(s.at)}\n\n${textOf(s)}`).join("\n\n\n"), `earshot-${stamp(Date.now())}`);
+export async function copyText(s: Session) {
+  try { await navigator.clipboard.writeText(textOf(s)); return true; }
   catch { notice("The browser blocked copying. Select the text and copy it by hand.", { bad: true }); return false; }
 }
-export const shareText = () => navigator.share({ text: allText() }).catch(err => { if (err.name !== "AbortError") fail(err); });
-export function clearAll() {
-  const old = state.sessions;
-  player.pause(); set({ sessions: [] });
-  for (const s of old) dirty.add(s.id);
-  flush();
-  toast("Transcript cleared.",
-    () => { set({ sessions: sorted([...old, ...state.sessions]) }); for (const s of old) dirty.add(s.id); flush(); },
+export const shareText = (s: Session) => navigator.share({ text: textOf(s) }).catch(err => { if (err.name !== "AbortError") fail(err); });
+
+export const askDelete = (deleting: string[] | null) => set({ deleting });
+export function confirmDelete() {
+  const old = state.sessions.filter(s => state.deleting!.includes(s.id) && !s.live), wasOpen = state.open;
+  const gone = (id: string | null) => old.some(s => s.id === id), touch = () => { for (const s of old) dirty.add(s.id); flush(); };
+  if (gone(state.playing)) player.pause();
+  set({ sessions: state.sessions.filter(s => !old.includes(s)), open: gone(state.open) ? null : state.open, deleting: null });
+  touch();
+  if (old.length) toast(old.length === 1 ? "Transcript deleted." : `${old.length} transcripts deleted.`,
+    () => { set({ sessions: sorted([...old, ...state.sessions]), ...(gone(wasOpen) && !state.open && { open: wasOpen }) }); touch(); },
     () => { for (const s of old) if (s.url) URL.revokeObjectURL(s.url); });
 }
 
 // ---- start ----
 export async function start() {
-  set({ sessions: sorted((await store.loadAll()).map(restore)) });
+  set({ look: readLook(), sessions: sorted((await store.loadAll()).map(restore)) });
+  try { const id = sessionStorage.getItem(OPEN); if (id && get(id)) set({ open: id }); } catch {}
   store.onRemote(ids => { for (const id of ids) syncSession(id); });
   try {
     await loadEngine();
