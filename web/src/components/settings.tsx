@@ -13,7 +13,7 @@ export function Settings({ page: value }: { page: Panel }) {
     <Tabs value={value} onValueChange={v => openSheet(v as Panel)} className="flex min-h-0 flex-1 flex-col">
       <TabsList aria-label="Settings" className="mx-5 mt-3">
         <TabsTrigger value="general">General</TabsTrigger>
-        <TabsTrigger value="languages">Languages</TabsTrigger>
+        <TabsTrigger value="languages" disabled={useApp(s => s.phase !== "ready")}>Languages</TabsTrigger>
         <TabsTrigger value="about">About</TabsTrigger>
       </TabsList>
       <TabsContent value="general" className={page}><General /></TabsContent>
@@ -48,8 +48,8 @@ const Setting = ({ title, action, children }: { title: string; action?: ReactNod
 
 function Storage() {
   const [info, setInfo] = useState<{ usage: number; quota: number; persisted: boolean } | null>(null), [declined, decline] = useState(false);
-  const load = () => engine.storageInfo().then(setInfo, () => {});
-  useEffect(() => { load(); }, []);
+  const ready = useApp(s => s.phase === "ready"), load = () => engine.storageInfo().then(setInfo, () => {});
+  useEffect(() => { if (ready) load(); }, [ready]);
   if (!info) return null;
   return (
     <Setting title="Storage" action={!info.persisted && !declined && !needsIOSHint &&

@@ -33,6 +33,9 @@ export async function loadEngine() {
   engine = await import(/* @vite-ignore */ new URL("engine.js", document.baseURI).href);
 }
 
+/** Transcripts are shown with their language also when the engine could not be loaded. */
+export const langName = (code: string) => engine ? engine.langName(code) : new Intl.DisplayNames("en", { type: "language" }).of(htmlLang(code))!;
+
 // ---- language tags ----
 const TAGS: Record<string, string> = { "ku-Sorani": "ckb", "ku-Kurmanji": "kmr", "no-Bokmål": "nb", "no-Nynorsk": "nn", sr_latn: "sr-Latn", "uz-Latin-Russian": "uz-Latn" };
 export function htmlLang(code: string) {

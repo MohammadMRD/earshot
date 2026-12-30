@@ -1,5 +1,5 @@
 import { useSyncExternalStore } from "react";
-import { engine, loadEngine, mb, type EngineEvent, type LiveSession, type Pack, type Word } from "./engine";
+import { engine, langName, loadEngine, mb, type EngineEvent, type LiveSession, type Pack, type Word } from "./engine";
 import { pluck, setLevel } from "./meter";
 import * as store from "./store";
 
@@ -27,12 +27,13 @@ type State = {
   deleting: string[] | null;  // asked about right now
   playing: string | null;
   run: number;        // counts recordings and files, so a press can tell which one it was meant for
+  elsewhere: string[];  // sessions another tab is still recording
   unsaved: string[];  // sessions the browser refused to store; kept trying
 };
 let state: State = {
   phase: "loading", packs: [], shell: "pending", suggested: "", installs: {}, choice: "auto", mode: "idle", done: false,
   startedAt: 0, progress: 0, sessions: [], notice: null, toast: null, canInstall: false, sheet: null,
-  look: "system", open: null, deleting: null, playing: null, run: 0, unsaved: [],
+  look: "system", open: null, deleting: null, playing: null, run: 0, elsewhere: [], unsaved: [],
 };
 const listeners = new Set<() => void>();
 const set = (patch: Partial<State>) => { state = { ...state, ...patch }; for (const l of listeners) l(); };
@@ -43,6 +44,7 @@ export const useApp = <T,>(pick: (s: State) => T) => useSyncExternalStore(subscr
 export const hasPack = (s: State) => s.packs.some(p => p.installed);
 export const wordsOf = (s: Session) => s.batches.flat();
 export const hasWords = (s: Session) => s.batches.length > 0;
+export const isLive = (s: Session) => (x: State) => s.live || x.elsewhere.includes(s.id);
 export const openSession = (s: State) => s.sessions.find(x => x.id === s.open);
 /** What a transcript is called when it has no name of its own. */
 export const autoName = (s: Session) => s.file || "Recording";
@@ -51,9 +53,17 @@ export const nameOf = (s: Session) => s.title || autoName(s);
 const read = (k: string) => { try { return localStorage.getItem(k); } catch { return null; } };
 const write = (k: string, v: string) => { try { localStorage.setItem(k, v); } catch {} };
 const readLook = () => { const l = read(LOOK); return l === "light" || l === "dark" ? l : "system"; };
-/** theme.js, which runs before the first paint, does the painting. */
-export function setLook(look: Look) { write(LOOK, look); (window as any).applyLook(look); set({ look }); }
-addEventListener("storage", ev => { if (ev.key === LOOK) set({ look: readLook() }); });
+const night = matchMedia("(prefers-color-scheme: dark)");
+function paint(look: Look) {
+  const dark = look === "dark" || (look === "system" && night.matches);
+  document.documentElement.classList.toggle("dark", dark);
+  document.querySelector<HTMLMetaElement>("meta[name=theme-color]")!.content = dark ? "#071614" : "#eff4f2";
+  set({ look });
+}
+export function setLook(look: Look) { write(LOOK, look); paint(look); }
+night.addEventListener("change", () => paint(state.look));
+addEventListener("storage", ev => { if (ev.key === LOOK) paint(readLook()); });
+paint(readLook());
 
 // ---- messages ----
 const ERRORS: Record<string, string> = {
@@ -140,8 +150,10 @@ export async function installPack(file: string) {
   }
 }
 export async function removePack(file: string) {
-  try { await engine.removePack(file); } catch (err) { patchInstall(file, { done: 0, total: 1, error: explain(err) }); }
+  let error = "";
+  try { await engine.removePack(file); } catch (err) { error = explain(err); }
   await refreshPacks();
+  if (error) patchInstall(file, { done: 0, total: 1, error });  // after the refresh, which clears the messages of packs that are here
   if (state.unsaved.length) flush();  // there is room again
 }
 /** This tab or another one installed or removed a pack. */
@@ -164,41 +176,78 @@ function engineChoice() {
 const restore = (s: store.Saved): Session => ({ ...s, batches: split(s.words), open: [], tail: [], live: false });
 const sorted = (list: Session[]) => list.sort((a, b) => a.at - b.at || (a.id < b.id ? -1 : 1));
 
-const dirty = new Set<string>();  // sessions that differ from their stored record
+// Locks that other tabs can see. The browser lets go of them when this tab closes or crashes.
+const LIVE = "earshot.live:", UNDO = "earshot.undo:";  // a session this tab still has to store; one it can bring back
+const hold = (name: string) => new Promise<() => void>((got, failed) => navigator.locks.request(name, { mode: "shared", ifAvailable: true },
+  lock => lock ? new Promise<void>(got) : got(() => {})).catch(failed));
+const whenFree = (name: string) => navigator.locks.request(name, () => {});
+const held = new Map<string, Promise<() => void>>();  // from the start of a recording until its text is stored
+const letGo = (id: string) => { held.get(id)?.then(free => free()); held.delete(id); };
+async function recordedElsewhere() {
+  const { held: locks = [] } = await navigator.locks.query();
+  return locks.filter(l => l.name!.startsWith(LIVE)).map(l => l.name!.slice(LIVE.length)).filter(id => !held.has(id));
+}
+async function watchOthers() {
+  for (const id of await recordedElsewhere()) if (!state.elsewhere.includes(id)) {
+    set({ elsewhere: [...state.elsewhere, id] });
+    whenFree(LIVE + id).then(() => { set({ elsewhere: state.elsewhere.filter(x => x !== id) }); syncSession(id); });
+  }
+}
+
+const toSave = (s: Session, words: Word[]): store.Saved =>
+  ({ id: s.id, at: s.at, lang: s.lang, title: s.title, file: s.file, seconds: s.seconds, words: words.map(({ text, start, join }) => ({ text, start, join })) });
+const dirty = new Set<string>();  // sessions of this tab whose text differs from the stored record
 let saveTimer: ReturnType<typeof setTimeout> | undefined;
-const saveSoon = (id: string) => { dirty.add(id); saveTimer ||= setTimeout(flush, 500); };
+const saveSoon = (id: string) => { dirty.add(id); saveTimer ||= setTimeout(() => flush(), 500); };
 /** Writes each changed session on its own, so one that does not fit cannot hold back the others. */
-export async function flush() {
+export async function flush(closing = false) {
   clearTimeout(saveTimer); saveTimer = undefined;
-  const ids = [...dirty, ...state.unsaved.filter(id => !dirty.has(id))], failed = new Set<string>();
+  const ids = [...new Set([...dirty, ...state.unsaved, ...(closing ? held.keys() : [])])], failed = new Set<string>();
   dirty.clear();
   await Promise.all(ids.map(async id => {
-    const s = get(id);
+    const s = get(id), words = s ? [...wordsOf(s), ...s.open, ...s.tail] : [];  // a page that closes while recording keeps the guess too
     try {
-      const words = s ? [...wordsOf(s), ...s.open, ...s.tail] : [];  // a page that closes while recording keeps the guess too
-      if (words.length) await store.put({ id, at: s.at, lang: s.lang, title: s.title, file: s.file, seconds: s.seconds, words: words.map(({ text, start, join }) => ({ text, start, join })) });
-      else await store.remove([id]);
-    } catch (err) { console.warn("save:", err); failed.add(id); }
+      if (words.length) await store.save(toSave(s, words), closing); else await store.remove([id]);
+    } catch (err) {
+      console.warn("save:", err);
+      if (words.length) failed.add(id); else notDeleted([id]);
+    }
+    if (!failed.has(id) && !dirty.has(id) && !get(id)?.live) letGo(id);
   }));
   const unsaved = [...state.unsaved.filter(id => !ids.includes(id)), ...failed].filter(id => { const s = get(id); return s && hasWords(s); });
   if (unsaved.length || state.unsaved.length) set({ unsaved });
 }
-addEventListener("pagehide", () => {
-  const live = state.sessions.find(s => s.live);
-  if (live) dirty.add(live.id);
-  if (dirty.size) flush();
-});
+addEventListener("pagehide", () => { flush(true); });
+/** Says so, and shows what is still there. */
+function notDeleted(ids: string[]) {
+  notice(ids.length === 1 ? "The transcript could not be deleted. Try again." : "The transcripts could not be deleted. Try again.", { bad: true });
+  for (const id of ids) syncSession(id);
+}
 
-const audio = new Map<string, Partial<Session>>();  // recordings of sessions another tab cleared, in case it undoes that
+const audio = new Map<string, Partial<Session>>();  // recordings of sessions another tab deleted, for as long as it can undo that
+/** Another tab changed this session, or a change of this tab failed. */
 async function syncSession(id: string) {
-  const saved = await store.load(id).catch(() => null), mine = get(id);
-  if (saved === null || mine?.live || dirty.has(id)) return;  // this tab has the newer version
+  watchOthers();
+  let saved: store.Saved | null;
+  try { saved = await store.load(id); } catch { return; }
+  const mine = get(id);
+  // the text is newer here, or was never stored; the name may still come from another tab
+  if (mine && (held.has(id) || state.unsaved.includes(id) || !hasWords(mine))) return saved && patch(id, () => ({ title: saved.title }));
   if (!saved) {
-    if (mine?.url) { audio.set(id, { url: mine.url, wav: mine.wav }); if (state.playing === id) player.pause(); }
+    if (mine?.url) {
+      if (state.playing === id) player.pause();
+      audio.set(id, { url: mine.url, wav: mine.wav });
+      whenFree(UNDO + id).then(async () => {
+        await syncSession(id);  // takes the recording back if the deletion was undone
+        const url = audio.get(id)?.url;
+        if (url) { URL.revokeObjectURL(url); audio.delete(id); }
+      });
+    }
     return set({ sessions: state.sessions.filter(s => s.id !== id), open: state.open === id ? null : state.open });
   }
-  const s = { ...restore(saved), ...(mine ? { url: mine.url, wav: mine.wav } : audio.get(id)) };
-  set({ sessions: sorted([...state.sessions.filter(s => s.id !== id), s]) });
+  const { url, wav } = mine ?? audio.get(id) ?? {};
+  audio.delete(id);
+  set({ sessions: sorted([...state.sessions.filter(s => s.id !== id), { ...restore(saved), url, wav }]) });
 }
 
 function split(words: Word[], size = 200) {
@@ -219,10 +268,16 @@ export function show(id: string | null) {
 }
 /** A tab that reloads, also because the system discarded it, comes back to its transcript. */
 subscribe(() => { try { if (state.phase === "ready" && state.open !== sessionStorage.getItem(OPEN)) { if (state.open) sessionStorage.setItem(OPEN, state.open); else sessionStorage.removeItem(OPEN); } } catch {} });
-export function rename(id: string, name: string) {
-  const title = name.trim();
-  patch(id, s => ({ title: title === autoName(s) ? null : title || null }));
-  saveSoon(id);
+export async function rename(id: string, name: string) {
+  const s = get(id), typed = name.trim(), title = !typed || typed === autoName(s) ? null : typed;
+  if (title === s.title) return;
+  patch(id, () => ({ title }));
+  try { await store.rename(id, title); }
+  catch (err) {
+    console.warn("rename:", err);
+    patch(id, () => ({ title: s.title }));
+    notice("The new name could not be stored. Try again.", { bad: true });
+  }
 }
 
 const patch = (id: string, f: (s: Session) => Partial<Session>) =>
@@ -245,7 +300,7 @@ function onEvent(id: string, e: EngineEvent) {
       return notice(e.message, { bad: true });
     case "missing-pack": {
       const p = state.packs.find(p => p.file === e.file);
-      return notice(`This sounds like ${engine.langName(e.lang)}, which is not downloaded yet.`,
+      return notice(`This sounds like ${langName(e.lang)}, which is not downloaded yet.`,
         p && { action: `Download ${mb(p.bytes)}`, run: () => { openSheet("languages"); installPack(e.file); } });
     }
     case "lang": return patch(id, () => ({ lang: e.lang }));
@@ -261,6 +316,7 @@ function begin(more: Partial<Session> = {}) {
   const { lang } = engineChoice();
   const s: Session = { id: crypto.randomUUID(), at: Date.now(), lang: lang === "auto" ? null : lang, title: null, file: null, seconds: null, batches: [], open: [], tail: [], live: true, ...more };
   before = state.open;
+  held.set(s.id, hold(LIVE + s.id));
   set({ sessions: [...state.sessions, s], open: s.id, notice: null, run: state.run + 1 });
   return s.id;
 }
@@ -388,22 +444,45 @@ export async function copyText(s: Session) {
 export const shareText = (s: Session) => navigator.share({ text: textOf(s) }).catch(err => { if (err.name !== "AbortError") fail(err); });
 
 export const askDelete = (deleting: string[] | null) => set({ deleting });
-export function confirmDelete() {
-  const old = state.sessions.filter(s => state.deleting!.includes(s.id) && !s.live), wasOpen = state.open;
-  const gone = (id: string | null) => old.some(s => s.id === id), touch = () => { for (const s of old) dirty.add(s.id); flush(); };
-  if (gone(state.playing)) player.pause();
-  set({ sessions: state.sessions.filter(s => !old.includes(s)), open: gone(state.open) ? null : state.open, deleting: null });
-  touch();
-  if (old.length) toast(old.length === 1 ? "Transcript deleted." : `${old.length} transcripts deleted.`,
-    () => { set({ sessions: sorted([...old, ...state.sessions]), ...(gone(wasOpen) && !state.open && { open: wasOpen }) }); touch(); },
-    () => { for (const s of old) if (s.url) URL.revokeObjectURL(s.url); });
+let deleting = false;
+export async function confirmDelete() {
+  if (deleting) return;
+  deleting = true;
+  const asked = state.deleting!, wasOpen = state.open;
+  let undoable: (() => void)[] = [];
+  const over = () => { for (const free of undoable) free(); };
+  try {
+    const running = await recordedElsewhere();
+    const old = state.sessions.filter(s => asked.includes(s.id) && !s.live && !running.includes(s.id)), ids = old.map(s => s.id);
+    undoable = await Promise.all(ids.map(id => hold(UNDO + id)));
+    await store.remove(ids);
+    if (ids.includes(state.playing!)) player.pause();
+    for (const id of ids) { dirty.delete(id); letGo(id); }
+    set({ sessions: state.sessions.filter(s => !ids.includes(s.id)), open: ids.includes(state.open!) ? null : state.open, unsaved: state.unsaved.filter(id => !ids.includes(id)) });
+    if (!old.length) return notice("This transcript is still being recorded in another tab.");
+    toast(old.length === 1 ? "Transcript deleted." : `${old.length} transcripts deleted.`, async () => {
+      set({ sessions: sorted([...old.filter(s => !get(s.id)), ...state.sessions]), ...(ids.includes(wasOpen!) && !state.open && { open: wasOpen }) });
+      const texts = old.filter(hasWords);
+      try { await store.restore(texts.map(s => toSave(s, wordsOf(s)))); for (const s of texts) syncSession(s.id); }
+      catch (err) { console.warn("undo:", err); set({ unsaved: [...new Set([...state.unsaved, ...texts.map(s => s.id)])] }); }
+      over();
+    }, () => { over(); for (const s of old) if (s.url) URL.revokeObjectURL(s.url); });
+  } catch (err) {
+    console.warn("delete:", err); over(); notDeleted(asked);
+  } finally { deleting = false; set({ deleting: null }); }
 }
 
 // ---- start ----
 export async function start() {
-  set({ look: readLook(), sessions: sorted((await store.loadAll()).map(restore)) });
+  const saved = await store.loadAll().catch(err => {
+    console.warn("transcripts:", err);
+    notice("The transcripts on this device could not be read. Reload the page to try again.", { bad: true });
+    return store.legacy();
+  });
+  set({ sessions: sorted(saved.map(restore)) });
   try { const id = sessionStorage.getItem(OPEN); if (id && get(id)) set({ open: id }); } catch {}
   store.onRemote(ids => { for (const id of ids) syncSession(id); });
+  watchOthers();
   try {
     await loadEngine();
     // Until this settles the page may still reload for the service worker, so nothing can be started before.
@@ -414,6 +493,10 @@ export async function start() {
     new BroadcastChannel("tinyasr-packs").onmessage = ev => { if (ev.data?.type === "packs") refreshPacks(); };
     document.addEventListener("visibilitychange", () => { if (!document.hidden) { refreshPacks(); if (state.unsaved.length) flush(); } });
     set({ phase: "ready" });
-  } catch (err) { set({ phase: "failed" }); return fail(err); }
+  } catch (err) {
+    console.warn("start:", err);
+    set({ phase: "failed", shell: "failed" });  // the stored transcripts can still be read
+    return notice("Earshot could not start. Check the connection, then try again.", { bad: true, action: "Try again", run: () => location.reload() });
+  }
   if (hasPack(state)) engine.init().catch(fail);
 }

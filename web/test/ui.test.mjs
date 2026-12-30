@@ -13,11 +13,18 @@ function repeated(n) {
   return long;
 }
 const mode = (page, m) => page.waitForFunction(m => document.querySelector("#rec")?.dataset.mode === m, m);
-/** The stored transcripts, once there are n. */
-const stored = (page, n) => page.waitForFunction(n => new Promise(done => {
-  const q = indexedDB.open("earshot", 1);
-  q.onsuccess = () => { const all = q.result.transaction("sessions").objectStore("sessions").getAll(); all.onsuccess = () => { q.result.close(); done(all.result.length === n && all.result); }; };
-}), n).then(h => h.jsonValue());
+/** The stored transcripts, once there are n. Polled here: waitForFunction takes a promise for true. */
+async function stored(page, n) {
+  for (let i = 0, all; ; i++) {
+    all = await page.evaluate(() => new Promise(done => {
+      const q = indexedDB.open("earshot", 1);
+      q.onsuccess = () => { const all = q.result.transaction("sessions").objectStore("sessions").getAll(); all.onsuccess = () => { q.result.close(); done(all.result); }; };
+    }));
+    if (all.length === n) return all;
+    assert.ok(i < 200, `${all.length} stored in place of ${n}`);
+    await page.waitForTimeout(100);
+  }
+}
 const history = async page => { await page.click("#open-history"); await page.waitForSelector("#history"); };
 const rows = (page, n) => page.waitForFunction(n => document.querySelectorAll("#history li").length === n, n);
 const choose = async (page, id, item) => { await page.click(`${id} [data-more]`); await page.click(`[role=menuitem]:has-text("${item}")`); };
@@ -103,7 +110,7 @@ test("UI flows on the real engine", { timeout: 170000, concurrency: 3 }, async t
     await stored(page, 1);
     await history(page); await page.click("#history li button >> nth=0"); await page.waitForSelector(".words");
     await choose(page, "main", "Delete"); await page.click("#ask >> text=Cancel"); await page.waitForSelector("#ask", { state: "detached" });
-    assert.ok(await page.evaluate(() => document.activeElement.matches("[data-more]")), "focus returns to the menu");
+    await page.waitForSelector("main [data-more]:focus");
     await choose(page, "main", "Delete"); await page.click("#confirm-delete"); await page.waitForSelector("#empty");
     await page.click("text=Undo"); await page.waitForSelector(".words"); assert.equal(await text(page, ".words"), before);
     await choose(page, "main", "Delete"); await page.click("#confirm-delete"); await page.waitForSelector("#empty");
@@ -300,6 +307,118 @@ test("UI flows on the real engine", { timeout: 170000, concurrency: 3 }, async t
     await a.click("text=Undo"); await rows(a, 3); await stored(b, 3);
     await a.click("#history li:has-text('a.wav') button >> nth=0"); assert.ok(await a.locator(".w").count(), "undo keeps the audio");
     await a.context().close();
+  });
+
+  // ---- several tabs, and writes that fail ----
+  const names = (page, ...n) => page.waitForFunction(n => [...document.querySelectorAll("#history .name")].map(e => e.innerText).join() === n.join(), n);
+  /** A tab that hears nothing from the others: what it has in memory grows old. */
+  const deaf = () => { const real = BroadcastChannel; window.BroadcastChannel = class extends real { set onmessage(f) { if (this.name !== "earshot.sessions") super.onmessage = f; } }; };
+  const seed = (page, n) => page.evaluate(n => new Promise(done => {
+    const q = indexedDB.open("earshot", 1);
+    q.onsuccess = () => { const tx = q.result.transaction("sessions", "readwrite"); for (let i = 0; i < n; i++) tx.objectStore("sessions").put({ id: "s" + i, at: Date.now() - i, lang: "en", title: null, file: `name${i}`, seconds: 9, words: [{ text: "one", start: 0 }, { text: "two", start: 1 }] }); tx.oncomplete = () => { q.result.close(); done(); }; };
+  }), n);
+
+  flow("what another tab records cannot be deleted; later, its full text comes back with Undo", async () => {
+    const a = await open(), b = await a.context().newPage();
+    await a.setInputFiles("#file", file("done.wav")); await a.waitForSelector(".w"); await label(a, "New recording");
+    await a.click("#rec"); await a.waitForSelector(".open, .tail"); await stored(a, 2);
+    await b.goto(h.home); await label(b, "Record"); await history(b); await rows(b, 2);
+    const row = "#history li:has-text('Recording')";
+    await b.click(`${row} [data-more]`); await b.waitForSelector("[role=menuitem][data-disabled]:has-text('Delete')"); await b.keyboard.press("Escape");
+    assert.equal(await b.locator("#delete-all").count(), 0, "one finished transcript is not a list to clear");
+    await b.click("#history li:has-text('done.wav') [data-more]"); await b.click("[role=menuitem]:has-text('Delete')"); await b.click("#confirm-delete"); await rows(b, 1);
+    await a.click("#rec"); await label(a, "New recording"); const said = await text(a, ".words");
+    await b.waitForSelector("#history li:not(:has-text('Recording'))", { state: "detached" }); await b.waitForFunction(() => /\d+ s/.test(document.querySelector("#history li").innerText));
+    await b.waitForSelector(`${row} [data-more]`); await choose(b, row, "Delete"); await b.click("#confirm-delete"); await stored(b, 0); await rows(b, 0);
+    assert.ok(await a.waitForSelector("#empty"));
+    await b.click("[role=dialog] >> text=Undo"); const [s] = await stored(b, 1); await rows(b, 1);
+    assert.equal(s.words.map(w => w.text).join(" ").replace(/\s+/g, " ").trim(), said.replace(/\s+/g, " ").trim()); assert.ok(s.seconds > 1);
+    await a.context().close();
+  });
+
+  flow("Undo leaves a newer record alone and never doubles a row", async () => {
+    const page = await open({ install: false }); await seed(page, 1); await page.reload(); await page.waitForSelector("#setup");
+    await history(page); await choose(page, "#history li", "Delete"); await page.click("#confirm-delete"); await stored(page, 0);
+    const other = await page.context().newPage(); await other.goto(h.home); await other.waitForSelector("#setup");
+    await other.evaluate(() => new Promise(done => {
+      const q = indexedDB.open("earshot", 1);
+      q.onsuccess = () => { const tx = q.result.transaction("sessions", "readwrite"); tx.objectStore("sessions").put({ id: "s0", at: Date.now(), lang: "en", title: "Newer", file: null, seconds: 20, words: ["one", "two", "three"].map((text, start) => ({ text, start })) }); tx.oncomplete = () => { new BroadcastChannel("earshot.sessions").postMessage(["s0"]); q.result.close(); done(); }; };
+    }));
+    await names(page, "Newer");
+    await page.click("[role=dialog] >> text=Undo"); await page.waitForTimeout(800);
+    await names(page, "Newer"); const [s] = await stored(page, 1); assert.equal(s.words.length, 3); assert.equal(s.title, "Newer");
+    await page.context().close();
+  });
+
+  flow("renaming in another tab changes the name only, while recording and after", async () => {
+    const a = await open(), b = await a.context().newPage(); await b.addInitScript(deaf);
+    await a.click("#rec"); await a.waitForSelector(".open, .tail"); await stored(a, 1);
+    await b.goto(h.home); await label(b, "Record"); await history(b); await rows(b, 1);
+    const call = async name => { await choose(b, "#history li", "Rename"); await b.fill("[data-rename]", name); await b.keyboard.press("Enter"); };
+    await call("During"); await a.waitForFunction(() => document.querySelector("#title").innerText === "During"); await a.waitForTimeout(2500);
+    await a.click("#rec"); await label(a, "New recording"); await a.waitForTimeout(500);
+    const [full] = await stored(a, 1); assert.equal(full.title, "During"); assert.ok(full.seconds > 1);
+    await call("After"); await a.waitForFunction(() => document.querySelector("#title").innerText === "After");
+    assert.deepEqual((await stored(a, 1))[0], { ...full, title: "After" });
+    assert.ok(await a.isVisible("#play"), "the recording stays");
+    await a.context().close();
+  });
+
+  flow("a recording is freed when the tab that deleted it can no longer undo", async () => {
+    const init = () => { const real = URL.createObjectURL; URL.createObjectURL = o => window.sound = real.call(URL, o); };
+    const a = await open({ init }), heard = () => a.evaluate(() => fetch(window.sound).then(r => r.ok, () => false));
+    for (const end of ["dismiss", "close"]) {
+      const b = await a.context().newPage(); await b.goto(h.home); await label(b, "Record");
+      await a.setInputFiles("#file", file("a.wav")); await a.waitForSelector(".w"); await label(a, "New recording");
+      await history(b); await rows(b, 1); await choose(b, "#history li", "Delete"); await b.click("#confirm-delete"); await a.waitForSelector("#empty");
+      await a.waitForTimeout(300); assert.ok(await heard(), "kept while it can be undone");
+      if (end === "dismiss") await b.click("[role=dialog] [aria-label=Dismiss]"); else await b.close();
+      for (let i = 0; i < 20 && await heard(); i++) await a.waitForTimeout(100);
+      assert.ok(!await heard(), end);
+      if (end === "dismiss") await b.close();
+    }
+    await a.context().close();
+  });
+
+  flow("a write that fails says so and shows what is still there", async () => {
+    const page = await open({ init: () => {  // window.fail: which kind of write breaks
+      for (const kind of ["delete", "put"]) { const real = IDBObjectStore.prototype[kind]; IDBObjectStore.prototype[kind] = function (...a) { const r = real.apply(this, a); if (window.fail === kind) this.transaction.abort(); return r; }; }
+      const drop = Cache.prototype.delete; Cache.prototype.delete = function (...a) { return window.fail === "pack" ? Promise.reject(new Error("locked")) : drop.apply(this, a); };
+      const all = IDBObjectStore.prototype.getAll; IDBObjectStore.prototype.getAll = function () { if (sessionStorage.unreadable) throw new Error("unreadable"); return all.call(this); };
+    } });
+    await seed(page, 25); await page.reload(); await page.waitForSelector("#rec"); await history(page); await rows(page, 25);
+    const fail = kind => page.evaluate(k => { window.fail = k; }, kind), says = async t => { await page.waitForSelector(`[role=dialog] .notice:has-text("${t}")`); await page.click("[role=dialog] .notice [aria-label='Dismiss message']"); };
+    await fail("delete"); await page.click("#delete-all"); await page.click("#confirm-delete"); await says("could not be deleted");
+    await rows(page, 25); await stored(page, 25); assert.equal(await page.locator(".toast").count(), 0, "no success");
+    await fail("put"); await choose(page, "#history li[data-session=s1]", "Rename"); await page.fill("[data-rename]", "New"); await page.keyboard.press("Enter"); await says("could not be stored");
+    assert.equal(await text(page, "#history li[data-session=s1] .name"), "name1");
+    await fail(""); await choose(page, "#history li[data-session=s1]", "Delete"); await page.click("#confirm-delete"); await stored(page, 24);
+    await fail("put"); await page.click("[role=dialog] >> text=Undo"); await rows(page, 25); await page.waitForFunction(() => /One transcript could not be stored/.test(document.querySelector("#unsaved")?.textContent));
+    await fail(""); await page.keyboard.press("Escape"); await page.click("#unsaved >> text=Try again"); await stored(page, 25); await page.waitForSelector("#unsaved", { state: "detached" });
+    await fail("pack"); await languages(page); await page.click("#packs [data-act=main]"); await page.click("#packs [data-act=remove]"); await page.waitForSelector("#packs [role=alert]:has-text('locked')");
+    await page.evaluate(() => { sessionStorage.unreadable = 1; }); await page.reload(); await page.waitForSelector(".notice:has-text('could not be read')");
+    await page.context().close();
+  });
+
+  flow("without the engine: said, transcripts readable, and a way to try again", async () => {
+    const context = await browser.newContext({ viewport: { width: 390, height: 844 } }), page = await context.newPage(); context.setDefaultTimeout(20000);
+    page.on("pageerror", e => assert.fail("page error: " + e.message));
+    await context.addInitScript(() => { if (!sessionStorage.seeded) localStorage.setItem("earshot.transcripts", JSON.stringify([{ at: 1, lang: "fa", title: "old.wav", words: [{ text: "سلام" }] }])); sessionStorage.seeded = 1; });
+    await context.route("**/engine.js", r => r.abort());
+    await page.goto(h.home); await status(page, "Could not start"); await page.waitForSelector(".notice:has-text('could not start')");
+    await page.click("#open-settings"); assert.ok(await page.isDisabled("[role=tab]:has-text('Languages')")); await page.click("[role=radio]:has-text('Dark')"); await page.keyboard.press("Escape"); await page.waitForSelector("[role=dialog]", { state: "detached" });
+    await history(page); assert.match(await text(page, "#history"), /old\.wav\s[^]*Persian/); await page.click("#history li button >> nth=0"); await page.waitForSelector("text=سلام");
+    await context.unroute("**/engine.js"); await page.click(".notice button:has-text('Try again')"); await status(page, "Needs a language");
+    await context.close();
+  });
+
+  flow("light and dark work without the script of the first paint", async () => {
+    const context = await browser.newContext({ colorScheme: "light" }), page = await context.newPage(); context.setDefaultTimeout(20000);
+    page.on("pageerror", e => assert.fail("page error: " + e.message));
+    await context.route("**/theme.js", r => r.abort()); await page.goto(h.home); await status(page, "Needs a connection to open");
+    await page.click("#open-settings"); await page.click("[role=radio]:has-text('Dark')");
+    assert.equal(await page.evaluate(() => getComputedStyle(document.body).backgroundColor), "rgb(7, 22, 20)");
+    await context.close();
   });
 
   flow("a transcript that does not fit stays announced until it is stored", async () => {

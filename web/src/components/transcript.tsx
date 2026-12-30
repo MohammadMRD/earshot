@@ -3,7 +3,7 @@ import { CheckIcon, CopyIcon, PauseIcon, PlayIcon, PlusIcon, ShareIcon } from "l
 import { More, Rename } from "@/components/history";
 import { Button } from "@/components/ui/button";
 import { BREAK, copyText, gap, hasWords, length, nameOf, plain, playFrom, shareText, show, togglePlay, useApp, when, wordsOf, type Session } from "@/lib/app";
-import { dirOf, engine, htmlLang, type Word } from "@/lib/engine";
+import { dirOf, htmlLang, langName, type Word } from "@/lib/engine";
 
 export const Transcript = ({ s }: { s: Session }) => (
   <article aria-label={nameOf(s)} data-session={s.id} className="session mx-auto w-full max-w-3xl px-5 pb-10 sm:px-9">
@@ -24,7 +24,7 @@ function Head({ s }: { s: Session }) {
             : <button type="button" id="title" title="Rename" dir="auto" onClick={() => edit(true)} className="-my-2 min-w-0 cursor-text truncate rounded-md py-2 text-left outline-none focus-visible:ring-[3px] focus-visible:ring-ring">{nameOf(s)}</button>}
         </h2>
         <p className="meta flex gap-3 text-sm whitespace-nowrap text-muted-foreground tabular-nums">
-          {s.lang && <bdi lang={htmlLang(s.lang)} className="truncate">{engine.langName(s.lang)}</bdi>}
+          {s.lang && <bdi lang={htmlLang(s.lang)} className="truncate">{langName(s.lang)}</bdi>}
           <span>{when(s.at)}</span>
           {s.seconds && <span>{length(s.seconds)}</span>}
         </p>

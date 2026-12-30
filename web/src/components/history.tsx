@@ -4,8 +4,8 @@ import { AlertDialog } from "radix-ui";
 import { Button } from "@/components/ui/button";
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger } from "@/components/ui/dropdown-menu";
 import { Input } from "@/components/ui/input";
-import { askDelete, autoName, confirmDelete, copyText, dayName, hasWords, length, nameOf, openSheet, plain, rename, rowTime, saveAll, saveText, saveWav, show, useApp, wordsOf, type Session } from "@/lib/app";
-import { engine, fold, htmlLang } from "@/lib/engine";
+import { askDelete, autoName, confirmDelete, copyText, dayName, hasWords, isLive, length, nameOf, openSheet, plain, rename, rowTime, saveAll, saveText, saveWav, show, useApp, wordsOf, type Session } from "@/lib/app";
+import { fold, htmlLang, langName } from "@/lib/engine";
 import { cn } from "@/lib/utils";
 
 /** The list of all transcripts, newest first. */
@@ -17,7 +17,7 @@ export function History() {
     const name = dayName(s.at);
     if (days.at(-1)?.name === name) days.at(-1)!.list.push(s); else days.push({ name, list: [s] });
   }
-  const finished = sessions.filter(s => !s.live);
+  const elsewhere = useApp(s => s.elsewhere), finished = sessions.filter(s => !s.live && !elsewhere.includes(s.id));
   return (
     <div id="history" className="flex min-h-0 flex-1 flex-col">
       <div className="px-5 pt-3 pb-1">
@@ -50,7 +50,7 @@ function searchable(s: Session) {
 }
 
 function Row({ s }: { s: Session }) {
-  const open = useApp(x => x.open === s.id), busy = useApp(x => x.mode !== "idle"), [editing, edit] = useState(false);
+  const open = useApp(x => x.open === s.id), busy = useApp(x => x.mode !== "idle"), live = useApp(isLive(s)), [editing, edit] = useState(false);
   const Icon = s.file ? FileAudioIcon : MicIcon, Body = editing ? "div" : "button";
   return (
     <li data-session={s.id} className={cn("flex items-start rounded-xl", open ? "bg-accent" : "hover:bg-accent/50")}>
@@ -63,8 +63,8 @@ function Row({ s }: { s: Session }) {
             <span className="shrink-0 text-sm text-muted-foreground tabular-nums">{rowTime(s.at)}</span>
           </span>
           <span className="flex gap-3 text-sm text-muted-foreground tabular-nums">
-            {s.live ? <span className="font-semibold text-destructive">{s.file ? "Transcribing" : "Recording"}</span> : s.seconds && <span className="shrink-0">{length(s.seconds)}</span>}
-            {s.lang && <bdi className="truncate" lang={htmlLang(s.lang)}>{engine.langName(s.lang)}</bdi>}
+            {live ? <span className="font-semibold text-destructive">{s.file ? "Transcribing" : "Recording"}</span> : s.seconds && <span className="shrink-0">{length(s.seconds)}</span>}
+            {s.lang && <bdi className="truncate" lang={htmlLang(s.lang)}>{langName(s.lang)}</bdi>}
           </span>
           {!s.live && <span dir="auto" className="block truncate text-[0.9375rem] text-muted-foreground" lang={hasWords(s) && s.lang ? htmlLang(s.lang) : undefined}>
             {plain(s.batches[0]?.slice(0, 30) ?? []).replace(/\s+/g, " ") || "No speech recognized."}</span>}
@@ -77,7 +77,7 @@ function Row({ s }: { s: Session }) {
 
 /** One menu for a transcript, in the list and on its page. */
 export function More({ s, onRename, copy, className }: { s: Session; onRename(): void; copy?: boolean; className?: string }) {
-  const renames = useRef(false), some = hasWords(s);
+  const renames = useRef(false), some = hasWords(s), live = useApp(isLive(s));
   return (
     <DropdownMenu>
       <DropdownMenuTrigger asChild>
@@ -88,7 +88,7 @@ export function More({ s, onRename, copy, className }: { s: Session; onRename():
         {copy && <DropdownMenuItem disabled={!some} onSelect={() => copyText(s)}><CopyIcon />Copy text</DropdownMenuItem>}
         <DropdownMenuItem disabled={!some} onSelect={() => saveText(s)}><DownloadIcon />Save text</DropdownMenuItem>
         {s.wav && <DropdownMenuItem onSelect={() => saveWav(s)}><AudioLinesIcon />Save recording</DropdownMenuItem>}
-        <DropdownMenuItem disabled={s.live} className="text-destructive focus:text-destructive [&_svg]:text-destructive" onSelect={() => askDelete([s.id])}><Trash2Icon />Delete</DropdownMenuItem>
+        <DropdownMenuItem disabled={live} className="text-destructive focus:text-destructive [&_svg]:text-destructive" onSelect={() => askDelete([s.id])}><Trash2Icon />Delete</DropdownMenuItem>
       </DropdownMenuContent>
     </DropdownMenu>
   );
@@ -138,7 +138,7 @@ export function DeleteQuestion() {
           {last.current?.text}
           <div className="mt-6 flex justify-end gap-2">
             <AlertDialog.Cancel asChild><Button variant="secondary">Cancel</Button></AlertDialog.Cancel>
-            <AlertDialog.Action asChild><Button id="confirm-delete" className="bg-destructive text-background hover:bg-destructive/90" onClick={confirmDelete}>Delete</Button></AlertDialog.Action>
+            <Button id="confirm-delete" className="bg-destructive text-background hover:bg-destructive/90" onClick={confirmDelete}>Delete</Button>
           </div>
         </AlertDialog.Content>
       </AlertDialog.Portal>

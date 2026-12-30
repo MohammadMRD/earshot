@@ -103,18 +103,18 @@ function Unsaved() {
       <div id="unsaved" role="alert" className="mt-3 flex flex-wrap items-center gap-2 rounded-xl bg-primary/14 py-2 pr-2 pl-4">
         <p className="flex-1 basis-60 py-1 leading-snug">{n === 1 ? "One transcript" : `${n} transcripts`} could not be stored on this device and will be lost when you close this page.</p>
         <Button onClick={saveAll}>Save text</Button>
-        <Button variant="ghost" onClick={flush}>Try again</Button>
+        <Button variant="ghost" onClick={() => flush()}>Try again</Button>
       </div>
     </div>
   );
 }
 
-/** In view also when a long text is scrolled to its end. */
-function NoticeBar() {
-  const n = useApp(s => s.notice);
+/** In view also when a long text is scrolled to its end, or the list covers the page. */
+function NoticeBar({ inList = false }) {
+  const n = useApp(s => (s.sheet === "history") === inList ? s.notice : null);
   if (!n) return null;
   return (
-    <div className="sticky top-0 z-20 mx-auto w-full max-w-3xl bg-background px-4 pt-[max(0.75rem,env(safe-area-inset-top))] pb-2 sm:px-7">
+    <div className="sticky top-0 z-20 mx-auto w-full max-w-3xl bg-background px-4 [[role=dialog]_&]:bg-card pt-[max(0.75rem,env(safe-area-inset-top))] pb-2 sm:px-7">
       <div key={n.id} role={n.bad ? "alert" : "status"} className={`notice flex flex-wrap items-center gap-x-2 gap-y-1 rounded-xl py-1.5 pr-1.5 pl-4 ${n.bad ? "bg-primary/14" : "bg-secondary"}`}>
         <p className="flex-1 basis-48 py-2 leading-snug">{n.text}</p>
         {n.action && <Button onClick={() => { dismissNotice(); n.run?.(); }}>{n.action}</Button>}
@@ -147,6 +147,7 @@ function Sheets() {
   return (
     <>
       <Sheet open={sheet === "history"} onClose={close} onClosed={focusOpener} title="Transcripts">
+        <NoticeBar inList />
         <History />
         <Toasts className="absolute inset-x-4 bottom-[max(1rem,env(safe-area-inset-bottom))]" />
       </Sheet>

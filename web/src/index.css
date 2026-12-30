@@ -18,7 +18,7 @@
   --destructive: #b32c0c; --border: #cddad6; --input: #7b938e; --ring: #0d5a53;
   --string: #0d5a53; --lit: #ffd98f; --radius: 0.875rem;
 }
-/* set by theme.js */
+/* set by theme.js, then app.ts */
 .dark {
   color-scheme: dark;
   --background: #071614; --foreground: #e4f0ed; --card: #0e2320; --card-foreground: #e4f0ed;

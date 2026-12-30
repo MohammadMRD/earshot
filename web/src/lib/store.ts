@@ -17,7 +17,7 @@ function clean(s: any, id: string): Saved | null {
   const named = "file" in s;
   return { id, at: +s.at || 0, lang: text(s.lang), words, title: named ? text(s.title) : null, file: text(named ? s.file : s.title), seconds: +s.seconds || null };
 }
-function legacy(): Saved[] {
+export function legacy(): Saved[] {
   try {
     return (JSON.parse(localStorage.getItem(LEGACY) || "[]") as unknown[])
       .map((s, i) => clean(s, `old-${String(i).padStart(5, "0")}`)).filter(s => s !== null);
@@ -38,7 +38,8 @@ const open = () => opening ||= new Promise<IDBDatabase>((resolve, reject) => {
   req.onerror = () => reject(req.error);
 }).catch(err => { opening = undefined; throw err; });
 
-async function run<T>(mode: IDBTransactionMode, work: (s: IDBObjectStore) => IDBRequest<T> | void): Promise<T> {
+/** One transaction: it happens whole or not at all. `more` when `work` goes on after an answer. */
+async function run<T>(mode: IDBTransactionMode, work: (s: IDBObjectStore) => IDBRequest<T> | void, more = false): Promise<T> {
   let tx: IDBTransaction;
   // no wait once open: a save from pagehide must start at once
   try { tx = (db ?? await open()).transaction("sessions", mode); }
@@ -50,7 +51,7 @@ async function run<T>(mode: IDBTransactionMode, work: (s: IDBObjectStore) => IDB
     const req = work(tx.objectStore("sessions"));
     tx.oncomplete = () => resolve(req?.result as T);
     tx.onabort = () => reject(tx.error);
-    tx.commit?.();
+    if (!more) tx.commit?.();
   });
 }
 
@@ -58,10 +59,24 @@ const channel = new BroadcastChannel("earshot.sessions");
 /** Another tab saved or deleted these sessions; read them again. */
 export const onRemote = (f: (ids: string[]) => void) => { channel.onmessage = ev => f(ev.data); };
 
-export async function loadAll(): Promise<Saved[]> {
-  try { return (await run("readonly", s => s.getAll())).map(s => clean(s, s.id)).filter(s => s !== null); }
-  catch (err) { console.warn("transcripts:", err); return legacy(); }
+export const loadAll = async () => (await run("readonly", s => s.getAll())).map(s => clean(s, s.id)).filter(s => s !== null);
+export const load = async (id: string) => clean(await run("readonly", s => s.get(id)), id);
+
+// Several tabs change the same record: the one that records writes the text, any of them the name. So each write
+// changes its own part of what is stored at that moment, never a whole record from memory.
+function edit(o: IDBObjectStore, id: string, f: (was: Saved | null) => Saved | null) {
+  const req = o.get(id);
+  req.onsuccess = () => { const now = f(clean(req.result, id)); if (now) o.put(now); };
 }
-export const load = async (id: string) => clean(await run("readonly", s => s.get(id)), id) ?? undefined;
-export async function put(s: Saved) { await run("readwrite", o => { o.put(s); }); channel.postMessage([s.id]); }
+/** The text and all but the name, from the tab that recorded it. A page that is closing cannot wait for a read. */
+export async function save(s: Saved, closing: boolean) {
+  await run("readwrite", o => closing ? void o.put(s) : edit(o, s.id, was => was ? { ...s, title: was.title } : s), !closing);
+  channel.postMessage([s.id]);
+}
+export async function rename(id: string, title: string | null) { await run("readwrite", o => edit(o, id, was => was && { ...was, title }), true); channel.postMessage([id]); }
+/** Undoes a deletion. What is there already is newer and stays. */
+export async function restore(list: Saved[]) {
+  await run("readwrite", o => { for (const s of list) edit(o, s.id, was => was ? null : s); }, true);
+  channel.postMessage(list.map(s => s.id));
+}
 export async function remove(ids: string[]) { await run("readwrite", o => { for (const id of ids) o.delete(id); }); channel.postMessage(ids); }
