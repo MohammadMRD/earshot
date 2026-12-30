@@ -5,21 +5,15 @@ import UniformTypeIdentifiers
 import EarshotCore
 
 struct Install { var done = 0, total = 1; var task: Task<Void, Never>?; var error: String?; var soft = false }
-struct Notice: Identifiable { let id = UUID(); var text: String, bad = false; var actions: [(String, @MainActor () -> Void)] = [] }
+struct Notice: Identifiable {
+  enum Priority: Int { case quiet, silence, language, missing, urgent, failure }
+  let id = UUID()
+  var text: String, bad = false
+  var actions: [(String, @MainActor () -> Void)] = []
+  var priority = Priority.quiet, side: Speaker?, file: String?, update = false
+}
 struct Toast: Identifiable { let id = UUID(); var text: String; var undo: (@MainActor () -> Void)? }
 enum Panel: Equatable { case history, languages, about, dictation, primer(call: Bool) }
-
-/// Elapsed time for the menu bar, once a second and only while recording.
-@MainActor final class Bar: ObservableObject {
-  @Published private(set) var elapsed: Double?
-  @Published var dictating = false  // the microphone is open for a dictation
-  @Published var alert = false      // something was said while the window could not be seen
-  private var timer: Timer?
-  func run(from: Date?) {
-    timer?.invalidate(); timer = nil; elapsed = from.map { _ in 0 }
-    if let from { timer = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in MainActor.assumeIsolated { self?.elapsed = Date().timeIntervalSince(from) } }; timer?.tolerance = 0.1 }
-  }
-}
 
 @MainActor final class AppModel: ObservableObject {
   enum Mode { case idle, starting, live, stopping, file }
@@ -28,26 +22,50 @@ enum Panel: Equatable { case history, languages, about, dictation, primer(call: 
   @Published private(set) var packs = [Pack]()
   @Published private(set) var installs = [String: Install]()
   @Published private(set) var suggested = ""
-  @Published private(set) var mode = Mode.idle { didSet { animateString() } }
+  @Published private(set) var mode = Mode.idle { didSet { animateString(); bar.show(mode, from: startedAt, progress: progress) } }
   @Published private(set) var done = false
-  @Published private(set) var progress = 0.0 { didSet { animateString() } }
+  @Published private(set) var progress = 0.0 { didSet { animateString(); bar.show(mode, from: startedAt, progress: progress) } }
   @Published private(set) var behind = 0.0
-  @Published private(set) var startedAt: Date? { didSet { if startedAt != oldValue { bar.run(from: startedAt) } } }
+  @Published private(set) var startedAt: Date?
   @Published private(set) var sessions = [Session]()  // the history; the open one lives in `page`
   @Published private(set) var unsaved = Set<UUID>()
   @Published private(set) var apps = [AudioApp]()
-  @Published var notice: Notice?
+  @Published private(set) var notice: Notice?
+  private var waiting = [Notice](), asked = Set<String>()
+  private var pending = [Speaker: (file: String, language: String)]()
+  private(set) var card: AttentionWindow?
+  var now: () -> Double = { ProcessInfo.processInfo.systemUptime }
+  private var lastSpeech = 0.0, remindAt = 0.0
   @Published private(set) var toast: Toast?
   @Published private(set) var panel: Panel?
   @Published private(set) var run = 0  // counts recordings and files, so a press can tell which one it was meant for
+  @Published var renaming: UUID?
+  var stopLimit = 45.0
   @Published var importing = false
   @Published var lang: String { didSet { prefs.set(lang, forKey: "lang") } }
+  @Published var startMuted: Bool { didSet { prefs.set(startMuted, forKey: "startMuted") } }
+  @Published private(set) var muted = false { didSet { bar.muted = muted; string.muted = muted } }
+  var canMute: Bool { (mode == .starting || mode == .live) && page.session?.kind == .call }
+  var micCommand: String { (mode == .idle ? startMuted : muted) ? "Unmute My Microphone" : "Mute My Microphone" }
+  func toggleMic() {
+    if mode == .idle, callApp != nil { startMuted.toggle(); return }
+    guard canMute else { return }
+    muted.toggle()
+    if muted, mode == .starting, recording == nil, var s = page.session {
+      // The core has no handle yet. Discard that start, including any sound already captured.
+      recordTask?.cancel()
+      s.id = UUID(); page.session = s
+      recordTask = Task { await open(s, call: true) }
+    } else { recording?.mute(muted) }
+    if muted { string.level(.me, 0); bar.level(.me, 0) }
+  }
   /// nil: microphone only. "": all sound on this Mac. Otherwise the bundle ID of an app in a call.
   @Published var callApp: String? { didSet { prefs.set(callApp ?? "-", forKey: "source") } }
 
   let page = Page(), player = Player(), string = StringMotion(), bar = Bar()
   let core: any SpeechCore, prefs: UserDefaults, isFake: Bool
   private let store: Store?
+  private(set) lazy var updates = Updates(self)
   private(set) lazy var dictation = Dictation(app: self)
   let root: URL
   private var lag = 0.0  // the last .behind of this recording, exactly
@@ -56,8 +74,6 @@ enum Panel: Equatable { case history, languages, about, dictation, primer(call: 
   private var old: Session?
   private var recordTask: Task<Void, Never>?, stopTask: Task<Void, Never>?
   private var offered: RecordingFiles?, declined = Set<String>()
-  /// Set by the menu bar item, which is always there.
-  var showWindow: () -> Void = {}
   private var recording: (any Recording)?, fileTask: Task<Void, Never>?, saveTask: Task<Void, Never>?, toastTask: Task<Void, Never>?
   private var toastGone: (() -> Void)?
 
@@ -65,9 +81,11 @@ enum Panel: Equatable { case history, languages, about, dictation, primer(call: 
     self.core = core; self.root = root; self.prefs = prefs; self.isFake = isFake
     store = try? Store(root: root)
     lang = prefs.string(forKey: "lang") ?? "auto"
+    startMuted = prefs.bool(forKey: "startMuted")
     let source = prefs.string(forKey: "source") ?? "-"
     callApp = source == "-" ? nil : source
     sessions = store?.load() ?? []
+    bar.checkSilence = { [weak self] in self?.checkSilence() }
   }
 
   var installed: [Pack] { packs.filter(\.installed) }
@@ -88,6 +106,7 @@ enum Panel: Equatable { case history, languages, about, dictation, primer(call: 
     dictation.start()
     apps = await core.audioApps()
     await offerUnfinished()
+    updates.schedule()
   }
 
   // ---- messages ----
@@ -107,12 +126,100 @@ enum Panel: Equatable { case history, languages, about, dictation, primer(call: 
     case nil: "Something went wrong: \(e.localizedDescription)"
     }
   }
-  func say(_ text: String, bad: Bool = false, _ actions: [(String, @MainActor () -> Void)] = []) { withAnimation(Theme.row) { notice = Notice(text: text, bad: bad, actions: actions) }; bar.alert = !string.visible; announce(text) }
+  func say(_ text: String, bad: Bool = false, priority: Notice.Priority = .quiet, side: Speaker? = nil, file: String? = nil, update: Bool = false,
+           _ actions: [(String, @MainActor () -> Void)] = []) {
+    var n = Notice(text: text, bad: bad, priority: priority, side: side, file: file, update: update)
+    let id = n.id
+    n.actions = actions.map { title, act in (title, { [weak self] in
+      guard let self, self.notice?.id == id else { return }
+      self.dismissNotice(); act()
+    }) }
+    if let current = notice {
+      guard current.text != text, !waiting.contains(where: { $0.text == text }) else { return }
+      if priority.rawValue <= current.priority.rawValue, current.priority != .quiet {
+        if priority != .quiet { waiting.append(n) }
+        return
+      }
+      if current.priority != .quiet { waiting.insert(current, at: 0) }
+    }
+    present(n)
+  }
+  private func present(_ n: Notice?) {
+    withAnimation(Theme.row) { notice = n }
+    let attention = n != nil && n?.priority != .quiet && !(NSApp.isActive && string.visible)
+    if attention {
+      if !bar.alert, !NSApp.isActive, !isFake { NSApp.requestUserAttention(.informationalRequest) }
+      if card == nil { card = AttentionWindow() }
+      card?.show(n!, close: { [weak self] in self?.closeNotice() })
+    } else { card?.orderOut(nil) }
+    bar.alert = attention
+    bar.unread = !attention && n != nil && !string.visible && n?.update != true
+    if let n, !n.update { announce(n.text) }
+  }
+  func looked() {
+    guard NSApp.isActive, string.visible else { return }
+    bar.alert = false; bar.unread = false; card?.orderOut(nil)
+  }
+  func dismissNotice() {
+    let next = waiting.indices.max { waiting[$0].priority.rawValue < waiting[$1].priority.rawValue }
+    present(next.map { waiting.remove(at: $0) })
+    if notice == nil { updates.offer() }
+  }
+  private func withdraw(_ match: (Notice) -> Bool) {
+    waiting.removeAll(where: match)
+    if let n = notice, match(n) { dismissNotice() }
+  }
+  func closeNotice() {
+    if let f = offered { declined.insert(f.me.path); offered = nil }
+    if notice?.priority == .silence { asked.insert("silence") }
+    if let n = notice, n.priority == .urgent { asked.insert(n.text) }
+    if let side = notice?.side { pending[side] = nil }
+    dismissNotice()
+  }
+  private var stopAction: (String, @MainActor () -> Void) {
+    ("Stop Recording", { [weak self] in if self?.mode == .live { self?.press() } })
+  }
+  private func spoken(_ word: Word) -> Bool { word.text.contains { !$0.isWhitespace } }
+  private func speech(_ side: Speaker) {
+    guard mode == .live, !muted || side == .others else { return }
+    lastSpeech = now(); remindAt = lastSpeech + 300
+    withdraw { $0.priority == .silence }
+  }
+  func checkSilence() {
+    guard mode == .live, now() >= remindAt, !asked.contains("silence") else { return }
+    remindAt = .infinity
+    let minutes = Int((now() - lastSpeech) / 60)
+    say("Still recording. Nobody has spoken for \(minutes) minutes.", priority: .silence, [
+      stopAction, ("Keep Recording", { [weak self] in guard let self else { return }; self.remindAt = self.now() + 900 })])
+  }
+  private func suggest(_ side: Speaker, _ language: String, _ file: String) {
+    guard mode == .live, let s = page.session, let current = s.lang(side), current != language,
+          let pack = packs.first(where: { $0.file == file }), asked.insert("\(side)-\(language)").inserted else { return }
+    let english = Locale(identifier: "en")
+    let name = english.localizedString(forIdentifier: language) ?? langName(language)
+    let was = english.localizedString(forIdentifier: current) ?? langName(current)
+    let who = s.kind != .call ? "This sounds like" : side == .others ? "The others seem to speak" : "You seem to speak"
+    let action = pack.installed ? "Switch to \(name)" : "Download \(megabytes(pack.bytes))"
+    say("\(who) \(name), but \(was) is being written.", priority: .language, side: side, file: file, [
+      (action, { [weak self] in
+        guard let self, self.mode == .live else { return }
+        self.pending[side] = (file, language)
+        if self.installed.contains(where: { $0.file == file }) { self.switchLanguage(file) } else { self.install(file) }
+      }),
+      ("Keep \(was)", { [weak self] in self?.pending[side] = nil })])
+  }
+  private func switchLanguage(_ file: String) {
+    withdraw { $0.priority == .missing && $0.file == file }
+    for (side, choice) in pending where choice.file == file && mode == .live {
+      pending[side] = nil
+      recording?.write(side, in: choice.language)
+    }
+  }
   /// For VoiceOver: these messages appear without the focus moving to them.
-  func announce(_ text: String) { AccessibilityNotification.Announcement(text).post() }
-  private func fail(_ e: Error) {
+  func announce(_ text: String) { if isFake { return }; AccessibilityNotification.Announcement(text).post() }
+  private func fail(_ e: Error, recording: Bool = false) {
     let page: String? = switch e as? CoreError { case .micDenied: "Privacy_Microphone"; case .systemAudioDenied: "Privacy_ScreenCapture"; default: nil }
-    say(Self.explain(e), bad: true, page.map { p in [("Open System Settings", { NSWorkspace.shared.open(URL(string: "x-apple.systempreferences:com.apple.preference.security?\(p)")!) })] } ?? [])
+    say(Self.explain(e), bad: true, priority: recording ? .failure : .quiet, page.map { p in [("Open System Settings", { NSWorkspace.shared.open(URL(string: "x-apple.systempreferences:com.apple.preference.security?\(p)")!) })] } ?? [])
   }
   /// An undo stays until used or dismissed; plain messages leave by themselves.
   func toast(_ text: String, undo: (@MainActor () -> Void)? = nil, gone: (() -> Void)? = nil) {
@@ -150,8 +257,13 @@ enum Panel: Equatable { case history, languages, about, dictation, primer(call: 
         let list = await core.packs()
         withAnimation(Theme.key) { installs[file] = nil; packs = list }
         if first { lang = pack.langs.count == 1 ? pack.langs[0] : "auto"; string.pluck() }
+        switchLanguage(file)
         toast("\(pack.name) is ready for offline use.")
       } catch {
+        if pending.values.contains(where: { $0.file == file }) {
+          pending = pending.filter { $0.value.file != file }
+          fail(error)
+        }
         let soft = error as? CoreError == .aborted || error is CancellationError
         withAnimation(Theme.key) { installs[file] = Install(error: soft ? Self.explain(CoreError.aborted) : Self.explain(error), soft: soft) }
       }
@@ -199,29 +311,32 @@ enum Panel: Equatable { case history, languages, about, dictation, primer(call: 
     guard mode == .idle, ready else { return }
     let call = callApp != nil
     // say what macOS is about to ask, and why, before it asks
-    if !prefs.bool(forKey: call ? "primedCall" : "primedMic") {
+    if !(call && startMuted), !prefs.bool(forKey: call ? "primedCall" : "primedMic") {
       if call || isFake || AVCaptureDevice.authorizationStatus(for: .audio) == .notDetermined { return open(.primer(call: call)) }
     }
     player.pause()
     let s = Session(kind: call ? .call : .dictation, app: callApp == "" ? "all apps" : call ? appName : nil, lang: lang == "auto" ? nil : lang)
+    muted = call && startMuted
     begin(s, .starting)
     let task = Task { await open(s, call: call) }
     recordTask = task
     await task.value
   }
   private func open(_ s: Session, call: Bool) async {
+    guard !Task.isCancelled, page.session?.id == s.id else { return }
     prefs.removeObject(forKey: "dictationStarting")  // two new folders could not be told apart
     do {
-      let r = try await core.record(callApp.map { .call(apps: $0.isEmpty ? [] : [$0]) } ?? .microphone, lang: lang) { e in
+      let initial = muted
+      let r = try await core.record(callApp.map { .call(apps: $0.isEmpty ? [] : [$0], muted: initial) } ?? .microphone, lang: lang) { e in
         DispatchQueue.main.async { MainActor.assumeIsolated { self.on(e, s.id) } }
       }
       // cancelled while macOS was asking, or while the microphone opened: end it as soon as it can be ended
       guard mode == .starting || mode == .live, page.session?.id == s.id else { return await discard(r) }
+      if call && muted != initial { r.mute(muted) }
       recording = r; page.session?.recording = r.id
     } catch {
       guard page.session?.id == s.id, mode == .starting else { return }
-      drop(); fail(error)
-      if NSApp.windows.allSatisfy({ !$0.styleMask.contains(.titled) || !$0.isVisible }) { showWindow() }  // started from the menu bar
+      drop(); fail(error, recording: true)
     }
   }
   private func discard(_ r: any Recording) async {
@@ -250,8 +365,29 @@ enum Panel: Equatable { case history, languages, about, dictation, primer(call: 
     if recording == nil { await recordTask?.value }  // .started comes a moment before record() returns
     guard mode == .live, let recording else { return }
     withAnimation(Theme.key) { mode = .stopping }
-    do { let files = try await recording.stop(); page.session?.files = files } catch { fail(error) }
+    pending = [:]; withdraw { $0.priority != .failure && $0.priority != .quiet }
+    // Give the core its device and recognition deadlines first. Never wait indefinitely
+    // for a driver or decoder that did not respond to cancellation.
+    var result: Result<RecordingFiles, Error>?
+    await atMost(stopLimit) {
+      do { result = .success(try await recording.stop()) } catch { result = .failure(error) }
+    }
+    var incomplete = false
+    if case .success(let files) = result { page.session?.files = files }
+    else {
+      let dir = root.appending(path: "Recordings/\(recording.id.uuidString)")
+      let me = dir.appending(path: "me.caf"), other = dir.appending(path: "others.caf")
+      if FileManager.default.fileExists(atPath: me.path) {
+        let duration = max(1, Date().timeIntervalSince(startedAt ?? Date()))
+        let both = FileManager.default.fileExists(atPath: other.path)
+        page.session?.files = RecordingFiles(me: me, others: both ? other : nil, duration: duration)
+        incomplete = true
+      }
+      if case .failure(let error) = result { fail(error, recording: true) }
+      else { say("Finishing took too long. The text may be incomplete.", bad: true, priority: .failure) }
+    }
     await events()
+    if incomplete { lag = max(1, lag) }
     page.session?.missing = lag > 0 && page.session?.files != nil ? lag : nil
     self.recording = nil
     finish()
@@ -260,45 +396,61 @@ enum Panel: Equatable { case history, languages, about, dictation, primer(call: 
   /// Lets the events sent so far arrive.
   private func events() async { await withCheckedContinuation { c in DispatchQueue.main.async { c.resume() } } }
   private func begin(_ s: Session, _ m: Mode) {
-    dismissNotice()
+    updates.interrupt()
+    waiting = []; asked = []; pending = [:]; offered = nil; present(nil)
     before = page.session; page.guess.partial = [:]
     withAnimation(Theme.sink) { page.session = s; page.live = true; mode = m; done = false; run += 1; behind = 0; lag = 0; progress = 0 }
     player.open(nil)
   }
-  func dismissNotice() { withAnimation(Theme.row) { notice = nil }; bar.alert = false }
-  /// The user closed the message: a recording it offered is not offered again until the next launch.
-  func closeNotice() { if let f = offered { declined.insert(f.me.path); offered = nil }; dismissNotice() }
   private func finish() {
     page.guess.partial = [:]; page.live = false
-    withAnimation(Theme.key) { mode = .idle; done = true; startedAt = nil; behind = 0 }
+    withAnimation(Theme.key) { mode = .idle; muted = false; done = true; startedAt = nil; behind = 0 }
     if let s = page.session { keep(s); player.open(s) }
     for sp in Speaker.allCases { string.level(sp, 0) }
     string.pluck()
+    updates.schedule(); updates.offer()
     Task { try? await Task.sleep(for: .seconds(1.5)); withAnimation(Theme.key) { done = false }; await offerUnfinished() }
   }
   private func drop() {
     page.live = false; page.guess.partial = [:]
-    withAnimation(Theme.sink) { page.session = before; mode = .idle; startedAt = nil }
+    withAnimation(Theme.sink) { page.session = before; mode = .idle; muted = false; startedAt = nil }
+    updates.schedule(); updates.offer()
     player.open(before)
     Task { await offerUnfinished() }
   }
 
   private func on(_ e: CoreEvent, _ id: UUID, as side: Speaker? = nil, share: (Double, Double) = (0, 1)) {
-    guard page.session?.id == id else { return }
+    guard page.live, page.session?.id == id, (side != nil) == (mode == .file) else { return }
     switch e {
-    case .started: if mode == .starting { startedAt = Date(); withAnimation(Theme.key) { mode = .live } }
-    case .level(let sp, let v): if mode == .live { string.level(sp, v) }
-    case .partial(let sp, let open, let tail): page.guess.partial[side ?? sp] = (open, tail)
-    case .commit(let sp, let words): edit(side ?? sp) { $0 += words }
+    case .started: if mode == .starting { lastSpeech = now(); remindAt = lastSpeech + 300; startedAt = Date(); withAnimation(Theme.key) { mode = .live } }
+    case .level(let sp, let v): if mode == .live, !muted || sp == .others { string.level(sp, v); bar.level(sp, v) }
+    case .partial(let sp, let open, let tail):
+      if open.contains(where: spoken) || tail.contains(where: spoken) { speech(sp) }
+      page.guess.partial[side ?? sp] = (open, tail)
+    case .commit(let sp, let words):
+      if words.contains(where: spoken) { speech(sp) }
+      edit(side ?? sp) { $0 += words }
     case .replace(let sp, let words): edit(side ?? sp) { $0 = words }
     case .reset(let sp): edit(side ?? sp) { $0 = [] }
-    case .language(let sp, let l, _): if (side ?? sp) == .me { page.session?.lang = l } else { page.session?.langOthers = l }
+    case .language(let sp, let l, _):
+      if mode == .live, let current = page.session?.lang(sp), current != l {
+        pending[sp] = nil; withdraw { $0.side == sp }
+      }
+      if (side ?? sp) == .me { page.session?.lang = l } else { page.session?.langOthers = l }
     case .missingPack(let l, let file):
       guard let p = packs.first(where: { $0.file == file }), !p.installed else { return }
-      say("This sounds like \(langName(l)), which is not downloaded yet.", [("Download \(megabytes(p.bytes))", { [weak self] in self?.open(.languages); self?.install(file) })])
+      if mode == .live, !asked.insert("missing-\(file)").inserted { return }
+      say("This sounds like \(langName(l)), which is not downloaded yet.", priority: mode == .live ? .missing : .quiet, file: file, [("Download \(megabytes(p.bytes))", { [weak self] in if self?.mode != .live { self?.open(.languages) }; self?.install(file) })])
     case .progress(let p): progress = share.0 + p * (share.1 - share.0)
     case .behind(let s): lag = s; if abs(s - behind) >= 1 || s == 0 { behind = s }
-    case .warning(let text): say(text)
+    case .otherLanguage(let sp, let l, let file): suggest(sp, l, file)
+    case .warning(let text, let urgent):
+      if canMute, text.hasPrefix("Microphone access denied.") {
+        muted = true; string.level(.me, 0); bar.level(.me, 0)
+      }
+      if urgent, asked.contains(text) { return }
+      let quit = mode == .live && text.hasSuffix(" quit. Recording goes on.")
+      say(text, priority: urgent || quit ? .urgent : .quiet, quit ? [stopAction] : [])
     }
   }
   private func edit(_ sp: Speaker, _ change: (inout [Word]) -> Void) {
@@ -402,12 +554,17 @@ enum Panel: Equatable { case history, languages, about, dictation, primer(call: 
     player.open(s)
     if panel == .history { open(nil) }
   }
+  func newRecording() {
+    guard mode == .idle, !dictation.busy else { return }
+    renaming = nil; open(nil); show(nil)
+  }
   func rename(_ id: UUID, _ name: String) {
-    guard let i = sessions.firstIndex(where: { $0.id == id }) else { return }
     let t = name.trimmingCharacters(in: .whitespacesAndNewlines)
-    sessions[i].title = t.isEmpty ? nil : t
-    if page.session?.id == id { page.session?.title = sessions[i].title }
-    save([id])
+    let title = t.isEmpty ? nil : t
+    if page.session?.id == id { page.session?.title = title }
+    if old?.id == id { old?.title = title }
+    if let i = sessions.firstIndex(where: { $0.id == id }) { sessions[i].title = title; save([id]) }
+    else if let s = page.session, s.id == id, page.live, mode != .starting { keep(s) }
   }
   func delete(_ s: Session) {
     guard !(page.live && page.session?.id == s.id) else { return }

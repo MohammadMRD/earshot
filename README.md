@@ -61,6 +61,10 @@ A native SwiftUI app. It records your microphone as **Me** and the sound of the 
   </picture>
 </p>
 
+**See that it works.** A red badge in the menu bar shows the time and moves with the sound, and so does the Dock icon. If somebody speaks another language, a side goes silent or nobody has spoken for five minutes, Earshot tells you on top of any app and lets you switch the language or stop.
+
+**Stay in control.** Mute your own microphone for Earshot with <kbd>⌘</kbd><kbd>⇧</kbd><kbd>M</kbd>, name a meeting while it runs, scroll back to read earlier words, and start the next recording with one press.
+
 **Dictate anywhere.** Hold <kbd>⌃</kbd><kbd>⌥</kbd><kbd>Space</kbd> and speak, or press <kbd>⌃</kbd><kbd>⌥</kbd><kbd>D</kbd> to start and again to finish. Your words appear at the cursor while you speak, and Earshot corrects them there as it understands more. In apps that do not allow this, the text arrives when you finish. Cancel takes it back. Earshot never presses Return for you.
 
 <p align="center"><img src="docs/images/mac-dictation.png" width="420" alt="The floating dictation panel with live words, the time, Cancel and Finish"></p>
@@ -95,7 +99,7 @@ A native app in Kotlin and Jetpack Compose. It records with the screen off, read
 **Dictate into other apps.** There are two ways, both off until you turn them on under the keyboard icon at the top of the app:
 
 - **Voice keyboard.** Switch to it like to any other keyboard, tap or hold the key, and speak.
-- **Floating button.** It appears beside your own keyboard when a text field is active, so you can go on typing by hand. It uses Android's accessibility service.
+- **Floating button.** It appears beside your own keyboard when a text field is active, so you can go on typing by hand. It uses Android's accessibility service. Drag it anywhere, tap the microphone or hold it to talk, and tap the dots for the language and settings.
 
 Your words appear in the field while you speak and are corrected in place. If you type in between, Earshot leaves your text alone and continues at the cursor. Password fields are skipped, and Earshot never sends a message for you.
 

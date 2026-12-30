@@ -2,6 +2,30 @@
 
 Transcribes calls in any app, dictation and files, entirely on this Mac. Your microphone is **Me**, the call's sound is **Others**.
 
+## While recording
+
+The red menu bar item shows elapsed time and sound level. The bars flatten in silence. The Dock icon shows the same activity
+when the menu bar is crowded. With Reduce Motion on, the Dock keeps a still red dot.
+
+Choose a call app and use the microphone button beside it to decide whether Earshot records your side. Earshot remembers this
+choice. Starting with your microphone off skips microphone access. During a call, use the button beside Stop, the menu bar
+or Command-Shift-M to change it for this recording only. This affects Earshot alone. People in the call can still hear you.
+Dictation in another app works independently.
+
+Click the transcript title to rename it, even while recording. Return saves and Escape cancels. Clear the name to restore
+the automatic title. After a recording, choose New or press Command-N to return to the start screen. You can also press the
+record key to start another recording directly. The previous transcript stays in Transcripts.
+
+Scroll up to read earlier words. A dot on the down arrow means more words have arrived. Click the arrow, press Command-Down or
+scroll to the end to follow again. This also works while a file is being transcribed.
+
+When Earshot needs you, look for an amber exclamation mark. The window and menu have the same choices as the card that appears
+when you work in another app. After five minutes without words, Earshot asks whether to keep recording. Keep Recording gives you
+another fifteen quiet minutes. Earshot never stops on its own because of silence.
+
+If the spoken language changes, you can switch just that side of the call, downloading the pack first if needed. This leaves your
+language setting for future recordings alone.
+
 ## Build
 
 Needs the Xcode Command Line Tools, Node.js and [Rust](https://rustup.rs), from your `PATH` or in `.toolchain/`. Xcode itself is not needed with the
@@ -18,6 +42,9 @@ Runs on Apple silicon with macOS 15 or later. The list of language packs (names,
 
 The first test run downloads two language packs (69 MB) to `../web/.cache/`. `EARSHOT_CLIP`, `EARSHOT_EN_CLIP`, `EARSHOT_EN_PACK` and
 `EARSHOT_FA_PACK` name other files. The tap test records only a player that it starts and mutes itself. No test opens the microphone.
+
+For interface checks, run `build/Earshot.app/Contents/MacOS/Earshot --fake --check`. Add `--shots=<folder>` with an existing
+folder to save pictures of the recording indicators, messages and transcript. Use `--fake --measure` to sample CPU use.
 
 ## Permissions
 
@@ -53,7 +80,7 @@ is rebuilt, and asks again, only when `Devices.swift` or `TapTest.swift` changed
 - Whether system audio is allowed is asked through a private macOS function (`TCCAccessPreflight`), and helper processes are
   matched to apps through another (`responsibility_get_pid_responsible_for_pid`), because there is no public one. Without them
   Earshot falls back to a hint after ten seconds of silence while an app plays, and to process parents, paths and bundle ids.
-- The only network use is downloading language packs from huggingface.co.
+- The only network use is downloading language packs from huggingface.co and, once a day unless turned off in About, asking GitHub for the newest version.
 
 ## Licences
 

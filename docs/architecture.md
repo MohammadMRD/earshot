@@ -24,6 +24,7 @@ flowchart LR
 - **Tracks.** `Tracks.swift` puts both sides on one clock and writes them to disk as they arrive, so a crash leaves playable files.
 - **Recognition.** `Engine.swift` reads behind the writer. If it falls behind, text comes later, but no audio is lost.
 - **Interface.** `API.swift` is the line between the core and the SwiftUI app. `--fake` starts the app with a scripted core for development.
+- **Recording status.** `Bar.swift` samples sound levels for both the menu bar and the Dock. `Model.swift` chooses one notice and its actions for the window, menu and non-activating card. `Transcript.swift` follows incoming words or holds the reader’s place by speaker and time.
 - **Dictation.** `Dictation.swift` handles shortcuts and the floating panel. `LiveText.swift` updates the same field through Accessibility as you speak. If live editing is unavailable, `Dictation.swift` pastes the finished text or copies it for you.
 
 ## Android

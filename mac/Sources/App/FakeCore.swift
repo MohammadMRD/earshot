@@ -7,6 +7,7 @@ final class FakeCore: SpeechCore, @unchecked Sendable {
   let options: Options, root: URL
   nonisolated(unsafe) static var plan = [(wait: Double, fail: CoreError?)](), missing: Double?, flood = 0, readFails: CoreError?, readSlowly = false, mute = false, lag = false, running = 0  // for the checks: never send .started; recordings not yet stopped
   private let lock = NSLock()
+  private(set) weak var latest: Fake?
   private var have: Set<String>
 
   init(_ o: Options, root: URL) { options = o; self.root = root; have = o.installed ? ["en-ru-uk.tzf", "fa.tzf"] : [] }
@@ -64,15 +65,31 @@ final class FakeCore: SpeechCore, @unchecked Sendable {
 
   final class Fake: Recording, @unchecked Sendable {
     let id = UUID(); var task: Task<Void, Never>?, end: () -> RecordingFiles = { fatalError() }
+    private let lock = NSLock()
+    private var changes = [(Double, Bool)]()
+    var elapsed: () -> Double = { 0 }
+    var muted: Bool { lock.withLock { changes.last?.1 ?? false } }
+    func mute(_ on: Bool) { lock.withLock { changes.append((elapsed(), on)) } }
+    func heard(_ side: Speaker, _ words: [Word], until t: Double) -> [Word] {
+      let history = lock.withLock { changes }
+      return words.filter { w in w.start < t && (side == .others || history.last(where: { $0.0 <= w.start })?.1 != true) }
+    }
+    var stopError: CoreError?
     private var over = false
-    func stop() async throws -> RecordingFiles { if !over { over = true; FakeCore.running -= 1 }; task?.cancel(); await task?.value; try? await Task.sleep(for: .seconds(0.5)); return end() }
+    var send: @Sendable (CoreEvent) -> Void = { _ in }
+    private(set) var writes = [(Speaker, String)]()
+    func write(_ side: Speaker, in lang: String) { writes.append((side, lang)); send(.language(side, lang, nil)) }
+    func stop() async throws -> RecordingFiles { if !over { over = true; FakeCore.running -= 1 }; task?.cancel(); await task?.value; try? await Task.sleep(for: .seconds(0.5)); if let stopError { throw stopError }; return end() }
   }
   func record(_ source: Source, lang: String, onEvent: @escaping @Sendable (CoreEvent) -> Void) async throws -> any Recording {
     let step = Self.plan.isEmpty ? (wait: 0.4, fail: nil) : Self.plan.removeFirst()
     try await Task.sleep(for: .seconds(step.wait))
     if let e = step.fail { throw e }
-    if let e = options.deny { throw e }
+    let muted: Bool = if case .call(_, let muted) = source { muted } else { false }
+    if let e = options.deny, !(muted && e == .micDenied) { throw e }
     let call = source != .microphone, r = Fake(), all = lines(400), mine = call ? all : all.map { (Speaker.me, $0.1) }
+    if muted { r.mute(true) }
+    latest = r; r.send = onEvent
     Self.running += 1
     r.end = { [self] in files(root.appending(path: "Recordings/\(r.id.uuidString)"), [], call: call) }
     if Self.mute { return r }
@@ -90,8 +107,9 @@ final class FakeCore: SpeechCore, @unchecked Sendable {
     for s in call ? Speaker.allCases : [.me] { onEvent(.language(s, options.persian ? "fa" : "en", 0.95)) }
     let from = Date(), speed = options.speed
     let spoken = { Date().timeIntervalSince(from) * speed }
+    r.elapsed = spoken
     r.end = { [self] in
-      let t = spoken(), said = mine.map { ($0.0, $0.1.filter { $0.start < t }) }.filter { !$0.1.isEmpty }
+      let t = spoken(), said = mine.map { ($0.0, r.heard($0.0, $0.1, until: t)) }.filter { !$0.1.isEmpty }
       if let m = Self.missing { onEvent(.behind(m)) }
       if Self.lag { onEvent(.behind(12)) }
       for s in Speaker.allCases where call || s == .me { onEvent(.replace(s, said.filter { $0.0 == s }.flatMap(\.1))) }
@@ -100,13 +118,16 @@ final class FakeCore: SpeechCore, @unchecked Sendable {
     r.task = Task.detached {
       var line = 0, sent = 0, beat = 0
       while !Task.isCancelled, line < mine.count {
-        let t = spoken(), (who, words) = mine[line], heard = words.filter { $0.start < t }
+        let t = spoken(), (who, words) = mine[line], heard = r.heard(who, words, until: t)
         for s in call ? Speaker.allCases : [.me] {
-          let on = s == who && heard.last.map { $0.end > t } == true
+          let on = s == who && (s == .others || !r.muted) && heard.last.map { $0.end > t } == true
           onEvent(.level(s, on ? Float(0.03 + 0.10 * abs(sin(t * 9)) * abs(sin(t * 2.3))) : 0.0002))
         }
         if beat % 6 == 0 {
-          if heard.count == words.count, let e = words.last?.end, t > e + 0.2 { onEvent(.commit(who, Array(words[sent...]))); line += 1; sent = 0 }
+          if let e = words.last?.end, t > e + 0.2 {
+            if heard.count > sent { onEvent(.commit(who, Array(heard[sent...]))) }
+            line += 1; sent = 0
+          }
           else {
             if heard.count - sent > 7 { onEvent(.commit(who, Array(heard[sent..<(sent + 4)]))); sent += 4 }
             let rest = Array(heard[sent...])

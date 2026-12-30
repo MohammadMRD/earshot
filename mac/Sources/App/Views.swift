@@ -32,8 +32,8 @@ struct RootView: View {
     .foregroundStyle(Theme.ink.color).font(.ui(14)).tint(Theme.string.color)
     .ignoresSafeArea()
     .frame(minWidth: 480, minHeight: 560)
-    .onAppear { app.string.still = still }.onChange(of: still) { app.string.still = still }
-    .background(WindowWatch { app.string.visible = $0; page.guess.visible = $0; if $0 { app.bar.alert = false } })
+    .onAppear { app.string.still = still; app.bar.still = still }.onChange(of: still) { app.string.still = still; app.bar.still = still }
+    .background(WindowWatch { app.string.visible = $0; page.guess.visible = $0; if $0 { app.looked() } })
     .onDrop(of: [.fileURL], isTargeted: $dropping.animation(.easeOut(duration: 0.15))) { items in
       guard let item = items.first else { return false }
       _ = item.loadObject(ofClass: URL.self) { url, _ in if let url { Task { @MainActor in app.transcribe(url) } } }
@@ -51,6 +51,7 @@ struct WindowWatch: NSViewRepresentable {
     override func viewDidMoveToWindow() {
       token.map(NotificationCenter.default.removeObserver)
       guard let w = window else { change(false); return }
+      if Launch.has("--check") { w.alphaValue = 0; w.ignoresMouseEvents = true }
       if w.toolbar == nil { w.toolbar = NSToolbar(); w.toolbarStyle = .unified; w.titlebarSeparatorStyle = .none }  // centres the window buttons on the header
       change(w.occlusionState.contains(.visible) || Launch.shots != nil)
       token = NotificationCenter.default.addObserver(forName: NSWindow.didChangeOcclusionStateNotification, object: w, queue: .main) { [weak self] _ in
@@ -84,10 +85,11 @@ struct Header: View {
   @EnvironmentObject var app: AppModel
   let wide: Bool
   private var status: String {
+    if app.muted || app.mode == .idle && app.callApp != nil && app.startMuted { return "Your microphone is off" }
     if app.behind >= 5 { return "Writing \(clock(app.behind)) behind" }
     return switch app.mode {
     case .starting: "Starting"
-    case .live: app.page.session?.kind == .call ? "Recording you and \(app.page.session?.app ?? "the call")" : "Recording your microphone"
+    case .live: app.page.session?.kind == .call ? !wide ? "Recording a call" : "Recording you and \(app.page.session?.app ?? "the call")" : "Recording your microphone"
     case .stopping: "Finishing the text"
     case .file: "Transcribing"
     case .idle: !app.loaded ? "Starting" : app.ready ? "Ready for offline use" : "Needs a language pack"
@@ -139,7 +141,7 @@ struct Opening: View {
           Text(app.callApp == nil ? "Say something." : "Join the call.").font(.ui(min(68, size.width * 0.105), 600)).tracking(-2).accessibilityAddTraits(.isHeader)
             .contentTransition(.opacity)
           Text(app.callApp == nil ? "Press Record and speak, or open an audio or video file. You can drop one here too."
-               : "Press Record when it starts. Your microphone becomes Me, and \(app.callApp == "" ? "everything this Mac plays" : app.appName) becomes Others.")
+               : app.startMuted ? "Earshot records only the call. Your call still hears you." : "Press Record when it starts. Your microphone becomes Me, and \(app.callApp == "" ? "everything this Mac plays" : app.appName) becomes Others.")
             .font(.ui(17)).lineSpacing(5).foregroundStyle(Theme.muted.color).multilineTextAlignment(.center).frame(maxWidth: 400).fixedSize(horizontal: false, vertical: true)
         }
         .modifier(FocusIn()).id(app.callApp == nil)
@@ -159,7 +161,8 @@ struct SessionView: View {
       VStack(spacing: 0) {
         HStack(spacing: 0) {
           VStack(alignment: .leading, spacing: 1) {
-            Text(s.name).font(.ui(15, 600)).lineLimit(1).truncationMode(.middle)
+            TranscriptTitle(session: s, editing: Binding(get: { app.renaming == s.id }, set: { app.renaming = $0 ? s.id : nil }))
+              .id(s.id)
             HStack(spacing: 10) {
               if let l = s.lang { Text(langName(l)).fontWeight(.medium) }
               Text(when(s.at)); if !page.live, s.duration > 0 { Text(clock(s.duration)) }
@@ -167,7 +170,11 @@ struct SessionView: View {
             .font(.ui(13, tabular: true)).foregroundStyle(Theme.muted.color).lineLimit(1)
           }
           Spacer(minLength: 8)
-          if !page.live { tools(s) }
+          if !page.live {
+            Button { app.newRecording() } label: { Label("New", systemImage: "plus") }
+              .buttonStyle(Pill(kind: .soft)).help("New recording").accessibilityLabel("New recording").disabled(app.dictation.busy)
+          }
+          tools(s)
         }
         .frame(maxWidth: 696).padding(.horizontal, 28).frame(height: 52).padding(.top, 6)
         if let gap = s.missing, !page.live {
@@ -178,7 +185,7 @@ struct SessionView: View {
           .padding(.leading, 16).padding([.trailing, .vertical], 8).background(Theme.secondary.color, in: RoundedRectangle(cornerRadius: 18)).frame(maxWidth: 712).padding(.horizontal, 18).padding(.vertical, 4)
         }
         ZStack(alignment: .top) {
-          TranscriptText(page: page, guess: page.guess, player: app.player, still: still)
+          TranscriptText(page: page, guess: page.guess, player: app.player, still: still, toast: app.toast != nil)
           if s.isEmpty, !page.live, s.missing == nil { Text("No speech recognized.").font(.ui(17)).foregroundStyle(Theme.muted.color).padding(.top, 24) }
         }
       }
@@ -192,8 +199,8 @@ struct SessionView: View {
   @ViewBuilder private func tools(_ s: Session) -> some View {
     let quiet = Pill(tint: Theme.muted.color, icon: !wide)
     Group {
-      if s.files != nil { PlayButton(player: app.player, wide: wide) }
-      if !s.isEmpty {
+      if !page.live, s.files != nil { PlayButton(player: app.player, wide: wide) }
+      if !page.live, !s.isEmpty {
         Button { app.copy(s); copied = true; Task { try? await Task.sleep(for: .seconds(1.6)); copied = false } } label: {
           tool(copied ? "Copied" : "Copy", copied ? "checkmark" : "doc.on.doc").contentTransition(.symbolEffect(.replace))
         }
@@ -201,8 +208,11 @@ struct SessionView: View {
         Button { app.export(s) } label: { tool("Save text", "arrow.down.to.line") }
       }
       Menu {
-        if s.files != nil { Button("Show Audio in Finder") { app.reveal(s) } }
-        Button("Delete", role: .destructive) { app.delete(s) }
+        Button("Rename…") { app.renaming = s.id }
+        if !page.live {
+          if s.files != nil { Button("Show Audio in Finder") { app.reveal(s) } }
+          Button("Delete", role: .destructive) { app.delete(s) }
+        }
       } label: { Image(systemName: "ellipsis").font(.system(size: 14, weight: .medium)) }
         .menuStyle(.button).menuIndicator(.hidden).buttonStyle(Pill(tint: Theme.muted.color, icon: true)).fixedSize().accessibilityLabel("More")
     }
@@ -232,10 +242,11 @@ struct Dock: View {
       ZStack {
         SoundString(motion: app.string, rings: offer == nil)
         if call, app.mode == .live {
-          HStack { Text("Others").foregroundStyle(Theme.string.color); Spacer(); Text("Me").foregroundStyle(Theme.danger.color) }
+          HStack { Text("Others").foregroundStyle(Theme.string.color); Spacer(); Text(app.muted ? "Your microphone is off" : "Me").foregroundStyle(Theme.danger.color) }
             .font(.ui(13, 600)).padding(.horizontal, 22).offset(y: -46).transition(.opacity).accessibilityHidden(true)
         }
         Key(offer: offer, loading: loading, failed: load?.error != nil)
+        if app.canMute { MicButton(off: app.muted).offset(x: 86) }
       }
       .frame(height: 128)
       Group {
@@ -257,7 +268,7 @@ struct Key: View {
   private var action: String { "\(app.mode) \(app.run) \(offer?.file ?? "") \(loading)" }
   private var name: String {
     if let offer { return loading ? "Cancel" : failed ? "Try again" : "Download \(megabytes(offer.bytes))" }
-    return switch app.mode { case .idle: "Record"; case .starting: "Cancel recording"; case .live: "Stop recording"; case .stopping: "Finishing"; case .file: "Cancel transcription" }
+    return switch app.mode { case .idle: app.page.session == nil ? "Record" : "New recording"; case .starting: "Cancel recording"; case .live: "Stop recording"; case .stopping: "Finishing"; case .file: "Cancel transcription" }
   }
   private var busy: Bool { app.mode == .stopping }
 
@@ -309,19 +320,35 @@ struct Lamp: View {
   }
 }
 
+struct MicButton: View {
+  @EnvironmentObject var app: AppModel
+  let off: Bool
+  var body: some View {
+    Button { app.toggleMic() } label: {
+      Image(systemName: off ? "mic.slash.fill" : "mic.fill").font(.system(size: 19, weight: .medium))
+        .frame(width: 44, height: 44)
+    }
+    .buttonStyle(Pill(kind: off ? .filled : .soft, icon: true))
+    .accessibilityLabel(app.micCommand).help("Only stops Earshot. Your call still hears you.")
+  }
+}
+
 struct Controls: View {
   @EnvironmentObject var app: AppModel
   var body: some View {
     let idle = app.mode == .idle
     HStack(spacing: 0) {
-      SourceMenu().frame(maxWidth: .infinity, alignment: .leading).opacity(idle ? 1 : 0).disabled(!idle)
+      HStack(spacing: 0) {
+        SourceMenu()
+        if idle && app.callApp != nil { MicButton(off: app.startMuted) }
+      }.frame(maxWidth: .infinity, alignment: .leading).opacity(idle ? 1 : 0).disabled(!idle)
       HStack(spacing: 8) {
         switch app.mode {
         case .starting: Swap(text: "Cancel")
         case .stopping: Shiny(text: "Finishing")
         case .live: Swap(text: "Stop"); Elapsed(from: app.startedAt)
         case .file: Swap(text: "Cancel"); Text("\(Int(app.progress * 100))%").fontWeight(.regular).foregroundStyle(Theme.muted.color).contentTransition(.numericText(value: app.progress)).animation(Theme.key, value: app.progress)
-        case .idle: Swap(text: "Record")
+        case .idle: Swap(text: app.page.session == nil ? "Record" : "New recording")
         }
       }
       .font(.ui(17, 600, tabular: true)).fixedSize().accessibilityHidden(true)
@@ -419,7 +446,7 @@ struct Notices: View {
             [("Save text", { app.exportUnsaved() }), ("Try again", { app.retrySaving() })], close: nil)
       }
       if let n = app.notice {
-        row(n.text, bad: n.bad, n.actions.map { a in (a.0, { app.dismissNotice(); a.1() }) }, close: { app.closeNotice() })
+        row(n.text, bad: n.bad, n.actions, close: { app.closeNotice() })
           .id(n.id).transition(.opacity.combined(with: .offset(y: -12)).combined(with: .scale(scale: 0.98)))
       }
     }

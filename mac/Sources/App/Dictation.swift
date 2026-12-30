@@ -132,6 +132,7 @@ import EarshotCore
     guard on else { return }
     hiding?.cancel()
     guard app.ready else { return say("Open Earshot and download a language first.", bad: true) }
+    app.updates.interrupt(); app.updates.schedule()
     let h = Hold(k, after: last); h.target = front()
     hold = h; last = h; words = []; guess = []; since = nil
     withAnimation(Theme.key) { kind = k }
@@ -188,13 +189,13 @@ import EarshotCore
     let shown = hold === h
     switch e {
     case .started: if shown, !h.released.isOpen { since = Date(); string.mode = .live(call: false); show(.listening) }
-    case .level(_, let v): if shown { string.level(.me, v) }
+    case .level(_, let v): if shown { string.level(.me, v); app.bar.mic = v }
     case .partial(_, let open, let tail): h.guess = open + tail
     case .commit(_, let w): h.words += w; h.guess = []
     case .replace(_, let w): h.words = w; h.guess = []
     case .reset: h.words = []; h.guess = []
     case .behind(let s): h.missing = s
-    case .warning(let text): h.warning = text
+    case .warning(let text, _): h.warning = text
     default: break
     }
     if case .level = e { return }
@@ -520,6 +521,7 @@ enum Clipboard {
     leaving?.cancel()
     if !isVisible, let s = NSScreen.main { setFrameOrigin(NSPoint(x: s.visibleFrame.midX - Self.size.width / 2, y: s.visibleFrame.minY + 24)) }
     motion.visible = true
+    if Launch.has("--check") { alphaValue = 0 }
     orderFrontRegardless()
   }
   func leave() {

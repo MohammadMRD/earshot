@@ -24,7 +24,7 @@ struct Panels: View {
           case .history: HistoryList()
           case .languages: LanguageList()
           case .dictation: DictationSettings(dictation: app.dictation)
-          case .about: About()
+          case .about: ScrollView { About(updates: app.updates) }
           case .primer(let call): Primer(call: call)
           }
         }
@@ -58,6 +58,62 @@ struct SearchField: View {
   }
 }
 
+/// Clicking empty space or a button need not move keyboard focus on macOS.
+private struct OutsideClick: NSViewRepresentable {
+  let save: () -> Void
+  final class Watch: NSView {
+    var monitor: Any?, save: () -> Void = {}
+    override func viewDidMoveToWindow() {
+      if let monitor { NSEvent.removeMonitor(monitor); self.monitor = nil }
+      guard window != nil else { return }
+      monitor = NSEvent.addLocalMonitorForEvents(matching: .leftMouseDown) { [weak self] e in
+        if let self, e.window === self.window, !self.bounds.contains(self.convert(e.locationInWindow, from: nil)) { self.save() }
+        return e
+      }
+    }
+  }
+  func makeNSView(context: Context) -> Watch { Watch() }
+  func updateNSView(_ v: Watch, context: Context) { v.save = save }
+}
+
+struct TranscriptTitle: View {
+  @EnvironmentObject var app: AppModel
+  let session: Session
+  @Binding var editing: Bool
+  @State private var name = ""
+  @State private var over = false
+  @FocusState private var typing: Bool
+
+  private func save() {
+    guard editing else { return }
+    editing = false
+    app.rename(session.id, name)
+  }
+  var body: some View {
+    Group {
+      if editing {
+        TextField("Name", text: $name).textFieldStyle(.plain).focused($typing)
+          .background(Theme.secondary.color, in: RoundedRectangle(cornerRadius: 5))
+          .onAppear { name = session.name; typing = true }
+          .background(OutsideClick { save() })
+          .onSubmit { save() }.onExitCommand { editing = false }
+          .onChange(of: typing) { if !typing { save() } }
+          .onDisappear { save() }
+      } else {
+        HStack(spacing: 4) {
+          Text(session.name).lineLimit(1).truncationMode(.middle)
+          if over { Image(systemName: "pencil").font(.system(size: 12)) }
+        }
+        .contentShape(Rectangle()).help("Rename")
+        .onHover { inside in over = inside; if inside { NSCursor.iBeam.set() } else { NSCursor.arrow.set() } }
+        .onTapGesture { over = false; editing = true }
+        .accessibilityAction(named: "Rename") { editing = true }
+      }
+    }
+    .font(.ui(15, 600)).environment(\.layoutDirection, hasArabic(editing ? name : session.name) ? .rightToLeft : .leftToRight)
+  }
+}
+
 struct HistoryList: View {
   @EnvironmentObject var app: AppModel
   @State private var query = ""
@@ -80,16 +136,13 @@ struct HistoryList: View {
     let s: Session
     @Binding var renaming: UUID?
     @State private var over = false
-    @State private var name = ""
-    @FocusState private var typing: Bool
     @FocusState private var here: Bool
     var body: some View {
       let live = app.page.live && app.page.session?.id == s.id
       HStack(alignment: .top, spacing: 8) {
         VStack(alignment: .leading, spacing: 2) {
           if renaming == s.id {
-            TextField("Name", text: $name).textFieldStyle(.plain).font(.ui(15, 600)).focused($typing).onSubmit { app.rename(s.id, name); renaming = nil }.onExitCommand { renaming = nil }
-              .onAppear { name = s.name; typing = true }.onChange(of: typing) { if !typing, renaming == s.id { app.rename(s.id, name); renaming = nil } }
+            TranscriptTitle(session: s, editing: Binding(get: { renaming == s.id }, set: { renaming = $0 ? s.id : nil }))
           } else { Text(s.name).font(.ui(15, 600)).lineLimit(1).truncationMode(.middle) }
           Text("\(s.at.formatted(date: .abbreviated, time: .shortened))\(s.duration > 0 ? ", \(clock(s.duration))" : "")").font(.ui(12.5, tabular: true)).foregroundStyle(Theme.muted.color)
           let first = s.turns.first.map { plain(Array($0.words.prefix(24))) } ?? "No speech recognized."
@@ -204,10 +257,21 @@ struct Primer: View {
 }
 
 struct About: View {
+  @ObservedObject var updates: Updates
   var body: some View {
     VStack(alignment: .leading, spacing: 16) {
-      Mark().frame(height: 50)
-      Text("Everything runs on this Mac. Your microphone, your calls, your files and the text they produce are never sent anywhere. The connection is only used to download the language packs you pick, from huggingface.co.")
+      HStack {
+        Mark().frame(height: 36)
+        Text("Earshot \(updates.installed)").font(.ui(17, 600))
+        Spacer()
+        Button(updates.checking ? "Checking…" : "Check now") { Task { await updates.check(manual: true) } }
+          .buttonStyle(Pill(kind: .soft)).disabled(updates.checking)
+      }
+      Toggle("Check for updates once a day", isOn: $updates.daily).toggleStyle(.switch)
+      if !updates.status.isEmpty { Text(verbatim: updates.status).font(.ui(15, 600)) }
+      if !updates.notes.isEmpty { Text(verbatim: updates.notes).lineLimit(3) }
+      Text("Earshot checks GitHub for a list of versions once a day when idle. GitHub sees your IP address like any web server. Turn off daily checks above.")
+      Text("Audio, files and text stay on this Mac. Language packs you choose come from huggingface.co.")
       Text("Recordings and transcripts are kept in your Library, in Application Support, until you delete them.")
       Text("Speech recognition is based on [tinyasr](https://github.com/dkaraush/tinyasr). Earshot is free software under the GPL-3.0: [source code](https://github.com/MohammadMRD/earshot). The Onest and Vazirmatn fonts are under the SIL Open Font License.")
       Button("Show licenses") { if let u = Bundle.main.resourceURL { NSWorkspace.shared.activateFileViewerSelecting([u.appending(path: "Licenses"), u.appending(path: "Fonts")]) } }.buttonStyle(Pill(kind: .soft))

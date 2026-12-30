@@ -30,7 +30,7 @@ enum Launch {
     Window("Earshot", id: "main") { RootView(page: app.page).environmentObject(app) }
       .windowStyle(.hiddenTitleBar).defaultSize(width: 960, height: 740).windowResizability(.contentMinSize).defaultLaunchBehavior(.presented)
       .commands { Commands(app: app, page: app.page) }
-    MenuBarExtra { BarMenu(bar: app.bar).environmentObject(app) } label: { BarLabel(bar: app.bar) { app.showWindow = $0 } }
+    MenuBarExtra { BarMenu(bar: app.bar).environmentObject(app) } label: { BarLabel(bar: app.bar) }
   }
 }
 
@@ -40,7 +40,7 @@ final class Delegate: NSObject, NSApplicationDelegate {
   func applicationDidFinishLaunching(_ n: Notification) {
     let app = Self.model
     Task { await app.start(); if Launch.fake { await Director(app: app).run() } else if let files = Launch.value("--check-live") { await Director(app: app).checkLive(files.components(separatedBy: ",")) } }
-    NotificationCenter.default.addObserver(forName: NSApplication.didBecomeActiveNotification, object: nil, queue: .main) { _ in MainActor.assumeIsolated { app.refreshApps() } }
+    NotificationCenter.default.addObserver(forName: NSApplication.didBecomeActiveNotification, object: nil, queue: .main) { _ in MainActor.assumeIsolated { app.refreshApps(); app.looked() } }
   }
   /// Closing the window leaves a recording running; the menu bar item shows it.
   func applicationShouldTerminateAfterLastWindowClosed(_ a: NSApplication) -> Bool { false }
@@ -61,11 +61,17 @@ final class Delegate: NSObject, NSApplicationDelegate {
 }
 
 struct Commands: SwiftUI.Commands {
+  @Environment(\.openWindow) private var openWindow
   @ObservedObject var app: AppModel
   @ObservedObject var page: Page
   private var mine: Session? { page.live ? nil : page.session }
   var body: some SwiftUI.Commands {
-    CommandGroup(replacing: .newItem) { Button("Open Audio or Video…") { app.importing = true }.keyboardShortcut("o").disabled(app.mode != .idle || !app.ready) }
+    CommandGroup(replacing: .newItem) {
+      Button("New Recording") { app.newRecording(); openWindow(id: "main"); NSApp.activate() }
+        .keyboardShortcut("n").disabled(app.mode != .idle || app.dictation.busy)
+      Button("Open Audio or Video…") { app.importing = true }.keyboardShortcut("o").disabled(app.mode != .idle || !app.ready)
+      Button("Rename…") { openWindow(id: "main"); app.open(nil); app.renaming = page.session?.id }.disabled(page.session == nil)
+    }
     CommandGroup(replacing: .saveItem) {
       Button("Save Text…") { if let s = mine { app.export(s) } }.keyboardShortcut("s").disabled(mine?.isEmpty ?? true)
       Button("Show Audio in Finder") { if let s = mine { app.reveal(s) } }.keyboardShortcut("r", modifiers: [.command, .shift]).disabled(mine?.files == nil)
@@ -81,6 +87,7 @@ struct Commands: SwiftUI.Commands {
       Button("Find…") { let i = NSMenuItem(); i.tag = NSTextFinder.Action.showFindInterface.rawValue; NSApp.keyWindow?.contentView?.words?.performTextFinderAction(i) }.keyboardShortcut("f").disabled(page.session == nil)
     }
     CommandMenu("Recording") {
+      if app.canMute { Button(app.micCommand) { app.toggleMic() }.keyboardShortcut("m", modifiers: [.command, .shift]) }
       Button(app.mode == .live ? "Stop" : app.mode == .starting ? "Cancel" : app.mode == .file ? "Cancel Transcription" : "Record") { if NSApp.currentEvent?.type != .keyDown || NSApp.currentEvent?.isARepeat == false { app.press() } }
         .keyboardShortcut("r").disabled(!app.ready && app.mode == .idle || app.mode == .stopping)
       Divider()
@@ -93,7 +100,13 @@ struct Commands: SwiftUI.Commands {
       Button("Dictation") { app.open(app.panel == .dictation ? nil : .dictation) }.keyboardShortcut("d", modifiers: [.command, .shift])
       Divider()
     }
-    CommandGroup(replacing: .appInfo) { Button("About Earshot") { app.open(.about) } }
+    CommandGroup(replacing: .appInfo) {
+      Button("About Earshot") { openWindow(id: "main"); app.open(.about) }
+      Button("Check for Updates…") {
+        openWindow(id: "main"); app.open(.about)
+        Task { await app.updates.check(manual: true) }
+      }
+    }
     CommandGroup(replacing: .help) {}
   }
 }
@@ -103,16 +116,9 @@ extension NSView {
 
 struct BarLabel: View {
   @ObservedObject var bar: Bar  // not a TimelineView: in a status item that never stops laying itself out
-  let ready: (@escaping () -> Void) -> Void
-  @Environment(\.openWindow) private var openWindow
   var body: some View {
-    face.onAppear { ready { openWindow(id: "main"); if !Launch.fake { NSApp.activate() } } }
-  }
-  @ViewBuilder private var face: some View {
-    if bar.alert { HStack { Image(systemName: "exclamationmark.triangle.fill"); if let t = bar.elapsed { Text(clock(t)).monospacedDigit() } }.accessibilityLabel("Earshot needs attention") }
-    else if let t = bar.elapsed {
-      HStack { Image(systemName: "record.circle.fill"); Text(clock(t)).monospacedDigit() }.accessibilityLabel("Earshot, recording")
-    } else if bar.dictating { Image(systemName: "mic.fill").accessibilityLabel("Earshot, dictating") }
+    if let image = bar.image { Image(nsImage: image).renderingMode(.original).accessibilityLabel(bar.face.rawValue + (bar.muted ? ", your microphone is off" : "")) }
+    else if bar.unread { Image(systemName: "exclamationmark.triangle.fill").accessibilityLabel("Earshot needs attention") }
     else { Image(systemName: "waveform").accessibilityLabel("Earshot") }
   }
 }
@@ -122,8 +128,16 @@ struct BarMenu: View {
   private func window() { openWindow(id: "main"); NSApp.activate() }
   @ObservedObject var bar: Bar
   var body: some View {
-    if let n = app.notice { Button(n.text.count > 90 ? n.text.prefix(88) + "…" : n.text) { window() }; Divider() }
+    if let n = app.notice { Button(n.text.count > 90 ? n.text.prefix(88) + "…" : n.text) { window() }
+      ForEach(Array(n.actions.enumerated()), id: \.offset) { _, action in Button(action.0, action: action.1) }
+      Button("Dismiss Message") { app.closeNotice() }
+      Divider()
+    }
     if bar.dictating { Text("Dictating"); Button("Finish Dictation") { app.dictation.finish() }; Button("Cancel Dictation") { app.dictation.cancel() }; Divider() }
+    if app.canMute {
+      if app.muted { Text("Your microphone is off") }
+      Button(app.micCommand) { app.toggleMic() }
+    }
     switch app.mode {
     case .live: Text(app.page.session?.kind == .call ? "Recording a call" : "Recording"); Button("Stop") { app.press() }
     case .starting: Text("Starting"); Button("Cancel") { app.press() }
@@ -132,7 +146,7 @@ struct BarMenu: View {
     case .idle:
       Text(app.ready ? "Ready" : "Needs a language pack")
       if app.ready { Button(app.callApp == nil ? "Record Microphone" : "Record Call: \(app.appName)") {
-        if !app.prefs.bool(forKey: app.callApp == nil ? "primedMic" : "primedCall") { window() }  // the explanation is shown there
+        if !(app.callApp != nil && app.startMuted), !app.prefs.bool(forKey: app.callApp == nil ? "primedMic" : "primedCall") { window() }  // the explanation is shown there
         app.press()
       } }
     }
@@ -200,6 +214,8 @@ struct BarMenu: View {
     setbuf(stdout, nil)
     var bad = 0
     func expect(_ ok: Bool, _ what: String) { print(ok ? "ok  " : "FAIL", what); if !ok { bad += 1 } }
+    await checkUpdates(expect)
+    await checkRecording(expect)
     final class Field: Spot, @unchecked Sendable {
       private let lock = NSLock()
       private var contents: String, available = true
@@ -301,10 +317,16 @@ struct BarMenu: View {
     let final = await writer.show(w("two"), in: 1, find: { _ in nil }, last: true)
     if case .placed = await writer.settle(final) { expect(delayed.text == "onetwo ", "retries unreadable fields and waits for delayed corrections") }
     else { expect(false, "delayed corrections settle") }
-    let b = NSPasteboard(name: .init("local.earshot.check")), rich = NSPasteboard.PasteboardType.rtf, own = NSPasteboard.PasteboardType("local.earshot.odd")
+    let b = NSPasteboard.withUniqueName(), rich = NSPasteboard.PasteboardType.rtf, own = NSPasteboard.PasteboardType("local.earshot.odd")
     func fill() { b.clearContents(); let i = NSPasteboardItem(), j = NSPasteboardItem(); i.setString("before", forType: .string); i.setData(Data("{\\rtf1 before}".utf8), forType: rich); j.setData(Data([1, 2, 3]), forType: own); b.writeObjects([i, j]); for x in b.pasteboardItems ?? [] { for t in x.types { _ = x.data(forType: t) } } }
     fill()
-    guard let kept = await Clipboard.save(b) else { print("FAIL the clipboard cannot be saved"); exit(1) }
+    // Give the background reader time to run on a busy machine. The timeout check below
+    // exercises the short deadline separately.
+    func snapshot() async -> Clipboard.Kept {
+      guard let saved = await Clipboard.save(b, within: 3) else { print("FAIL the private pasteboard cannot be saved"); exit(1) }
+      return saved
+    }
+    let kept = await snapshot()
     let mark = Clipboard.lend("سلام Android ", to: b)
     expect(Clipboard.quiet.prefix(2).allSatisfy { b.types!.contains($0) }, "lent text is marked transient and concealed")
     let view = NSTextView(frame: NSRect(x: 0, y: 0, width: 300, height: 100)); view.string = "ab"; view.setSelectedRange(NSRange(location: 1, length: 0))
@@ -312,14 +334,14 @@ struct BarMenu: View {
     expect(view.string == "aسلام Android b", "it lands once, at the cursor")
     var t0 = Date(), gave = await Clipboard.settle(mark, kept, on: b)
     expect(gave && Date().timeIntervalSince(t0) >= 1, "11: whoever reads first, the clipboard stays lent for a second")
-    let again = await Clipboard.save(b); expect(again?.items == kept.items && b.pasteboardItems?.count == 2 && b.pasteboardItems?[1].data(forType: own) == Data([1, 2, 3]) && b.pasteboardItems?[0].data(forType: rich) != nil, "every item and type comes back")
-    fill(); var old = await Clipboard.save(b)!, unread = Clipboard.lend("nobody wants me ", to: b); gave = await Clipboard.settle(unread, old, on: b, most: 0.5)
+    let again = await snapshot(); expect(again.items == kept.items && b.pasteboardItems?.count == 2 && b.pasteboardItems?[1].data(forType: own) == Data([1, 2, 3]) && b.pasteboardItems?[0].data(forType: rich) != nil, "every item and type comes back")
+    fill(); var old = await snapshot(), unread = Clipboard.lend("nobody wants me ", to: b); gave = await Clipboard.settle(unread, old, on: b, most: 0.5)
     expect(!gave && b.string(forType: .string) == "nobody wants me", "3: text nobody took stays on the clipboard, never the old content")
-    fill(); old = await Clipboard.save(b)!; unread = Clipboard.lend("spoken ", to: b); b.clearContents(); b.setString("copied meanwhile", forType: .string); gave = await Clipboard.settle(unread, old, on: b, most: 0.3)
+    fill(); old = await snapshot(); unread = Clipboard.lend("spoken ", to: b); b.clearContents(); b.setString("copied meanwhile", forType: .string); gave = await Clipboard.settle(unread, old, on: b, most: 0.3)
     expect(!gave && b.string(forType: .string) == "spoken", "3: not even another copy makes it vanish")
-    fill(); old = await Clipboard.save(b)!; let taken = Clipboard.lend("x", to: b); _ = b.string(forType: .string); b.clearContents(); b.setString("copied meanwhile", forType: .string); gave = await Clipboard.settle(taken, old, on: b, least: 0.1)
+    fill(); old = await snapshot(); let taken = Clipboard.lend("x", to: b); _ = b.string(forType: .string); b.clearContents(); b.setString("copied meanwhile", forType: .string); gave = await Clipboard.settle(taken, old, on: b, least: 0.1)
     expect(gave && b.string(forType: .string) == "copied meanwhile", "something copied after the paste is left alone")
-    b.clearContents(); let none = await Clipboard.save(b)!, last = Clipboard.lend("x", to: b); expect(Clipboard.restore(none, to: b, ifStill: last.count) && b.string(forType: .string) == nil, "an empty clipboard ends empty")
+    b.clearContents(); let none = await snapshot(), last = Clipboard.lend("x", to: b); expect(Clipboard.restore(none, to: b, ifStill: last.count) && b.string(forType: .string) == nil, "an empty clipboard ends empty")
     final class Slow: NSObject, NSPasteboardItemDataProvider { let wait: Double; init(_ w: Double) { wait = w }; func pasteboard(_ p: NSPasteboard?, item: NSPasteboardItem, provideDataForType t: NSPasteboard.PasteboardType) { if wait > 0 { Thread.sleep(forTimeInterval: wait); item.setString("late", forType: t) } } }
     let never = Slow(0), hole = NSPasteboardItem(); hole.setDataProvider(never, forTypes: [own]); b.clearContents(); b.writeObjects([hole])
     let whole = await Clipboard.save(b); expect(whole == nil, "10: a part that cannot be read means the clipboard is not borrowed")
@@ -377,8 +399,8 @@ struct BarMenu: View {
     let first = app.sessions[0]; app.adopt(Session(kind: .dictation, me: Array(words.prefix(3)))); app.delete(first); app.toast("Something else happened.")
     expect(app.toast?.undo != nil && app.notice?.text == "Something else happened.", "14: another message leaves the undo alone"); app.delete(app.sessions[0]); app.toast?.undo?(); expect(app.sessions.count == 2 && files().count == 2, "14: two deletions, one undo")
     // 15, 21
-    app.string.visible = false; app.say("Hidden."); expect(app.bar.alert, "15: a message nobody can see marks the menu bar"); app.dismissNotice(); expect(!app.bar.alert, "15: until it is read"); app.string.visible = true
-    var shown = 0; let open = app.showWindow; app.showWindow = { shown += 1 }; window?.orderOut(nil); FakeCore.plan = [(0.1, .micDenied)]; await app.record(); expect(shown == 1 && app.notice?.bad == true, "15: a start that fails opens the window"); app.showWindow = open; window?.orderFrontRegardless()
+    app.string.visible = false; app.say("Hidden."); expect(app.bar.unread && !app.bar.alert, "15: a message nobody can see marks the menu bar"); app.dismissNotice(); expect(!app.bar.unread, "15: until it is read"); app.string.visible = true
+    window?.orderOut(nil); FakeCore.plan = [(0.1, .micDenied)]; await app.record(); expect(!NSApp.isActive && app.notice?.priority == .failure && app.bar.alert, "15: a failed start offers help without taking focus")
     // 6: Cancel reaches a start that is still waiting for macOS
     FakeCore.plan = [(30, nil)]; let waiting = Task { await app.record() }; await wait(0.3); app.press(); let asked = Date(); await waiting.value; expect(Date().timeIntervalSince(asked) < 1 && app.mode == .idle && FakeCore.running == 0, "6: Cancel ends a start that is still waiting")
     for s in app.sessions { app.delete(s) }; app.dismissToast(); app.dismissNotice(); app.show(nil); app.callApp = nil; try? FileManager.default.removeItem(at: app.root.appending(path: "Recordings"))
@@ -402,7 +424,7 @@ struct BarMenu: View {
     var only: String?; d.insert = { t, _, why in only = why; typed.append(t); return why.map { .copied($0) } ?? .inserted }
     d.press(); await wait(2); expect(app.bar.dictating, "4: the menu bar shows a dictation"); down = false; await wait(0.3); expect(d.phase != .listening, "4: the key is up, so the hold ends without a release"); await wait(1.5)
     expect(typed.count == 2 && only == nil && FakeCore.running == 0 && !app.bar.dictating, "4: with its text, and the microphone closed"); down = true
-    d.press(); await wait(2); d.pause(true); await wait(1.2); expect(typed.count == 3 && only != nil && FakeCore.running == 0, "4: opening the shortcut setting ends it too, and copies the text"); d.pause(false)
+    d.press(); await wait(2); d.pause(true); await d.wrapUp(); expect(typed.count == 3 && only != nil && FakeCore.running == 0, "4: opening the shortcut setting ends it too, and copies the text"); d.pause(false)
     // 5: an earlier hold cannot touch a later one
     FakeCore.plan = [(1.0, .micMissing), (0.1, nil)]
     d.press(); await wait(0.1); d.release(); await wait(0.1); d.press(); await wait(2.2); expect(d.phase == .listening && !d.words.isEmpty || !d.guess.isEmpty, "5: a failed earlier start leaves the running one alone"); d.release(); await wait(1.2); expect(typed.count == 4 && FakeCore.running == 0, "5: and its text arrives")
@@ -475,12 +497,12 @@ struct BarMenu: View {
     print(String(format: "     %.0f%% CPU while 1000 words a second arrive", used / 6 * 100))
     typed = ["x"]
     d.insert = { _, _, _ in .copied("A password field is active.") }
-    d.press(); await wait(2.5); d.release(); await wait(1); expect(d.phase == .said("A password field is active. The text is copied: press ⌘V to paste it.", bad: false), "a fallback says so")
+    d.press(); await wait(2.5); d.release(); await d.wrapUp(); expect(d.phase == .said("A password field is active. The text is copied: press ⌘V to paste it.", bad: false), "a fallback says so")
     d.insert = { t, _, _ in typed.append(t); return .inserted }
-    app.prefs.set(true, forKey: "primedMic"); app.prefs.set(true, forKey: "primedCall"); app.callApp = "com.microsoft.teams2"; await app.record(); await wait(2)
+    app.prefs.set(true, forKey: "primedMic"); app.prefs.set(true, forKey: "primedCall"); app.callApp = "com.microsoft.teams2"; app.startMuted = true; await app.record(); await wait(2)
     d.press(); await wait(2.5); d.release(); await wait(1.2)
-    expect(typed.count == 2 && app.mode == .live && app.page.live, "works during a call"); let n = app.page.session!.me.count + app.page.session!.others.count; await wait(4)
-    expect(app.page.session!.me.count + app.page.session!.others.count > n, "the call goes on"); await app.stop(); expect(app.sessions.count == 1 && left() == 1, "only the call is kept")
+    expect(typed.count == 2 && app.mode == .live && app.page.live && app.muted && app.page.session?.me.isEmpty == true, "dictation works without unmuting the call"); let n = app.page.session!.others.count; await wait(6)
+    expect(app.page.session!.me.isEmpty && app.page.session!.others.count > n, "only the others are recorded"); await app.stop(); expect(app.sessions.count == 1 && left() == 1, "only the call is kept")
     d.turn(false); print(bad == 0 ? "ALL PASSED" : "\(bad) FAILED"); await app.wrapUp(); exit(bad == 0 ? 0 : 1)
   }
 

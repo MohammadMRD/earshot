@@ -12,6 +12,9 @@ import EarshotCore
   var mode = Mode.idle { didSet { if mode != oldValue { wake() } } }
   var still = false { didSet { if still != oldValue { hist = Self.flat; env = [0, 0]; busy = 0; mix = 0; wake() } } }
   var visible = true { didSet { if visible != oldValue { visible ? wake() : (awake = false) } } }
+  var muted = false { didSet {
+    if muted { target[0] = 0; hist[0] = Self.flat[0]; env[0] = 0; redraw += 1 }
+  } }
   private var target = [0.0, 0.0]  // me, others
 
   static let step = 1.0 / 60, speed = 340.0, span = 240, flat = [[Double]](repeating: Array(repeating: 0, count: span), count: 2)
@@ -96,7 +99,7 @@ import EarshotCore
           let free = min(1, max(0, (d - clearing) / 70)), ease = free * free * (3 - 2 * free)
           let past = hist[x < cx ? 1 : 0][(head + min(Self.span - 1, Int(d / Self.speed / Self.step))) % Self.span]
           let a = past * ease * (1 - 0.3 * d / cx) * h * 0.44, wave = q * (d - Self.speed * t)
-          let y = a * (side * sin(wave) + 0.55 * (1 - abs(side)) * sin(wave * 1.7 + 1)) + busy * ease * 7 * side * sin(q * 1.6 * (d + Self.speed * 0.8 * t))
+          let y = muted && dir > 0 ? 0 : a * (side * sin(wave) + 0.55 * (1 - abs(side)) * sin(wave * 1.7 + 1)) + busy * ease * 7 * side * sin(q * 1.6 * (d + Self.speed * 0.8 * t))
           let pt = CGPoint(x: x, y: mid + dir * y)
           if x == 0 { p.move(to: pt) } else { p.addLine(to: pt) }
           x += wavy ? 3 : w + 3

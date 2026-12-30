@@ -2,6 +2,7 @@
 
 - **Audio and text stay on your device.** Recognition runs there. Earshot has no server, no account, no analytics and no crash reporting.
 - **The only downloads** are the app itself and the language packs you choose, which come from [huggingface.co](https://huggingface.co/TelegramMessenger/TinyASR). Like any web server, the hosts of these files see your IP address. Every pack is checked against a SHA-256 hash stored in the app.
+- **Updates.** Once a day, the Mac and Android apps ask GitHub for the list of Earshot versions. The request holds nothing about you or your recordings, but like any web server, GitHub sees your IP address. You can turn this off in About. Nothing is downloaded or installed until you choose it.
 
 ## Web
 

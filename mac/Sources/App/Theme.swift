@@ -114,7 +114,7 @@ struct Swap: View {
 }
 struct Rise: ViewModifier {
   var delay = 0.0, still = false, by = 8.0
-  @State private var up = false
+  @State private var up = Launch.shots != nil && Launch.has("--check")
   func body(content: Content) -> some View {
     content.opacity(up ? 1 : 0).offset(y: up || still ? 0 : by)
       .onAppear { withAnimation(.spring(response: 0.3, dampingFraction: 0.75).delay(delay)) { up = true } }
@@ -122,7 +122,7 @@ struct Rise: ViewModifier {
 }
 /// Headlines come into focus from slightly below.
 struct FocusIn: ViewModifier {
-  @State private var here = false
+  @State private var here = Launch.shots != nil && Launch.has("--check")
   @Environment(\.accessibilityReduceMotion) private var still
   func body(content: Content) -> some View {
     content.opacity(here ? 1 : 0).blur(radius: here || still ? 0 : 6).offset(y: here || still ? 0 : 16)
