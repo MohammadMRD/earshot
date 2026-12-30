@@ -25,6 +25,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.unit.dp
+import androidx.core.content.edit
 import androidx.lifecycle.compose.LifecycleResumeEffect
 import io.github.mohammadmrd.earshot.MainActivity
 import io.github.mohammadmrd.earshot.ui.*
@@ -62,15 +63,10 @@ class DictationSettings : ComponentActivity() {
                 .any { it.resolveInfo.serviceInfo.name == FloatingButton::class.java.name }
             onPauseOrDispose { }
         }
-        Column(Modifier.fillMaxSize().background(c.background).safeDrawingPadding(),
-            horizontalAlignment = Alignment.CenterHorizontally) {
-            Row(Modifier.widthIn(max = 600.dp).fillMaxWidth().padding(8.dp), verticalAlignment = Alignment.CenterVertically) {
-                Tool(Icons.ArrowLeft, "Back") { finish() }
-                Text("Dictation", style = type(22, 600))
-            }
-            Column(Modifier.widthIn(max = 600.dp).verticalScroll(rememberScrollState()).padding(horizontal = 18.dp),
+        Box(Modifier.fillMaxSize().background(c.background)) { Page("Dictation", ::finish) {
+            Column(Modifier.verticalScroll(rememberScrollState()).padding(horizontal = 18.dp).navigationBarsPadding(),
                 verticalArrangement = Arrangement.spacedBy(14.dp)) {
-                Text("Hold to talk, or tap to start and tap again to finish. Words appear at the cursor while you speak. Earshot never sends them or saves them in Transcripts.",
+                Text("Hold to talk, or tap to start and tap again to finish. Words appear at the cursor while you speak. They are not kept in Transcripts.",
                     Modifier.padding(horizontal = 4.dp), color = c.muted)
                 if (!mic) {
                     Text("Allow microphone access so Earshot can hear you while you dictate.")
@@ -103,11 +99,8 @@ class DictationSettings : ComponentActivity() {
                 }
                 Section("Floating button", Icons.Accessibility, floating) {
                     Text("Accessibility can read your screen. Earshot asks only for the focused field, including its text, to skip passwords and place your words. It never saves the field.", color = c.muted)
-                    Text(when {
-                        Build.VERSION.SDK_INT >= 33 -> "Earshot types through Android’s accessibility keyboard."
-                        Build.VERSION.SDK_INT >= 29 -> "Earshot edits the whole field to insert your words at the cursor."
-                        else -> "Earshot edits the whole field. If that action is unavailable, it may briefly borrow the clipboard to paste."
-                    }, color = c.muted)
+                    if (Build.VERSION.SDK_INT < 33) Text("Earshot edits the whole field to insert your words at the cursor." +
+                        if (Build.VERSION.SDK_INT < 29) " If the app does not allow that, it borrows the clipboard for a moment to paste." else "", color = c.muted)
                     Text("Drag anywhere on the button to move it. Tap the dots for options. Tap the microphone to start or stop, or hold it until it vibrates and release to stop.", color = c.muted)
                     Text(if (Build.VERSION.SDK_INT >= 30)
                         "Assign both volume keys to Earshot in Accessibility to start and stop dictation."
@@ -126,7 +119,7 @@ class DictationSettings : ComponentActivity() {
                 Text("If the field changes or the screen locks, your words go to the clipboard. Other apps may read pasted text. Dictation audio is deleted after use.", color = c.muted, style = type(14))
                 Spacer(Modifier.height(16.dp))
             }
-        }
+        } }
     }
 
     @Composable
@@ -147,11 +140,11 @@ class DictationSettings : ComponentActivity() {
     private fun Option(label: String, name: String) {
         var checked by remember { mutableStateOf(options.getBoolean(name, false)) }
         Row(Modifier.fillMaxWidth().toggleable(checked, role = Role.Switch) {
-            options.edit().putBoolean(name, it).apply()
+            options.edit { putBoolean(name, it) }
             checked = it
         }, verticalAlignment = Alignment.CenterVertically) {
             Text(label, Modifier.weight(1f).padding(end = 10.dp))
-            Switch(checked, null)
+            Toggle(checked)
         }
     }
 }

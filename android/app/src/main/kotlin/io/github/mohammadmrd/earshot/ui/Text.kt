@@ -58,17 +58,18 @@ fun clock(seconds: Double): String {
     val t = seconds.toLong().coerceAtLeast(0)
     return if (t < 3600) String.format(Locale.ROOT, "%d:%02d", t / 60, t % 60) else String.format(Locale.ROOT, "%d:%02d:%02d", t / 3600, t / 60 % 60, t % 60)
 }
-/** [exact]: the date, for text that is read on another day. */
-fun dayAndTime(context: Context, at: Long, exact: Boolean = false): String {
-    val d = Instant.ofEpochMilli(at).atZone(ZoneId.systemDefault())
-    val today = LocalDate.now()
-    val day = if (exact) d.format(DateTimeFormatter.ofPattern("MMMM d, yyyy", Locale.ENGLISH)) else when (d.toLocalDate()) {
-        today -> "Today"
-        today.minusDays(1) -> "Yesterday"
-        else -> d.format(DateTimeFormatter.ofPattern(if (d.year == today.year) "MMM d" else "MMM d, yyyy", Locale.ENGLISH))
-    }
-    return "$day, ${d.format(DateTimeFormatter.ofPattern(if (DateFormat.is24HourFormat(context)) "HH:mm" else "h:mm a", Locale.ENGLISH))}"
+private fun local(at: Long) = Instant.ofEpochMilli(at).atZone(ZoneId.systemDefault())
+fun day(at: Long): LocalDate = local(at).toLocalDate()
+fun dayName(day: LocalDate, today: LocalDate = LocalDate.now()): String = when {
+    day == today -> "Today"
+    day == today.minusDays(1) -> "Yesterday"
+    day < today && day > today.minusDays(7) -> day.format(DateTimeFormatter.ofPattern("EEEE", Locale.ENGLISH))
+    else -> day.format(DateTimeFormatter.ofPattern(if (day.year == today.year) "MMM d" else "MMM d, yyyy", Locale.ENGLISH))
 }
+fun timeOfDay(context: Context, at: Long): String = local(at).format(DateTimeFormatter.ofPattern(if (DateFormat.is24HourFormat(context)) "HH:mm" else "h:mm a", Locale.ENGLISH))
+/** [exact]: the date, for text that is read on another day. */
+fun dayAndTime(context: Context, at: Long, exact: Boolean = false) =
+    "${if (exact) day(at).format(DateTimeFormatter.ofPattern("MMMM d, yyyy", Locale.ENGLISH)) else dayName(day(at))}, ${timeOfDay(context, at)}"
 
 val Word.isBreak get() = text.isNotEmpty() && text.all { it == '\n' }
 /** What goes between two words. */

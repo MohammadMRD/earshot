@@ -10,6 +10,7 @@ import android.os.SystemClock
 import android.text.InputType.*
 import android.widget.Toast
 import androidx.compose.runtime.*
+import androidx.compose.ui.Modifier
 import androidx.compose.ui.semantics.*
 import androidx.core.content.ContextCompat
 import io.github.mohammadmrd.earshot.App
@@ -33,7 +34,7 @@ internal object Feedback {
 }
 
 @Composable
-internal fun NoticeText(text: String, modifier: androidx.compose.ui.Modifier = androidx.compose.ui.Modifier) {
+internal fun NoticeText(text: String, modifier: Modifier = Modifier) {
     LaunchedEffect(text) {
         delay(5500)
         if (Feedback.message == text) Feedback.message = null

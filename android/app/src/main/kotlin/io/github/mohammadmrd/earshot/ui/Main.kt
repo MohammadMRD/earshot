@@ -81,7 +81,6 @@ import androidx.compose.runtime.setValue
 import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.dropShadow
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
@@ -177,6 +176,7 @@ private fun Window(app: AppModel) {
                                 when (screen) {
                                     Screen.Main -> Main(app, panes)
                                     Screen.History -> History(app, onBack = app::back)
+                                    Screen.Settings -> Settings(app)
                                     Screen.Languages -> Languages(app)
                                     Screen.About -> About(app)
                                     Screen.Licences -> Licences(app)
@@ -241,7 +241,7 @@ private fun Header(app: AppModel, panes: Boolean) {
         app.mode == Mode.Live -> "Recording"
         app.mode == Mode.Stopping -> "Finishing the text"
         app.mode == Mode.File -> "Transcribing"
-        app.ready -> "Ready for offline use"
+        app.ready -> "Ready"
         else -> "Needs a language"
     }
     Row(Modifier.fillMaxWidth().padding(start = 20.dp, end = 6.dp).heightIn(min = 64.dp), verticalAlignment = Alignment.CenterVertically) {
@@ -251,9 +251,7 @@ private fun Header(app: AppModel, panes: Boolean) {
             AnimatedContent(status, transitionSpec = { fadeIn(tween(200)) togetherWith fadeOut(tween(100)) }, label = "status") { Text(it, style = type(13, line = 1.25, digits = true), color = c.muted, maxLines = 1, overflow = TextOverflow.Ellipsis) }
         }
         if (!panes) Tool(Icons.History, "Transcripts") { app.go(Screen.History) }
-        Tool(Icons.Languages, "Languages") { app.go(Screen.Languages) }
-        Tool(Icons.Keyboard, "Dictation") { app.context.startActivity(android.content.Intent(app.context, io.github.mohammadmrd.earshot.dictation.DictationSettings::class.java).addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK)) }
-        Tool(Icons.Info, "About") { app.go(Screen.About) }
+        Tool(Icons.Settings, "Settings") { app.go(Screen.Settings) }
     }
 }
 
@@ -365,7 +363,7 @@ fun Dock(app: AppModel, short: Boolean = false) {
     val face = when (app.mode) { Mode.Idle -> if (app.done) Face.Done else Face.Record; Mode.Starting -> Face.Starting; Mode.Live, Mode.File -> Face.Stop; Mode.Stopping -> Face.Finishing }
     val capsule = offer?.let { if (loading) Capsule("Cancel", true) else Capsule(if (load?.error != null) "Try again" else "Download ${megabytes(it.bytes)}", false) }
     val label = capsule?.let { if (loading) "Cancel download" else if (load?.error != null) "Try the download again" else it.text }
-        ?: when (app.mode) { Mode.Idle -> "Record"; Mode.Starting -> "Cancel recording"; Mode.Live -> "Stop recording"; Mode.Stopping -> "Finishing"; Mode.File -> "Cancel transcription" }
+        ?: when (app.mode) { Mode.Idle -> if (app.session == null) "Record" else "New recording"; Mode.Starting -> "Cancel recording"; Mode.Live -> "Stop recording"; Mode.Stopping -> "Finishing"; Mode.File -> "Cancel transcription" }
     Column(Modifier.fillMaxWidth().padding(bottom = 10.dp), horizontalAlignment = Alignment.CenterHorizontally) {
         Box(Modifier.fillMaxWidth().height(if (short) 96.dp else 132.dp), Alignment.Center) {
             SoundString(app.string, rings = offer == null, Modifier.fillMaxSize())
@@ -387,7 +385,7 @@ private fun Controls(app: AppModel) {
         Box(Modifier.weight(1f), Alignment.CenterStart) { Fading(idle) { LanguageMenu(app, large) } }
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
             val big = type(17, 600, digits = true)
-            Swap(when (app.mode) { Mode.Idle -> "Record"; Mode.Live -> "Stop"; Mode.Stopping -> "Finishing"; else -> "Cancel" }, big)
+            Swap(when (app.mode) { Mode.Idle -> if (app.session == null) "Record" else "New recording"; Mode.Live -> "Stop"; Mode.Stopping -> "Finishing"; else -> "Cancel" }, big)
             if (app.mode == Mode.Live) Elapsed(app.startedAt)
             if (app.mode == Mode.File) Text("${(app.progress * 100).toInt()}%", Modifier.semantics { contentDescription = "${(app.progress * 100).toInt()} percent transcribed" }, color = c.muted, style = type(17, digits = true))
         }
@@ -554,7 +552,6 @@ private fun Primer(app: AppModel) {
             Text("Before you record", Modifier.semantics { heading() }, style = type(24, 600, 1.2))
             point(Icons.Mic, "Your microphone", "Android will ask to let Earshot record audio. It listens only between Record and Stop.")
             if (Build.VERSION.SDK_INT >= 33) point(Icons.Info, "A notification", "It shows the time and a Stop button while Earshot records with the screen off or behind another app.")
-            point(Icons.Lock, "It stays on this device", "Sound is saved and turned into text here. Nothing is uploaded.")
             Button({
                 asked = true
                 ask.launch(listOfNotNull(Manifest.permission.RECORD_AUDIO, if (Build.VERSION.SDK_INT >= 33) Manifest.permission.POST_NOTIFICATIONS else null).toTypedArray())

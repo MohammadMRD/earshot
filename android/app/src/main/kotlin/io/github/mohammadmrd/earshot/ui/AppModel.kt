@@ -48,7 +48,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
 enum class Mode { Idle, Starting, Live, Stopping, File }
-enum class Screen { Main, History, Languages, About, Licences }
+enum class Screen { Main, History, Settings, Languages, About, Licences }
 class Action(val label: String, val run: () -> Unit)
 class Notice(val text: String, val bad: Boolean, val actions: List<Action>, val closed: () -> Unit)
 class Toast(val text: String, val undo: (() -> Unit)?)
@@ -79,6 +79,10 @@ class AppModel internal constructor(val context: Context, val core: SpeechCore, 
     private val suggested = core.suggestedPack()
     var lang by mutableStateOf(prefs.getString("lang", null) ?: "auto")
         private set
+    /** "system", "light" or "dark". */
+    var theme by mutableStateOf(prefs.getString("theme", null) ?: "system")
+        private set
+    fun appearance(choice: String) { theme = choice; prefs.edit { putString("theme", choice) } }
 
     var mode by mutableStateOf(Mode.Idle)
         private set

@@ -32,6 +32,7 @@ import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateListOf
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -201,7 +202,7 @@ private fun Paragraph(app: AppModel, b: Block, size: Int, batches: List<Batch>, 
     var layout by remember { mutableStateOf<TextLayoutResult?>(null) }
     val view = remember { BringIntoViewRequester() }
     val mark = remember { Animatable(0f) }
-    var marked by remember { mutableStateOf(-1) }
+    var marked by remember { mutableIntStateOf(-1) }
     if (onWord != null) LaunchedEffect(b, still) {
         snapshotFlow { lit() - b.from }.collectLatest { i ->
             if (i in b.words.indices) {

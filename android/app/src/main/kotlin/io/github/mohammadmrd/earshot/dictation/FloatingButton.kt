@@ -248,7 +248,7 @@ class FloatingButton : AccessibilityService() {
             private fun AccessibilityNodeInfo.edits() = actionList.any { it.id == ACTION_SET_TEXT }
 
             override fun around(count: Int): Around? {
-                if (!legacy) {
+                if (Build.VERSION.SDK_INT >= 33 && !legacy) {
                     here() ?: return null
                     return inputMethod?.currentInputConnection?.getSurroundingText(count, 1, 0)?.let(::around)
                 }
@@ -264,13 +264,15 @@ class FloatingButton : AccessibilityService() {
                 return Around(text.substring(maxOf(0, from - count), from), text.substring(from, to), text.getOrNull(to), from)
             }
             override fun write(delete: Int, text: String, seen: Around): Boolean {
+                if (Build.VERSION.SDK_INT >= 33 && !legacy) {
+                    here() ?: return false
+                    val connection = inputMethod?.currentInputConnection ?: return false
+                    if (delete > 0) connection.deleteSurroundingText(delete, 0)
+                    connection.commitText(text, 1, null)
+                    return true
+                }
                 // This sets the whole text, so nothing may have changed since it was read.
-                if (legacy) return fresh()?.takeIf { around(it, seen.before.length) == seen }?.let { replaceText(it, text, delete) } == true
-                here() ?: return false
-                val connection = inputMethod?.currentInputConnection ?: return false
-                if (delete > 0) connection.deleteSurroundingText(delete, 0)
-                connection.commitText(text, 1, null)
-                return true
+                return fresh()?.takeIf { around(it, seen.before.length) == seen }?.let { replaceText(it, text, delete) } == true
             }
             override fun insert(text: String): Boolean {
                 val node = (if (legacy) fresh() else here()) ?: return false

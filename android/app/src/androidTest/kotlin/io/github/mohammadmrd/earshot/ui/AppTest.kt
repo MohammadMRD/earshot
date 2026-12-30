@@ -20,7 +20,6 @@ import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performTextInput
 import androidx.compose.ui.test.performTextReplacement
 import androidx.compose.ui.test.performTouchInput
-import androidx.compose.ui.test.swipeLeft
 import androidx.test.core.app.ActivityScenario
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
@@ -100,10 +99,11 @@ class AppTest {
             if (calls == 1) throw java.io.IOException()
             Release(number, "https://github.com/MohammadMRD/earshot/releases/download/v9.0.0/test.apk", null, "Changes")
         })
-        tap("About")
-        fun check() = ui.onNodeWithText("Check now").performClick()
+        tap("Settings")
         ui.onNodeWithText("Check for updates once a day").performClick()
         assertFalse(model.updates.daily)
+        ui.onNodeWithText("About").performClick()
+        fun check() = ui.onNodeWithText("Check for updates").performClick()
         check()
         see("Could not reach GitHub")
         check()
@@ -115,13 +115,22 @@ class AppTest {
         number = Version(9, 1, 0)
         check()
         see("Earshot 9.1.0 is available.")
-        act { back(); say("Another message") }
+        act { home(); say("Another message") }
         see("Another message")
         act { closeNotice() }
         see("Earshot 9.1.0 is available.")
         act { record(); updates.checkNow() }
         assertEquals(4, calls)
         act { stop() }
+    }
+
+    @Test fun appearanceIsChosenAndKept() {
+        launch()
+        tap("Settings"); ui.onNodeWithText("Dark").performClick()
+        assertEquals("dark", model.theme)
+        test.runOnMainSync { app.model = AppModel(app, core, root) }
+        assertEquals("dark", model.theme)
+        act { appearance("system") }
     }
 
     @Test fun automaticUpdates() {
@@ -228,13 +237,21 @@ class AppTest {
         see("Groceries"); until("renamed") { disk().any { it.title == "Groceries" } }
 
         tap("More for Groceries"); ui.onNodeWithText("Delete").performClick()
+        see("Delete this transcript?"); ui.onNodeWithText("Cancel").performClick(); assertEquals(2, model.sessions.size)
+        tap("More for Groceries"); ui.onNodeWithText("Delete").performClick(); confirm()
         see("“${isolate("Groceries")}” deleted."); assertEquals(1, model.sessions.size)
         ui.onNodeWithText("Undo").performClick(); until("undone") { model.sessions.size == 2 }; see("Groceries")
 
-        ui.onNodeWithText("Meeting").performTouchInput { swipeLeft() }
+        tap("More for Meeting"); ui.onNodeWithText("Delete").performClick(); confirm()
         see("“${isolate("Meeting")}” deleted."); tap("Dismiss")
         until("gone from the disk") { disk().map { it.title } == listOf("Groceries") }
         ui.onNodeWithText("Groceries").performClick(); see("milk and bread"); assertEquals(1, model.screens.size)
+    }
+    /** The menu has closed, and only the question's own button is left. */
+    private fun confirm() {
+        see("Delete this transcript?")
+        ui.waitUntil(5000) { ui.onAllNodesWithText("Delete").fetchSemanticsNodes().size == 1 }
+        ui.onNodeWithText("Delete").performClick()
     }
     private fun store(title: String, text: String) =
         Transcripts(root).save(Session(kind = Kind.File, title = title, words = Words(text.split(' ').mapIndexed { i, w -> Word(w, i * 0.5, i * 0.5 + 0.4) })))

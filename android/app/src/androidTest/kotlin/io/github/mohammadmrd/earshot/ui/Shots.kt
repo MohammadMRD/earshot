@@ -1,6 +1,8 @@
 package io.github.mohammadmrd.earshot.ui
 
 import android.Manifest
+import android.accessibilityservice.AccessibilityServiceInfo
+import android.view.accessibility.AccessibilityNodeInfo
 import android.graphics.Bitmap
 import android.net.Uri
 import androidx.test.core.app.ActivityScenario
@@ -26,6 +28,28 @@ class Shots {
         val to = File(app.getExternalFilesDir(null), "${args.getString("name") ?: "shot"}-$name.png")
         to.outputStream().use { test.uiAutomation.takeScreenshot().compress(Bitmap.CompressFormat.PNG, 100, it) }
     }
+    /** The first thing with this text that can be pressed, in any window. */
+    private fun press(label: String) {
+        val ui = test.uiAutomation
+        ui.serviceInfo = ui.serviceInfo.apply { flags = flags or AccessibilityServiceInfo.FLAG_RETRIEVE_INTERACTIVE_WINDOWS }
+        val seen = StringBuilder()
+        fun find(node: AccessibilityNodeInfo): AccessibilityNodeInfo? {
+            seen.append(node.text ?: node.contentDescription ?: "").append('|')
+            if (node.text?.startsWith(label) == true || node.contentDescription?.startsWith(label) == true) {
+                var up: AccessibilityNodeInfo? = node
+                while (up != null && !up.isClickable) up = up.parent
+                if (up != null) return up
+            }
+            for (i in 0 until node.childCount) find(node.getChild(i) ?: continue)?.let { return it }
+            return null
+        }
+        repeat(50) {
+            seen.clear()
+            for (root in ui.windows.mapNotNull { it.root } + listOfNotNull(ui.rootInActiveWindow)) find(root)?.let { it.performAction(AccessibilityNodeInfo.ACTION_CLICK); return }
+            Thread.sleep(100)
+        }
+        error("Nothing to press: $label among $seen")
+    }
     private fun act(f: AppModel.() -> Unit) = test.runOnMainSync { app.model.f() }
     private fun idle() { while (app.model.mode != Mode.Idle) Thread.sleep(30) }
 
@@ -48,7 +72,8 @@ class Shots {
             act { player.play(session!!.words[6].start) }; shot("09-playing", 700); act { player.pause() }
             act { open(Uri.parse("content://io.github.mohammadmrd.earshot.lender/file/1/interview.m4a")) }; shot("10-file", 2200); idle(); Thread.sleep(300)
             act { go(Screen.History) }; shot("11-history")
-            act { delete(sessions.first()) }; shot("12-undo"); act { dismissToast(); back(); go(Screen.Languages); install("fr-de.tzf") }; shot("13-languages", 1500)
+            press("More for"); shot("12-menu"); press("Delete"); shot("12-delete"); press("Delete"); shot("12-undo")
+            act { dismissToast(); back(); go(Screen.Settings) }; shot("13-settings"); act { go(Screen.Languages); install("fr-de.tzf") }; shot("13-languages", 1500)
             act { back(); go(Screen.About) }; shot("14-about"); act { home() }
             core.fail = Problem.MicDenied; act { record() }; shot("15-error", 1200)
         }

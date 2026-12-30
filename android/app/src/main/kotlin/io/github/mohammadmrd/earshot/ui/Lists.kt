@@ -1,10 +1,10 @@
 package io.github.mohammadmrd.earshot.ui
 
-import androidx.compose.animation.AnimatedContent
-import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.animateContentSize
 import androidx.compose.animation.core.animateFloatAsState
+import android.content.Intent
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -13,7 +13,6 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.WindowInsetsSides
 import androidx.compose.foundation.layout.asPaddingValues
-import androidx.compose.foundation.layout.calculateEndPadding
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -26,7 +25,6 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.LazyListScope
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
@@ -36,6 +34,7 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.selection.toggleable
 import androidx.compose.ui.semantics.Role
 import androidx.compose.material3.Switch
+import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -44,10 +43,10 @@ import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.Icon
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.SegmentedButton
+import androidx.compose.material3.SegmentedButtonDefaults
+import androidx.compose.material3.SingleChoiceSegmentedButtonRow
 import androidx.compose.material3.Surface
-import androidx.compose.material3.SwipeToDismissBox
-import androidx.compose.material3.SwipeToDismissBoxState
-import androidx.compose.material3.SwipeToDismissBoxValue
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -68,11 +67,9 @@ import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.semantics.CustomAccessibilityAction
 import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.contentDescription
-import androidx.compose.ui.semantics.customActions
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
@@ -88,15 +85,15 @@ import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.text.style.TextDirection
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.text.withLink
-import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import io.github.mohammadmrd.earshot.core.Pack
+import io.github.mohammadmrd.earshot.dictation.DictationSettings
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 
 /** A page over the main one: a title, a way back, and a column that is not too wide to read. */
 @Composable
-private fun Page(title: String, onBack: (() -> Unit)?, content: @Composable () -> Unit) {
+fun Page(title: String, onBack: (() -> Unit)?, content: @Composable () -> Unit) {
     val sides = WindowInsetsSides.Top + if (onBack == null) WindowInsetsSides.Start else WindowInsetsSides.Horizontal
     Box(Modifier.fillMaxSize().windowInsetsPadding(WindowInsets.safeDrawing.only(sides)).imePadding(), Alignment.TopCenter) {
         Column(Modifier.widthIn(max = 720.dp).fillMaxSize()) {
@@ -135,37 +132,26 @@ fun History(app: AppModel, onBack: (() -> Unit)?) = Page("Transcripts", onBack) 
     val shown by produceState(all, all, query) { value = if (query.isBlank()) all else withContext(Dispatchers.Default) { fold(query).let { q -> all.filter { fold("${it.name} ${it.text}").contains(q) } } } }
     if (all.isNotEmpty()) SearchField("Search transcripts", query) { query = it }
     LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(start = 8.dp, end = 8.dp, top = 4.dp, bottom = bottom() + 88.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-        items(shown, { it.id.toString() }) { s ->
-            val live = app.live && app.session?.id == s.id
-            val state = remember { SwipeToDismissBoxState(SwipeToDismissBoxValue.Settled) { it * 0.4f } }
-            SwipeToDismissBox(
-                state, { DeleteHint(state) }, Modifier.animateItem(), enableDismissFromStartToEnd = false, gesturesEnabled = !live,
-                onDismiss = { if (it != SwipeToDismissBoxValue.Settled) app.delete(s) }, content = { SessionRow(app, s, live, open = onBack == null && app.session?.id == s.id, page = onBack != null) },
-            )
+        for ((day, list) in shown.groupBy { day(it.at) }) {
+            item("day $day") { Text(dayName(day), Modifier.animateItem().padding(start = 14.dp, top = 14.dp, bottom = 4.dp).semantics { heading() }, LocalPalette.current.muted, style = type(14.5)) }
+            items(list, { it.id.toString() }) { s -> SessionRow(app, s, live = app.live && app.session?.id == s.id, open = onBack == null && app.session?.id == s.id, page = onBack != null, Modifier.animateItem()) }
         }
-        if (shown.isEmpty()) item { Empty(if (query.isBlank()) "Your recordings and files will be kept here, on this device." else "Nothing matches.") }
+        if (shown.isEmpty()) item { Empty(if (query.isBlank()) "Recordings and files you transcribe appear here." else "Nothing matches.") }
     }
-}
-@Composable
-private fun DeleteHint(state: SwipeToDismissBoxState) {
-    val c = LocalPalette.current
-    val far = state.targetValue != SwipeToDismissBoxValue.Settled
-    val fill by animateColorAsState(if (far) c.primary else c.secondary, label = "delete")
-    val grow by animateFloatAsState(if (far) 1.2f else 1f, Springs.key(), label = "bin")
-    Box(Modifier.fillMaxSize().background(fill, RoundedCornerShape(18.dp)).padding(end = 22.dp), Alignment.CenterEnd) { Icon(Icons.Trash2, null, Modifier.size(22.dp * grow), if (far) c.onPrimary else c.muted) }
 }
 
 @Composable
-private fun SessionRow(app: AppModel, s: Session, live: Boolean, open: Boolean, page: Boolean) {
+private fun SessionRow(app: AppModel, s: Session, live: Boolean, open: Boolean, page: Boolean, modifier: Modifier) {
     val c = LocalPalette.current
     val context = LocalContext.current
-    Surface({ app.show(s) }, Modifier.semantics { if (!live) customActions = listOf(CustomAccessibilityAction("Delete") { app.delete(s); true }) }, enabled = app.mode == Mode.Idle, shape = RoundedCornerShape(18.dp), color = if (open) c.accent else if (page) c.background else c.card, contentColor = c.ink) {
+    Surface({ app.show(s) }, modifier, enabled = app.mode == Mode.Idle, shape = RoundedCornerShape(18.dp), color = if (open) c.accent else if (page) c.background else c.card, contentColor = c.ink) {
         Row(Modifier.fillMaxWidth().padding(start = 14.dp, top = 10.dp, bottom = 12.dp)) {
             Column(Modifier.weight(1f)) {
                 Text(mixed(s.name), Modifier.padding(top = 2.dp).then(if (page) Modifier.sharedName(s) else Modifier), style = type(16, 600, 1.3), maxLines = 1, overflow = TextOverflow.MiddleEllipsis)
-                Text(listOfNotNull(dayAndTime(context, s.at), if (s.duration > 0) clock(s.duration) else null, if (s.missing != null) "incomplete" else null).joinToString("  "), color = c.muted, style = type(13, digits = true))
+                val facts = listOfNotNull(timeOfDay(context, s.at), if (s.duration > 0) clock(s.duration) else null, s.lang?.let(::langName), if (s.missing != null) "incomplete" else null)
+                Text(mixed(facts.joinToString("   ", transform = ::isolate)), color = c.muted, style = type(13, digits = true).copy(textDirection = TextDirection.Ltr), maxLines = 1, overflow = TextOverflow.Ellipsis)
                 val first = remember(s.words) { plain(s.words.take(40)).replace('\n', ' ') }
-                Text(mixed(first.ifEmpty { "No speech recognized." }), Modifier.fillMaxWidth().padding(top = 3.dp), c.muted, style = type(14.5, line = if (hasArabic(first)) 1.65 else 1.4).copy(textDirection = TextDirection.Content), maxLines = 2, overflow = TextOverflow.Ellipsis)
+                Text(mixed(first.ifEmpty { "No speech recognized." }), Modifier.fillMaxWidth().padding(top = 3.dp), c.muted, style = type(14.5, line = if (hasArabic(first)) 1.65 else 1.4).copy(textDirection = TextDirection.Content), maxLines = 1, overflow = TextOverflow.Ellipsis)
             }
             if (!live) SessionMenu(app, s, share = true)
         }
@@ -178,6 +164,7 @@ fun SessionMenu(app: AppModel, s: Session, share: Boolean) {
     val context = LocalContext.current
     var open by remember { mutableStateOf(false) }
     var renaming by rememberSaveable { mutableStateOf(false) }
+    var deleting by rememberSaveable { mutableStateOf(false) }
     val pickers = LocalPickers.current
     Box {
         Tool(Icons.EllipsisVertical, "More for ${s.name}") { open = true }
@@ -188,17 +175,20 @@ fun SessionMenu(app: AppModel, s: Session, share: Boolean) {
             choice(Icons.Pencil, "Rename") { renaming = true }
             if (s.words.isNotEmpty()) choice(Icons.FileDown, "Save text") { pickers.save(s, false) }
             if (s.kind == Kind.Dictation && s.audio != null) choice(Icons.AudioLines, "Save audio") { pickers.save(s, true) }
-            choice(Icons.Trash2, "Delete") { app.delete(s) }
+            choice(Icons.Trash2, "Delete") { deleting = true }
         }
     }
     if (renaming) Rename(s.name, { renaming = false }) { app.rename(s.id, it); renaming = false }
+    if (deleting) AlertDialog({ deleting = false }, { Button({ deleting = false; app.delete(s) }, colors = ButtonDefaults.buttonColors(c.danger, c.background)) { Text("Delete") } },
+        dismissButton = { TextButton({ deleting = false }, colors = ButtonDefaults.textButtonColors(contentColor = c.ink)) { Text("Cancel") } }, title = { Text("Delete this transcript?") }, containerColor = c.card,
+        text = { Column(verticalArrangement = Arrangement.spacedBy(8.dp)) { Text(mixed(s.name), color = c.ink, style = type(16, 600), maxLines = 2, overflow = TextOverflow.Ellipsis); Text("The text and its audio are removed from Earshot.") } })
 }
 @Composable
 private fun Rename(name: String, close: () -> Unit, save: (String) -> Unit) {
     var text by rememberSaveable(stateSaver = TextFieldValue.Saver) { mutableStateOf(TextFieldValue(name, TextRange(0, name.length))) }
     val focus = remember { FocusRequester() }
     LaunchedEffect(Unit) { focus.requestFocus() }
-    AlertDialog(close, { Button({ save(text.text) }) { Text("Save") } }, dismissButton = { TextButton(close) { Text("Cancel") } }, title = { Text("Rename") }, containerColor = LocalPalette.current.card,
+    AlertDialog(close, { Button({ save(text.text) }) { Text("Save") } }, dismissButton = { TextButton(close, colors = ButtonDefaults.textButtonColors(contentColor = LocalPalette.current.ink)) { Text("Cancel") } }, title = { Text("Rename") }, containerColor = LocalPalette.current.card,
         text = { OutlinedTextField(text, { text = it }, Modifier.focusRequester(focus), label = { Text("Name") }, singleLine = true, shape = RoundedCornerShape(16.dp)) })
 }
 
@@ -255,6 +245,41 @@ private fun PackRow(app: AppModel, p: Pack, modifier: Modifier) {
     }
 }
 
+// ---- settings ----
+/** Green, as on the Mac: orange is for recording. */
+@Composable
+fun Toggle(on: Boolean) = LocalPalette.current.let { c -> Switch(on, null, colors = SwitchDefaults.colors(checkedTrackColor = c.string, checkedThumbColor = c.background)) }
+@Composable
+fun Settings(app: AppModel) = Page("Settings", app::back) {
+    val c = LocalPalette.current
+    val context = LocalContext.current
+    val updates = app.updates
+    Column(Modifier.verticalScroll(rememberScrollState()).padding(top = 8.dp, bottom = bottom() + 32.dp)) {
+        Text("Appearance", Modifier.padding(horizontal = 24.dp).semantics { heading() }, style = type(16, 600))
+        SingleChoiceSegmentedButtonRow(Modifier.fillMaxWidth().padding(horizontal = 24.dp).padding(top = 10.dp, bottom = 14.dp)) {
+            val choices = listOf("system" to "System", "light" to "Light", "dark" to "Dark")
+            val colors = SegmentedButtonDefaults.colors(activeBorderColor = c.border, inactiveBorderColor = c.border, inactiveContainerColor = c.background)
+            choices.forEachIndexed { i, (choice, label) ->
+                SegmentedButton(app.theme == choice, { app.appearance(choice) }, SegmentedButtonDefaults.itemShape(i, choices.size), colors = colors, icon = {}) { Text(label, maxLines = 1) }
+            }
+        }
+        Row(Modifier.fillMaxWidth().toggleable(updates.daily, role = Role.Switch, onValueChange = updates::enable).padding(horizontal = 24.dp, vertical = 12.dp), verticalAlignment = Alignment.CenterVertically) {
+            Column(Modifier.weight(1f).padding(end = 16.dp)) {
+                Text("Check for updates once a day", style = type(16, 600))
+                Text("Earshot only asks GitHub for the list of versions. Like any web server, GitHub sees your IP address.", color = c.muted, style = type(14))
+            }
+            Toggle(updates.daily)
+        }
+        @Composable fun page(title: String, detail: String, open: () -> Unit) = Column(Modifier.fillMaxWidth().clickable(role = Role.Button, onClick = open).heightIn(min = 64.dp).padding(horizontal = 24.dp, vertical = 10.dp), Arrangement.Center) {
+            Text(title, style = type(16, 600))
+            Text(detail, color = c.muted, style = type(14), maxLines = 2, overflow = TextOverflow.Ellipsis)
+        }
+        page("Languages", app.installed.joinToString(", ") { it.name }.ifEmpty { "None downloaded" }) { app.go(Screen.Languages) }
+        page("Dictation", "Voice keyboard and floating button") { context.startActivity(Intent(context, DictationSettings::class.java)) }
+        page("About", "Version ${updates.installed}") { app.go(Screen.About) }
+    }
+}
+
 // ---- about ----
 @Composable
 fun About(app: AppModel) = Page("About", app::back) {
@@ -264,13 +289,7 @@ fun About(app: AppModel) = Page("About", app::back) {
         Mark(Modifier.size(72.dp))
         val body = type(16, line = 1.55)
         Text("Version ${updates.installed}", color = c.muted, style = type(14))
-        Row(Modifier.fillMaxWidth().toggleable(updates.daily, role = Role.Switch, onValueChange = updates::enable),
-            verticalAlignment = Alignment.CenterVertically) {
-            Text("Check for updates once a day", Modifier.weight(1f).padding(end = 12.dp), style = body)
-            Switch(updates.daily, null)
-        }
-        Text("While Earshot is open, it asks GitHub only for the list of versions. Like any web server, GitHub sees your IP address. You can turn off daily checks above.", style = type(14), color = c.muted)
-        FilledTonalButton({ updates.checkNow() }, enabled = updates.available && !updates.checking) { Text("Check now") }
+        FilledTonalButton({ updates.checkNow() }, enabled = updates.available && !updates.checking) { Text("Check for updates") }
         when {
             !updates.available -> Text("Check after recording, transcription or dictation ends.")
             updates.checking -> Text("Checking GitHub…")

@@ -3,6 +3,9 @@ package io.github.mohammadmrd.earshot.ui
 import android.animation.ValueAnimator
 import androidx.compose.animation.core.SpringSpec
 import androidx.compose.animation.core.spring
+import androidx.activity.ComponentActivity
+import androidx.activity.SystemBarStyle
+import androidx.activity.enableEdgeToEdge
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.material3.LocalContentColor
 import androidx.compose.material3.LocalTextStyle
@@ -13,12 +16,15 @@ import androidx.compose.material3.lightColorScheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.Immutable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.toArgb
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.ExperimentalTextApi
@@ -34,6 +40,7 @@ import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.em
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.LifecycleResumeEffect
+import io.github.mohammadmrd.earshot.App
 import io.github.mohammadmrd.earshot.R
 import kotlin.math.PI
 
@@ -84,8 +91,14 @@ fun mixed(s: String): AnnotatedString = if (!hasArabic(s)) AnnotatedString(s) el
 }
 
 @Composable
-fun EarshotTheme(dark: Boolean = isSystemInDarkTheme(), content: @Composable () -> Unit) {
+fun EarshotTheme(content: @Composable () -> Unit) {
+    val context = LocalContext.current
+    val dark = when ((context.applicationContext as App).model.theme) { "light" -> false; "dark" -> true; else -> isSystemInDarkTheme() }
     val c = if (dark) Night else Day
+    // The clock and battery have to be readable on the colours chosen here, not on the system's.
+    (context as? ComponentActivity)?.let { window ->
+        LaunchedEffect(dark) { SystemBarStyle.auto(Color.Transparent.toArgb(), Color.Transparent.toArgb()) { dark }.let { window.enableEdgeToEdge(it, it) } }
+    }
     var still by remember { mutableStateOf(!ValueAnimator.areAnimatorsEnabled()) }
     LifecycleResumeEffect(Unit) { still = !ValueAnimator.areAnimatorsEnabled(); onPauseOrDispose {} }
     val scheme = (if (dark) darkColorScheme() else lightColorScheme()).copy(

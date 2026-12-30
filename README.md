@@ -46,6 +46,7 @@ Open it, download a language, and install it from the browser menu if you like. 
 
 - Live text that settles as you speak, with punctuation and paragraphs
 - Tap a word to hear it; copy, share, save the text or the recording
+- Transcripts by day, with search and names
 - Right-to-left scripts, light and dark, keyboard use, reduced motion
 
 On iPhone and iPad, add it to the Home Screen before downloading a language, because the browser may otherwise clear its storage. A recording stops after 30 minutes or when the page is hidden.
@@ -96,7 +97,7 @@ A native app in Kotlin and Jetpack Compose. It records with the screen off, read
   <img src="docs/images/android-persian-dark.png" width="220" alt="A finished Persian transcript in the dark theme, set right to left">
 </p>
 
-**Dictate into other apps.** There are two ways, both off until you turn them on under the keyboard icon at the top of the app:
+**Dictate into other apps.** There are two ways, both off until you turn them on in Settings, under Dictation:
 
 - **Voice keyboard.** Switch to it like to any other keyboard, tap or hold the key, and speak.
 - **Floating button.** It appears beside your own keyboard when a text field is active, so you can go on typing by hand. It uses Android's accessibility service. Drag it anywhere, tap the microphone or hold it to talk, and tap the dots for the language and settings.

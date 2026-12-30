@@ -16,7 +16,8 @@ flowchart LR
 - **Engine.** `public/engine.js` is the whole interface to recognition. It runs the WebAssembly builds in workers, picks relaxed SIMD and threads where the browser has them, and falls back to one thread.
 - **Offline.** `precache.mjs` writes every built file with its hash into the service worker. An update is checked whole before it replaces the running version, and takes over once old tabs are closed. Language packs live in a separate cache, so updates never remove them.
 - **Threads on static hosts.** WebAssembly threads need cross-origin isolation headers. GitHub Pages cannot send them, so the service worker adds them, which costs one reload on the first visit.
-- **Interface.** React with a small store in `src/lib/app.ts`. The sound string is drawn on a canvas outside React.
+- **Transcripts.** `src/lib/store.ts` keeps one IndexedDB record per transcript, written at the first words and then every second. No write puts a whole record over a stored one: text gives way only to a later snapshot of it, and only renaming changes a name. A page that closes leaves its last snapshot in `localStorage`; it is merged by the same rule once the lock of that tab is free, by any open tab or at the next start. The snapshot says whether the transcript was already in the database; if it was and is missing now, it was deleted and stays deleted. Recordings are held in memory only.
+- **Interface.** React with a small store in `src/lib/app.ts`. The page shows one transcript; the others are in a list, by day. The sound string is drawn on a canvas outside React.
 
 ## Mac
 
