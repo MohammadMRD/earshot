@@ -9,6 +9,7 @@ const LANG = "earshot.lang", LOOK = "earshot.look", OPEN = "earshot.open";
 export type Install = { done: number; total: number; ctrl?: AbortController; error?: string; soft?: boolean };
 export type Session = {
   id: string; at: number; lang: string | null; title: string | null; file: string | null; seconds: number | null; rev: number;
+  stored: boolean;  // was in the database; if it is not there now, it was deleted
   batches: Word[][];  // words as they were committed; a batch never changes, so its rendering is memoized
   open: Word[]; tail: Word[]; live: boolean;
   url?: string; wav?: Blob;  // in memory only
@@ -173,7 +174,7 @@ function engineChoice() {
 }
 
 // ---- transcripts ----
-const restore = (s: store.Saved): Session => ({ ...s, batches: split(s.words), open: [], tail: [], live: false });
+const restore = (s: store.Saved, stored = true): Session => ({ ...s, stored, batches: split(s.words), open: [], tail: [], live: false });
 const sorted = (list: Session[]) => list.sort((a, b) => a.at - b.at || (a.id < b.id ? -1 : 1));
 
 // Locks that other tabs can see. The browser lets go of them when this tab closes or crashes.
@@ -194,15 +195,18 @@ async function watchOthers() {
   }
 }
 const waiting = new Set<string>();
+const leftovers = new Set<string>();  // left behind by a closed tab and still not stored; other tabs try too
+const recover = (id: string) => navigator.locks.request(LIVE + id, () => store.recover(id));
 /** Once the tab that records a session is done or gone: stores what it left behind and shows the result. */
 async function takeOver(id: string) {
   if (waiting.has(id)) return;
   waiting.add(id);
-  try { await navigator.locks.request(LIVE + id, () => store.recover(id)); }
+  try { await recover(id); }
   catch (err) {
     console.warn("recover:", err);
     const s = store.left(id);
-    if (s) set({ sessions: sorted([...state.sessions.filter(s => s.id !== id), restore(s)]), unsaved: [...new Set([...state.unsaved, id])] });
+    if (s) leftovers.add(id);
+    if (s) set({ sessions: sorted([...state.sessions.filter(s => s.id !== id), restore(s, s.stored)]), unsaved: [...new Set([...state.unsaved, id])] });
   }
   waiting.delete(id);
   set({ elsewhere: state.elsewhere.filter(x => x !== id) });
@@ -217,36 +221,49 @@ function snapshot(s: Session) {
   if (held.has(s.id)) rev = Math.max(rev + 1, Date.now());
   return { ...toSave(s, [...wordsOf(s), ...s.open, ...s.tail]), ...(held.has(s.id) && { rev }) };
 }
-const EVERY = 1000;  // the most a crash can cost
+let every = 1000;  // the most a crash can cost
+let leftRev = 0;  // the last snapshot left behind
+const saving = new Map<string, number>();  // the latest snapshot on its way to the database
 const dirty = new Set<string>();  // sessions of this tab whose text differs from the stored record
-let saveTimer: ReturnType<typeof setTimeout> | undefined, flushed = -EVERY;
-const saveSoon = (id: string) => { dirty.add(id); saveTimer ??= setTimeout(flush, Math.max(0, flushed + EVERY - performance.now())); };  // the first words at once
+let saveTimer: ReturnType<typeof setTimeout> | undefined, flushed = -every;
+function saveSoon(id: string) {
+  dirty.add(id);
+  const wait = get(id).stored ? flushed + every - performance.now() : 0;  // each change until the first words are stored
+  if (wait <= 0) flush(); else saveTimer ??= setTimeout(flush, wait);
+}
 /** Writes each changed session on its own, so one that does not fit cannot hold back the others. */
 export async function flush() {
   clearTimeout(saveTimer); saveTimer = undefined; flushed = performance.now();
-  const ids = [...new Set([...dirty, ...state.unsaved])], failed = new Set<string>();
+  const ids = [...new Set([...dirty, ...state.unsaved])], failed = new Set<string>(), done: string[] = [];
   dirty.clear();
   await Promise.all(ids.map(async id => {
     const s = get(id), now = s && snapshot(s);
     if (s?.live && !now.words.length) return;
+    saving.set(id, now?.rev ?? 0);
     try {
-      if (now?.words.length) await store.save(now); else await store.remove([id]);
+      if (leftovers.has(id)) { await recover(id); leftovers.delete(id); }
+      else if (now?.words.length) await store.save(now, s.live || !s.stored); else await store.remove([id]);
     } catch (err) {
       console.warn("save:", err);
       if (now?.words.length) failed.add(id); else notDeleted([id]);
     }
-    if (failed.has(id) || dirty.has(id) || get(id)?.live) return;
+    if (failed.has(id)) return;
+    if (now?.words.length && !get(id)?.stored) patch(id, () => ({ stored: true }));
+    if (held.has(id) && (!now || now.rev >= leftRev)) store.forget(id);  // the database is ahead of it
+    if (saving.get(id) !== (now?.rev ?? 0) || dirty.has(id) || get(id)?.live) return;  // later words are not stored yet
     if (now) patch(id, () => ({ rev: now.rev }));
-    if (held.has(id)) store.forget(id);
     letGo(id);
+    done.push(id);
   }));
   const unsaved = [...state.unsaved.filter(id => !ids.includes(id)), ...failed].filter(id => { const s = get(id); return s && hasWords(s); });
   if (unsaved.length || state.unsaved.length) set({ unsaved });
+  for (const id of done) syncSession(id);  // it may have been deleted elsewhere
 }
 function leave() {
   for (const id of held.keys()) {
     const s = get(id), now = s && snapshot(s);
-    if (now?.words.length) store.leave(now);
+    if (!now?.words.length) continue;
+    if (store.leave({ ...now, stored: s!.stored })) leftRev = now.rev; else every = 100;
   }
   flush();
 }
@@ -275,6 +292,10 @@ async function syncAll() {
 function take(id: string, saved: store.Saved | null) {
   const mine = get(id);
   if (mine && saved && mine.title !== saved.title) patch(id, () => ({ title: saved.title }));
+  if (mine && saved && saved.rev >= mine.rev && !held.has(id) && state.unsaved.includes(id)) {  // another tab stored it
+    leftovers.delete(id);
+    set({ unsaved: state.unsaved.filter(x => x !== id) });
+  }
   // the text is the same, is newer here, or was never stored
   if (mine && (mine.rev === saved?.rev || held.has(id) || state.unsaved.includes(id) || !hasWords(mine))) return;
   if (!saved) {
@@ -363,8 +384,9 @@ let before: string | null = null;  // shown before the current recording or file
 function begin(more: Partial<Session> = {}) {
   player.pause();
   const { lang } = engineChoice();
-  const s: Session = { id: crypto.randomUUID(), at: Date.now(), lang: lang === "auto" ? null : lang, title: null, file: null, seconds: null, rev: 0, batches: [], open: [], tail: [], live: true, ...more };
+  const s: Session = { id: crypto.randomUUID(), at: Date.now(), lang: lang === "auto" ? null : lang, title: null, file: null, seconds: null, rev: 0, stored: false, batches: [], open: [], tail: [], live: true, ...more };
   before = state.open;
+  every = store.canLeave() ? 1000 : 100;
   const lock = hold(LIVE + s.id);
   held.set(s.id, lock);
   lock.then(() => store.tell([s.id]));  // the others wait for its end, however it comes
@@ -508,14 +530,14 @@ export async function confirmDelete() {
     undoable = await Promise.all(ids.map(id => hold(UNDO + id)));
     await store.remove(ids);
     if (ids.includes(state.playing!)) player.pause();
-    for (const id of ids) { dirty.delete(id); letGo(id); }
+    for (const id of ids) { dirty.delete(id); leftovers.delete(id); letGo(id); }
     set({ sessions: state.sessions.filter(s => !ids.includes(s.id)), open: ids.includes(state.open!) ? null : state.open, unsaved: state.unsaved.filter(id => !ids.includes(id)) });
     if (!old.length) return notice("This transcript is still being recorded in another tab.");
     toast(old.length === 1 ? "Transcript deleted." : `${old.length} transcripts deleted.`, async () => {
       set({ sessions: sorted([...old.filter(s => !get(s.id)), ...state.sessions]), ...(ids.includes(wasOpen!) && !state.open && { open: wasOpen }) });
       const texts = old.filter(hasWords);
       try { await store.restore(texts.map(s => toSave(s))); for (const s of texts) syncSession(s.id); }
-      catch (err) { console.warn("undo:", err); set({ unsaved: [...new Set([...state.unsaved, ...texts.map(s => s.id)])] }); }
+      catch (err) { console.warn("undo:", err); for (const s of texts) patch(s.id, () => ({ stored: false })); set({ unsaved: [...new Set([...state.unsaved, ...texts.map(s => s.id)])] }); }
       over();
     }, () => { over(); for (const s of old) if (s.url) URL.revokeObjectURL(s.url); });
   } catch (err) {
@@ -530,7 +552,7 @@ export async function start() {
     notice("The transcripts on this device could not be read. Reload the page to try again.", { bad: true });
     return store.legacy();
   });
-  set({ sessions: sorted(saved.map(restore)) });
+  set({ sessions: sorted(saved.map(s => restore(s))) });
   try { const id = sessionStorage.getItem(OPEN); if (id && get(id)) set({ open: id }); } catch {}
   store.onRemote(ids => { for (const id of ids) syncSession(id); });
   store.onLeft(takeOver);

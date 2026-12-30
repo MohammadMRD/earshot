@@ -32,7 +32,7 @@ const languages = async page => { await page.click("#open-settings"); await page
 const file = name => ({ name, mimeType: "audio/wav", buffer: readFileSync(voice) });
 const spoken = /hello.*world.*test.*speech.*today/is;
 
-test("UI flows on the real engine", { timeout: 170000, concurrency: 3 }, async t => {
+test("UI flows on the real engine", { timeout: 300000, concurrency: 3 }, async t => {
   const h = await host(t, { root: "dist" }), browser = await launch();
   t.after(() => browser.close());
   const flows = [], flow = (...a) => flows.push(t.test(...a));
@@ -202,7 +202,7 @@ test("UI flows on the real engine", { timeout: 170000, concurrency: 3 }, async t
       const a = await b.context().newPage(); await a.goto(h.home); await label(a, "Record"); await a.click("#rec");
       await a.waitForFunction(() => /\w/.test(document.querySelector(".words")?.innerText)); await a.waitForTimeout(wait);
       const before = flat(await text(a, ".words")).split(" "); await a.waitForTimeout(1000);
-      a.goto("chrome://crash").catch(() => {}); await a.waitForEvent("crash"); await a.close();
+      a.goto("chrome://crash").catch(() => {}); await a.waitForEvent("crash");
       await rows(b, 1); await b.waitForSelector("#history li .text-destructive", { state: "detached" });
       const [s] = await stored(b, 1); assert.ok(s.words.length >= before.length - 1, `${s.words.length} of ${before.length} words`);  // the guess may still shrink
       await choose(b, "#history li", "Delete"); await b.click("#confirm-delete"); await stored(b, 0); await b.click("[role=dialog] [aria-label=Dismiss]");
@@ -217,7 +217,7 @@ test("UI flows on the real engine", { timeout: 170000, concurrency: 3 }, async t
       q.onsuccess = () => { const tx = q.result.transaction("sessions", "readwrite"); for (const s of all) tx.objectStore("sessions").put({ at: 9, lang: "en", file: null, seconds: 1, ...s }); tx.oncomplete = () => { q.result.close(); done(); }; };
     }), [{ id: "newer", title: "Given", rev: 5, words: words("stored text wins") }, { id: "older", title: "Given", rev: 5, words: words("stored text") }]);
     await page.evaluate(all => { for (const s of all) localStorage.setItem("earshot.left:" + s.id, JSON.stringify({ at: 9, lang: "en", title: null, file: null, seconds: null, ...s })); localStorage.setItem("earshot.left:broken", "{"); },
-      [{ id: "newer", rev: 4, words: words("left") }, { id: "older", rev: 6, words: words("left text wins") }, { id: "never", rev: 6, words: words("only left") }]);
+      [{ id: "newer", rev: 4, words: words("left") }, { id: "older", rev: 6, words: words("left text wins") }, { id: "never", rev: 6, stored: false, words: words("only left") }, { id: "deleted", rev: 6, stored: true, words: words("must stay away") }]);
     await page.reload(); const all = Object.fromEntries((await stored(page, 3)).map(s => [s.id, [s.name ?? s.title, s.words.map(w => w.text).join(" ")]]));
     assert.deepEqual(all, { newer: ["Given", "stored text wins"], older: ["Given", "left text wins"], never: [null, "only left"] });
     await history(page); await rows(page, 3); await page.waitForFunction(() => !Object.keys(localStorage).some(k => k.startsWith("earshot.left")));
@@ -411,6 +411,85 @@ test("UI flows on the real engine", { timeout: 170000, concurrency: 3 }, async t
     assert.deepEqual((await stored(a, 1))[0], { ...full, title: "After", name: "After" });
     assert.ok(await a.isVisible("#play"), "the recording stays");
     await a.context().close();
+  });
+
+  // ---- what was deleted stays deleted, and what was said is stored soon ----
+  /** The recognizer says only what the test says: window.hear("one two"). */
+  const script = () => {
+    window.Worker = class extends Worker {
+      constructor(url, ...o) { super(url, ...o); if (String(url).includes("recognizer")) window.hear = said => this.hears({ data: { type: "events", ev: [{ type: "partial", open: said.split(" ").map((text, start) => ({ text, start })), tail: [] }] } }); }
+      set onmessage(f) { this.hears = f; super.onmessage = ev => { if (ev.data.type !== "events") f(ev); }; }
+    };
+  };
+  const blocked = () => Object.defineProperty(window, "localStorage", { get() { throw new DOMException("blocked", "SecurityError"); } });
+  const full = () => addEventListener("load", () => { for (let i = 20; i >= 0; i--) try { for (;;) localStorage.setItem("fill" + localStorage.length, "x".repeat(2 ** i)); } catch {} });
+  const said = s => s.words.map(w => w.text).join(" ");
+  async function tab(context, ...init) {
+    const page = await context.newPage(); page.on("dialog", d => d.accept());
+    for (const f of init) await page.addInitScript(f);
+    await page.goto(h.home); await label(page, "Record"); return page;
+  }
+  /** Same origin, without the app: looks at localStorage and the database from outside. */
+  async function outside(context) { const page = await context.newPage(); await page.goto(h.home + "icons/icon-192.png"); return page; }
+  const left = page => page.evaluate(() => Object.keys(localStorage).filter(k => k.startsWith("earshot.left:")).map(k => JSON.parse(localStorage.getItem(k))));
+  const erase = (page, id) => page.evaluate(id => new Promise(done => { const q = indexedDB.open("earshot", 1); q.onsuccess = () => { const tx = q.result.transaction("sessions", "readwrite"); if (id) tx.objectStore("sessions").delete(id); else tx.objectStore("sessions").clear(); tx.oncomplete = () => { q.result.close(); done(); }; }; }), id);
+
+  flow("without localStorage each of the first words is stored at once, and later ones soon", async () => {
+    const o = await open(), context = o.context(), eye = await outside(context); await o.close();
+    for (const lack of [blocked, full]) for (const early of [true, false]) {
+      const a = await tab(context, script, lack); await a.click("#rec"); await label(a, "Stop recording");
+      for (const s of early ? ["one", "one two", "one two three"] : ["one"]) { await a.evaluate(s => window.hear(s), s); await a.waitForTimeout(60); }
+      if (!early) { await a.waitForTimeout(1300); for (const s of ["one two", "one two three"]) { await a.evaluate(s => window.hear(s), s); await a.waitForTimeout(60); } }
+      await a.waitForTimeout(250); a.goto("chrome://crash").catch(() => {}); await a.waitForEvent("crash");
+      assert.equal(said((await stored(eye, 1))[0]), "one two three", `${lack.name}, ${early ? "early" : "later"}`);
+      await erase(eye); await eye.evaluate(() => { for (const k of Object.keys(localStorage)) if (k.startsWith("fill")) localStorage.removeItem(k); });
+    }
+    await context.close();
+  });
+
+  flow("a deleted transcript does not come back from what a closed page left, whoever deleted it", async () => {
+    const o = await open(), context = o.context(), eye = await outside(context); await o.close();
+    for (const how of ["a tab without localStorage", "an older version"]) {
+      const a = await tab(context, script); await a.click("#rec"); await label(a, "Stop recording"); await a.evaluate(() => window.hear("one two")); await stored(eye, 1); await a.waitForTimeout(200);
+      await a.goto("about:blank"); await a.close(); assert.equal((await left(eye)).length, 1, "left behind");
+      if (how === "an older version") await erase(eye);  // it knows nothing of the snapshot
+      else { const b = await tab(context, blocked); await history(b); await rows(b, 1); await choose(b, "#history li", "Delete"); await b.click("#confirm-delete"); await stored(eye, 0); await b.click("[role=dialog] [aria-label=Dismiss]"); await b.close(); }
+      assert.equal((await left(eye)).length, 1, "still there");
+      const z = await tab(context); for (let i = 0; i < 50 && (await left(eye)).length; i++) await z.waitForTimeout(100);
+      assert.deepEqual(await left(eye), [], how); await z.waitForTimeout(300); await stored(eye, 0); await history(z); await rows(z, 0); await z.close();
+    }
+    await context.close();
+  });
+
+  flow("a retry does not bring back what another tab stored and deleted meanwhile", async () => {
+    const o = await open(), context = o.context(), eye = await outside(context); await o.close();
+    const failing = () => { const put = IDBObjectStore.prototype.put; window.fail = true; IDBObjectStore.prototype.put = function (...a) { const r = put.apply(this, a); if (window.fail) this.transaction.abort(); return r; }; };
+    for (const known of [true, false]) for (const hears of [true, false]) {
+      await eye.evaluate(stored => localStorage.setItem("earshot.left:x", JSON.stringify({ id: "x", at: Date.now(), lang: "en", title: null, file: null, seconds: null, rev: 7, stored, words: [{ text: "one", start: 0 }, { text: "two", start: 1 }] })), known);
+      if (known) await eye.evaluate(() => new Promise(done => { const q = indexedDB.open("earshot", 1); q.onsuccess = () => { const tx = q.result.transaction("sessions", "readwrite"); tx.objectStore("sessions").put({ id: "x", at: Date.now(), lang: "en", title: null, name: null, file: null, seconds: null, rev: 3, words: [{ text: "one", start: 0 }] }); tx.oncomplete = () => { q.result.close(); done(); }; }; }));
+      const z = await tab(context, failing, ...(hears ? [] : [deaf])); await z.waitForSelector("#unsaved");
+      const b = await tab(context); for (let i = 0; i < 50 && (await left(eye)).length; i++) await b.waitForTimeout(100);
+      assert.equal(said((await stored(eye, 1))[0]), "one two");
+      if (hears) await z.waitForSelector("#unsaved", { state: "detached" });  // there is nothing left to try
+      await history(b); await rows(b, 1); await choose(b, "#history li", "Delete"); await b.click("#confirm-delete"); await stored(eye, 0); await b.click("[role=dialog] [aria-label=Dismiss]"); await b.close();
+      await z.evaluate(() => { window.fail = false; }); if (!hears) await z.click("#unsaved >> text=Try again");
+      await z.evaluate(() => document.dispatchEvent(new Event("visibilitychange"))); await z.waitForSelector("#unsaved", { state: "detached" }); await z.waitForTimeout(500);
+      await stored(eye, 0); await history(z); await rows(z, 0); await z.close();
+    }
+    await context.close();
+  });
+
+  flow("a retry of the last save loses nothing, and respects a deletion", async () => {
+    const page = await open({ init: () => { const put = IDBObjectStore.prototype.put; window.fail = true; IDBObjectStore.prototype.put = function (s) { const r = put.call(this, s); if (window.fail && s.seconds) this.transaction.abort(); return r; }; } });
+    for (const deleted of [false, true]) {
+      await page.evaluate(() => { window.fail = true; }); await page.setInputFiles("#file", voice); await page.waitForSelector(".w"); await label(page, "New recording"); await page.waitForSelector("#unsaved");
+      const [early] = await stored(page, 1); assert.equal(early.seconds, null, "stored on the way");
+      if (deleted) await erase(page, early.id);
+      await page.evaluate(() => { window.fail = false; }); await page.click("#unsaved >> text=Try again"); await page.waitForSelector("#unsaved", { state: "detached" });
+      if (deleted) { await page.waitForSelector("#empty"); await page.waitForTimeout(300); await stored(page, 0); }
+      else { const [s] = await stored(page, 1); assert.ok(s.seconds > 1); await erase(page); await page.click("#new"); }
+    }
+    await page.context().close();
   });
 
   flow("a page that leaves keeps a name it never heard of", async () => {
