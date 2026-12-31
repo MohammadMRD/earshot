@@ -463,7 +463,7 @@ function autoStep(rec) {
 export async function startLive(options) {
   let rec;
   let stream, ctx, node, source, stopping, pausing, resuming, paused = false, watch, flushed, reason;
-  let opening = true, asking = false, gone = null;
+  let opening = true, asking = false, away = false, gone = null;
   let peak = 0, heard = 0, quiet = 0, retrying = false, retried = false;
   const stop = () => stopping ||= finish();
   function end(message) {
@@ -479,7 +479,8 @@ export async function startLive(options) {
   const hidden = () => {
     if (!document.hidden) return;
     if (!opening) end(HIDDEN);
-    else if (!asking) cancel();
+    else if (asking) away = true;
+    else cancel();
   };
   const left = () => opening ? cancel() : interrupted();
 
@@ -635,7 +636,8 @@ export async function startLive(options) {
       go();
       // The browser's question may hide the page. There is none when the permission is there already.
       asking = true;
-      navigator.permissions?.query({ name: "microphone" }).then(p => { if (p.state === "granted") asking = false; }, () => {});
+      away = false;
+      const before = navigator.permissions?.query({ name: "microphone" }).then(p => p.state, () => {});
       try {
         stream = await navigator.mediaDevices.getUserMedia({
           audio: { echoCancellation: false, noiseSuppression: false, autoGainControl: false }
@@ -647,6 +649,7 @@ export async function startLive(options) {
         asking = false;
       }
       hidden();
+      if (await before === "granted" && away) cancel();
       go();
       ctx = new AudioContext();
       await Promise.all([ctx.resume(), ctx.audioWorklet.addModule(url("workers/mic.js")), !paused && load(rec.file)]);

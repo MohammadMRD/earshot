@@ -159,7 +159,16 @@ test("pausing a recording", { timeout: 200000, concurrency: 3 }, async t => {
     // the browser's question hides the page: not the user's doing
     await page.evaluate(() => { const real = navigator.permissions.query; window.known = () => { navigator.permissions.query = real; }; navigator.permissions.query = async () => ({ state: "prompt" }); });
     await page.click("#rec"); await page.waitForTimeout(300); await hide(page, true); await page.waitForTimeout(100); await hide(page, false); await mode(page, "live");
-    await page.evaluate(() => { window.known(); window.ask = null; }); await hear(page); await pause(page); const before = await words(page);
+    await page.click("#rec"); await mode(page, "idle");
+    let asked = await page.evaluate(() => window.asked);
+    // that there was no question becomes known only after the page was hidden: still hidden then, or shown again
+    for (const late of [false, true]) {
+      await page.evaluate(() => { navigator.permissions.query = () => new Promise(r => { window.answer = () => r({ state: "granted" }); }); window.ask = o => new Promise(r => { window.grant = () => window.device(o).then(r); }); });
+      await page.click("#rec"); await page.waitForFunction(n => window.asked > n, asked); await hide(page, true); if (!late) await page.evaluate(() => window.answer()); await hide(page, false);
+      if (late) { await page.evaluate(() => window.grant()); await page.waitForTimeout(300); await page.evaluate(() => window.answer()); } else await page.evaluate(() => window.grant());
+      await page.waitForFunction(() => document.querySelector("#rec").dataset.mode !== "starting"); assert.equal(await page.getAttribute("#rec", "data-mode"), "idle", late ? "known after the return" : "known while hidden"); assert.match(await text(page, ".notice"), /in view/); assert.equal(await mics(page), 0); asked = await page.evaluate(() => window.asked);
+    }
+    await page.evaluate(() => { window.known(); window.ask = null; }); await record(page); await hear(page); await pause(page); const before = await words(page);
     await away("#rec", "paused"); assert.equal(await words(page), before);
     await page.click("#rec"); await mode(page, "live"); await hear(page); await page.click("#rec"); await mode(page, "idle"); assert.ok((await words(page)).startsWith(before));
     await page.context().close();
