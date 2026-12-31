@@ -30,7 +30,7 @@ All three apps write live speech and audio or video files, can pause and resume,
 | Records when hidden | Yes | Yes | No |
 | Keeps the audio | Until deleted | Until deleted | Until you close the page |
 | Needs | Apple silicon, macOS 15 or later | Android 8 or later | Current browser, tested in Chrome |
-| Get it | [DMG](https://github.com/MohammadMRD/earshot/releases) | [APK](https://github.com/MohammadMRD/earshot/releases) | [Open](https://mohammadmrd.github.io/earshot/) |
+| Get it | [DMG](https://github.com/MohammadMRD/earshot/releases) | [APK](https://github.com/MohammadMRD/earshot/releases/tag/v0.3.0) | [Open](https://mohammadmrd.github.io/earshot/) |
 
 **Pause** lets go of the microphone and, on the Mac, of the call's sound. Nothing is heard until you resume, and it stays one transcript and one recording. The line “Paused at 0:11” is only on screen, not in text you copy or save. If the microphone is missing when you resume, Earshot stays paused and says why. A finished recording cannot be resumed; Record starts a new one.
 
@@ -116,7 +116,7 @@ Words appear in the field while you speak. If you type in between, Earshot leave
 
 ### Install
 
-Download the APK from [releases](https://github.com/MohammadMRD/earshot/releases) on your phone, open it, and allow your browser to install apps when Android asks. If Android refuses the floating button, open **App info**, tap **⋮** and choose **Allow restricted settings**.
+Download the APK from [release 0.3.0](https://github.com/MohammadMRD/earshot/releases/tag/v0.3.0) on your phone, open it, and allow your browser to install apps when Android asks. If Android refuses the floating button, open **App info**, tap **⋮** and choose **Allow restricted settings**.
 
 To build it yourself you need Java 17, Node.js, Rust and an accepted Android SDK licence. `android/setup.sh` fetches the other tools and builds the app.
 
