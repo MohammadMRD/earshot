@@ -32,6 +32,13 @@ final class FakeCore: SpeechCore, @unchecked Sendable {
     [AudioApp(bundleID: "com.microsoft.teams2", name: "Microsoft Teams", playing: true), AudioApp(bundleID: "com.google.Chrome", name: "Google Chrome", playing: false), AudioApp(bundleID: "com.apple.Safari", name: "Safari", playing: false)]
   }
 
+  /// Made-up calls, for the checks.
+  final class Calls { let event: (CallWatch.Event) -> Void; init(_ e: @escaping (CallWatch.Event) -> Void) { event = e } }
+  nonisolated(unsafe) static weak var calls: Calls?
+  nonisolated(unsafe) static var ringing = Set<String>(), asked = (source: Source.microphone, lang: "")  // `asked`: what was to be recorded last
+  func watchCalls(_ event: @escaping @MainActor @Sendable (CallWatch.Event) -> Void) -> AnyObject { let c = Calls { e in MainActor.assumeIsolated { event(e) } }; Self.calls = c; return c }
+  func inCall(_ bundleID: String) -> Bool { Self.ringing.contains(bundleID) }
+
   static let english: [(Speaker, String)] = [
     (.others, "Morning. Did the new build reach the testers?"), (.me, "It went out last night. Two of them have already written back."),
     (.others, "Good. What did they say about the search page?"), (.me, "Faster, but the filters reset when you go back. I can fix that today."),
@@ -108,6 +115,7 @@ final class FakeCore: SpeechCore, @unchecked Sendable {
     func stop() async throws -> RecordingFiles { if !over { over = true; FakeCore.running -= 1 }; task?.cancel(); await task?.value; try? await Task.sleep(for: .seconds(FakeCore.closing)); if let stopError { throw stopError }; let f = end(); try? Data().write(to: f.me.deletingLastPathComponent().appending(path: "open")); return f }
   }
   func record(_ source: Source, lang: String, onEvent: @escaping @Sendable (CoreEvent) -> Void) async throws -> any Recording {
+    Self.asked = (source, lang)
     let step = Self.plan.isEmpty ? (wait: 0.4, fail: nil) : Self.plan.removeFirst()
     try await Task.sleep(for: .seconds(step.wait))
     if let e = step.fail { throw e }

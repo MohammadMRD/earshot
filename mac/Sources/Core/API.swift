@@ -93,6 +93,10 @@ public protocol SpeechCore: Sendable {
   func install(_ file: String, progress: @escaping @Sendable (_ done: Int, _ total: Int) -> Void) async throws
   func remove(_ file: String) async throws
   func audioApps() async -> [AudioApp]
+  /// Tells when calls begin and end in other apps, for as long as what it returns is kept. Hears and records nothing.
+  func watchCalls(_ event: @escaping @MainActor @Sendable (CallWatch.Event) -> Void) -> AnyObject
+  /// This app uses the microphone or plays sound right now.
+  func inCall(_ bundleID: String) -> Bool
   func record(_ source: Source, lang: String, onEvent: @escaping @Sendable (CoreEvent) -> Void) async throws -> any Recording
   /// Cancel the surrounding task to abort.
   func transcribe(_ url: URL, lang: String, onEvent: @escaping @Sendable (CoreEvent) -> Void) async throws -> String

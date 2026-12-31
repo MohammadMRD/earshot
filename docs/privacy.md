@@ -18,6 +18,10 @@ Dictated text is not kept in the history, and its audio is deleted once the text
 
 Dictation replaces selected text. Earshot holds that text until you finish, so Cancel can put it back; if it cannot see it back in place, it copies it. Your words are copied for you to paste if the field disappears, another app came to the front, or text is selected where they would go.
 
+### Offer to record calls
+
+Off until you turn it on. Then Earshot asks macOS which call apps and browsers have the microphone and sound running, to notice a call and offer to record it. It does not learn who is in the call, opens no microphone and hears nothing before you press Record. The list of apps you never want to be asked about is stored in the settings of Earshot on this Mac.
+
 ### AI apps
 
 Off until you turn it on in Settings. Then AI apps that you connect can list, search and read your transcripts through Earshot, also the one being recorded. Earshot opens no network port and sends nothing itself, but **an AI app may send the text it reads to its company**. It gets no audio and no file paths and can change nothing. Switching it off takes effect at once, also for an app that is connected.

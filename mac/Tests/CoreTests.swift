@@ -1298,6 +1298,76 @@ func owners() throws {
     try require([10, 20, 21, 30, 50, 60].map(who) == ["terminal", "browser", "browser", "safari", "teams", nil], "Owners: \([10, 20, 21, 30, 50, 60].map(who))")
     print("PASS owners: helpers of an app started from a terminal belong to the app")
 }
+/// Calls as events in and events out. No device, no waiting.
+func calls() throws {
+    /// Each step holds until the next one. In between the rule is asked when it wants to be, as by the timer.
+    func play(_ steps: [(Double, mic: Set<String>, sound: Set<String>)], until end: Double) throws -> [String] {
+        var rule = CallRule(), out = [String]()
+        for (i, s) in steps.enumerated() {
+            let next = i + 1 < steps.count ? steps[i + 1].0 : end
+            var t = s.0
+            while true {
+                for change in rule.update(mic: s.mic, sound: s.sound, at: t) {
+                    switch change { case .began(let a): out.append("\(a) began \(Int(t))"); case .ended(let a): out.append("\(a) ended \(Int(t))") }
+                }
+                guard let due = rule.due, due < next else { break }
+                try require(due > t, "The rule asks again without end at \(t)")
+                t = due
+            }
+        }
+        return out
+    }
+    func check(_ name: String, _ steps: [(Double, mic: Set<String>, sound: Set<String>)], until end: Double = 10_000, _ expected: [String]) throws {
+        let got = try play(steps, until: end)
+        try require(got == expected, "\(name): \(got), expected \(expected)")
+    }
+    let a: Set = ["a"], b: Set = ["b"], none = Set<String>()
+    try check("a call, also one already running at the start", [(0, a, a), (600, none, none)], ["a began 5", "a ended 610"])
+    try check("music", [(0, none, a)], [])
+    try check("a voice message", [(0, a, none)], [])
+    try check("music in one app, dictation in another", [(0, b, a)], [])
+    try check("a short sound while the microphone is on", [(0, a, none), (10, a, a), (13, a, none)], [])
+    try check("the microphone opens and closes while joining", [(0, a, a), (2, none, a), (3, a, a), (4, a, none), (6, a, a), (60, none, none)], ["a began 11", "a ended 70"])
+    try check("other headphones", [(0, a, a), (60, none, none), (69, a, a), (100, none, none)], ["a began 5", "a ended 110"])
+    try check("muted with the microphone closed, then on again", [(0, a, a), (60, none, a), (350, a, a), (400, none, none)], ["a began 5", "a ended 410"])
+    try check("joined muted, microphone closed", [(0, none, a), (100, a, a)], until: 200, ["a began 105"])
+    try check("the same browser plays music after the call", [(0, a, a), (60, none, a)], ["a began 5", "a ended 360"])
+    try check("two calls one after the other", [(0, a, a), (60, none, none), (80, a, a)], until: 90, ["a began 5", "a ended 70", "a began 85"])
+    try check("two apps at once", [(0, a, a), (3, ["a", "b"], ["a", "b"]), (60, b, b), (90, none, none)], ["a began 5", "b began 8", "a ended 70", "b ended 100"])
+    // The Mac was busy or asleep: late, but once.
+    var late = CallRule()
+    _ = late.update(mic: a, sound: a, at: 0)
+    try require(late.update(mic: a, sound: a, at: 500) == [.began("a")] && late.due == nil, "A late look")
+    try require(late.update(mic: none, sound: none, at: 501) == [] && late.update(mic: none, sound: none, at: 900) == [.ended("a")] && late.due == nil, "A late end")
+    print("PASS calls: 12 situations and two late looks, each call reported once")
+}
+/// The Core Audio part, with a player at volume 0 that counts as a microphone too. Nothing is captured.
+@MainActor func callsHeard() async throws {
+    let pid = Box(pid_t(0)), looks = Box(0), events = Box([(CallWatch.Event, Double)]())
+    var watch: CallWatch? = CallWatch(use: { list in
+        looks.update { $0 += 1 }
+        let on = list.entries.contains { $0.playing && property($0.id, kAudioProcessPropertyPID, pid_t(0)) == pid.get }
+        return on ? (["test"], ["test"]) : ([], [])
+    }) { e in events.update { $0.append((e, captureTime())) } }
+    try await Task.sleep(nanoseconds: 1_000_000_000)
+    let before = looks.get, p = Process()
+    p.executableURL = URL(fileURLWithPath: "/usr/bin/afplay"); p.arguments = ["-v", "0", "-t", "7", "-r", "0.5", english.path]
+    try p.run(); pid.update { $0 = p.processIdentifier }
+    defer { p.terminate() }
+    let start = captureTime()
+    while p.isRunning { try await Task.sleep(nanoseconds: 20_000_000) }
+    let end = captureTime()
+    for _ in 0..<600 where events.get.count < 2 { try await Task.sleep(nanoseconds: 20_000_000) }
+    let app = { AudioApp(bundleID: "test", name: "test", playing: $0) }, got = events.get
+    try require(got.map(\.0) == [.began(app(true)), .ended(app(false))], "Events: \(got), the sound lasted \(end - start) s")
+    let began = got[0].1 - start, ended = got[1].1 - end
+    try require(5...6.5 ~= began && 9.5...11 ~= ended, "Began after \(began) s, ended after \(ended) s")
+    weak let gone = watch
+    watch = nil
+    try await Task.sleep(nanoseconds: 200_000_000)
+    try require(gone == nil, "The watch stays after its release")
+    print(String(format: "PASS calls heard: began %.1f s after the sound, ended %.1f s after it stopped, %d looks before it and %d in all", began, ended, before, looks.get))
+}
 /// How soon a new audio process is noticed. Its volume is 0; nothing is captured.
 func noticed() async throws {
     let queue = DispatchQueue(label: "watch"), at = Box(0.0), pid = Box(pid_t(0)), id = Box(AudioObjectID(0))
@@ -1533,6 +1603,23 @@ func benchmark(_ core: LiveCore) async throws {
             case "ring": try ring()
             case "owners": try owners()
             case "noticed": try await noticed()
+            case "calls": try calls()
+            case "callsHeard": try await callsHeard()
+            case "watch":  // by hand: what the calls are judged by, for the seconds given; captures nothing
+                let last = Box("")
+                let watch = CallWatch(use: { list in
+                    let use = CallWatch.use(list), all = list.entries.compactMap { e -> String? in
+                        let mic = property(e.id, kAudioProcessPropertyIsRunningInput, UInt32(0)) != 0
+                        guard mic || e.playing else { return nil }
+                        let id = property(e.id, kAudioProcessPropertyBundleID, Optional<Unmanaged<CFString>>.none)?.takeRetainedValue() as String?
+                        return "\(id ?? "?") of \(e.owner ?? "none")\(mic ? " mic" : "")\(e.playing ? " sound" : "")"
+                    }
+                    let text = "\(all) counted: mic \(use.mic.sorted()) sound \(use.sound.sorted())"
+                    if last.update({ defer { $0 = text }; return $0 != text }) { print(Date(), text) }
+                    return use
+                }) { print(Date(), $0) }
+                try await Task.sleep(nanoseconds: UInt64(args[3])! * 1_000_000_000)
+                withExtendedLifetime(watch) {}
             case "patience": try await patience(core)
             case "removed": try await removedPack(core)
             case "race": try await racing(core.store)

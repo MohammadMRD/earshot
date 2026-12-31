@@ -6,11 +6,12 @@ import EarshotCore
 
 struct Install { var done = 0, total = 1; var task: Task<Void, Never>?; var error: String?; var soft = false }
 struct Notice: Identifiable {
-  enum Priority: Int { case quiet, silence, language, missing, urgent, failure }
+  enum Priority: Int { case offer = -1, quiet, silence, language, missing, urgent, failure }
   let id = UUID()
   var text: String, bad = false
   var actions: [(String, @MainActor () -> Void)] = []
-  var priority = Priority.quiet, side: Speaker?, file: String?, update = false
+  var priority = Priority.quiet, side: Speaker?, file: String?, update = false  // `update`: news that can wait, so no sign in the menu bar
+  var call: AudioApp?  // an offer to record this app's call
 }
 struct Toast: Identifiable { let id = UUID(); var text: String; var undo: (@MainActor () -> Void)? }
 enum Panel: Hashable {
@@ -59,6 +60,16 @@ enum Panel: Hashable {
   @Published var lang: String { didSet { prefs.set(lang, forKey: "lang") } }
   /// AI apps may read transcripts, see MCP.swift.
   @Published var shared: Bool { didSet { prefs.set(shared, forKey: MCP.switchKey) } }
+  /// Ask when a call begins in another app. Off: nothing watches for calls.
+  @Published var offers: Bool { didSet { prefs.set(offers, forKey: "offerCalls"); watchCalls() } }
+  @Published private(set) var never: [String: String] { didSet { prefs.set(never, forKey: "neverOffer") } }  // bundle ID and name
+  @Published private(set) var calls = [AudioApp]()  // running now, the newest last; those that began during a recording are left out
+  private var ringing: AudioApp? { didSet { if ringing?.bundleID != oldValue?.bundleID { spoken = false } } }  // not answered yet
+  private var watch: AnyObject?, offering: Task<Void, Never>?, spoken = false, accepted: AudioApp?, menus = 0, tokens = [NSObjectProtocol]()
+  private var cardUp = false
+  var offerTime = 30.0
+  var pointer: () -> NSPoint = { NSEvent.mouseLocation }
+  var showWindow = {}  // set by the window
   @Published var startMuted: Bool { didSet { prefs.set(startMuted, forKey: "startMuted") } }
   @Published private(set) var muted = false { didSet { bar.muted = muted; string.muted = muted } }
   var canMute: Bool { (mode == .starting || recorded) && page.session?.kind == .call }
@@ -110,6 +121,7 @@ enum Panel: Hashable {
     lang = prefs.string(forKey: "lang") ?? "auto"
     startMuted = prefs.bool(forKey: "startMuted")
     shared = prefs.bool(forKey: MCP.switchKey)
+    offers = prefs.bool(forKey: "offerCalls"); never = prefs.dictionary(forKey: "neverOffer") as? [String: String] ?? [:]
     look = prefs.string(forKey: "look").flatMap(Look.init) ?? .system
     let source = prefs.string(forKey: "source") ?? "-"
     callApp = source == "-" ? nil : source
@@ -143,6 +155,70 @@ enum Panel: Hashable {
       say("Some transcripts could not be read, so they are missing from the list. Nothing was deleted.", bad: true, [("Show in Finder", { NSWorkspace.shared.activateFileViewerSelecting([first]) })])
     }
     updates.schedule()
+    for (name, step) in [(NSMenu.didBeginTrackingNotification, 1), (NSMenu.didEndTrackingNotification, -1)] {
+      tokens.append(NotificationCenter.default.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in MainActor.assumeIsolated { if let self { self.menus = max(0, self.menus + step) } } })
+    }
+    if offers { watchCalls() }
+  }
+
+  // ---- calls in other apps ----
+  private func watchCalls() {
+    watch = nil; calls = []; ringing = nil; withdraw { $0.call != nil }
+    if offers { watch = core.watchCalls { [weak self] in self?.heard($0) } }
+  }
+  private func heard(_ e: CallWatch.Event) {
+    guard offers else { return }
+    switch e {
+    case .began(let a):
+      guard never[a.bundleID] == nil, !recordingNow else { return }
+      calls.removeAll { $0.bundleID == a.bundleID }; calls.append(a); ringing = a
+      offering?.cancel()
+      offering = Task { await offerCall() }
+    case .ended(let a): gone(a.bundleID)
+    }
+  }
+  private func gone(_ id: String) {
+    calls.removeAll { $0.bundleID == id }
+    if ringing?.bundleID == id { ringing = nil }
+    withdraw { $0.call?.bundleID == id }
+  }
+  /// Asks as soon as nothing else is going on, and takes silence for "not now". Any warning goes first.
+  private func offerCall() async {
+    var left = offerTime
+    while !Task.isCancelled, let a = ringing {
+      if notice?.call?.bundleID == a.bundleID {
+        if menus == 0, !(cardUp && card?.frame.contains(pointer()) == true) { left -= 0.25 }
+        if left <= 0 { return closeNotice() }
+      } else if mode == .idle, ready, !dictation.busy, notice.map({ $0.call != nil || $0.priority == .quiet && !$0.bad }) != false {
+        left = offerTime
+        let maybe = CallWatch.browsers.contains(a.bundleID) ? "may be" : "is"
+        var n = Notice(text: "\(a.name) \(maybe) in a call. Record it?" + (a.bundleID == CallWatch.faceTime ? "\nAll sound on your Mac will be recorded." : ""), priority: .offer)
+        n.call = a
+        n.actions = [("Record", { [weak self] in self?.recordCall(a) }), ("Not Now", { [weak self] in if self?.notice?.call == a { self?.closeNotice() } }), ("Never for This App", { [weak self] in self?.never[a.bundleID] = a.name; self?.gone(a.bundleID) })]
+        if let current = notice, current.call == nil { waiting.append(current) }
+        present(n)
+      }
+      try? await Task.sleep(for: .milliseconds(250))
+    }
+  }
+  /// From the card or the menu bar: the normal Record with this app as the source, if its call still runs.
+  func recordCall(_ a: AudioApp) {
+    guard mode == .idle, ready else { return }
+    let on = calls.contains { $0.bundleID == a.bundleID } && core.inCall(a.bundleID)
+    if ringing?.bundleID == a.bundleID { ringing = nil }
+    withdraw { $0.call?.bundleID == a.bundleID }
+    guard on else { gone(a.bundleID); return say(Self.over(a)) }
+    callApp = a.bundleID == CallWatch.faceTime ? "" : a.bundleID  // FaceTime's sound comes from a part of macOS that belongs to no app
+    if !prefs.bool(forKey: "primedCall"), !startMuted { showWindow() }  // the explanation is shown there
+    Task { await record(); if case .primer = panel { accepted = a } }
+  }
+  private static func over(_ a: AudioApp) -> String { "The call in \(a.name) is over, so nothing is recorded." }
+  func askAgain(_ id: String) { never[id] = nil }
+  /// Once, after a call was recorded: until then nobody knows what it would be good for.
+  private func hint() {
+    guard !offers, notice == nil, !prefs.bool(forKey: "offerHint") else { return }
+    prefs.set(true, forKey: "offerHint")
+    say("Earshot can ask when a call starts.", update: true, [("Turn On", { [weak self] in self?.offers = true })])
   }
 
   // ---- marks ----
@@ -154,7 +230,7 @@ enum Panel: Hashable {
     // Seen, never heard: a sound could end up in the recording.
     justMarked = true; bar.flag()
     let shown = !NSApp.isActive && !bar.alert
-    if shown { if card == nil { card = AttentionWindow() }; card?.show(Notice(text: "Marked at \(clock(t)).")) { [weak self] in self?.card?.orderOut(nil) } }
+    if shown { if card == nil { card = AttentionWindow() }; card?.show(Notice(text: "Marked at \(clock(t))."), self) { [weak self] in self?.card?.orderOut(nil) } }
     marking?.cancel()
     marking = Task { try? await Task.sleep(for: .seconds(1.6)); if !Task.isCancelled { justMarked = false; if !bar.alert { card?.orderOut(nil) } } }
     announce("Marked.")
@@ -191,7 +267,9 @@ enum Panel: Hashable {
       guard let self, self.notice?.id == id else { return }
       self.dismissNotice(); act()
     }) }
-    if let current = notice {
+    if let current = notice, current.call != nil {  // it comes back once the warning is gone
+      if priority == .quiet, !bad { waiting.append(n); return }
+    } else if let current = notice {
       guard current.text != text, !waiting.contains(where: { $0.text == text }) else { return }
       if priority.rawValue <= current.priority.rawValue, current.priority != .quiet {
         if priority != .quiet { waiting.append(n) }
@@ -203,19 +281,20 @@ enum Panel: Hashable {
   }
   private func present(_ n: Notice?) {
     withAnimation(Theme.row) { notice = n }
-    let attention = n != nil && n?.priority != .quiet && !(NSApp.isActive && string.visible)
-    if attention {
-      if !bar.alert, !NSApp.isActive, !isFake { NSApp.requestUserAttention(.informationalRequest) }
+    let up = n != nil && n?.priority != .quiet && !(NSApp.isActive && string.visible), attention = up && n?.call == nil
+    cardUp = up
+    if up {
+      if attention, !bar.alert, !NSApp.isActive, !isFake { NSApp.requestUserAttention(.informationalRequest) }
       if card == nil { card = AttentionWindow() }
-      card?.show(n!, close: { [weak self] in self?.closeNotice() })
+      card?.show(n!, self) { [weak self] in self?.closeNotice() }
     } else { card?.orderOut(nil) }
     bar.alert = attention
-    bar.unread = !attention && n != nil && !string.visible && n?.update != true
-    if let n, !n.update { announce(n.text) }
+    bar.unread = !up && n != nil && !string.visible && n?.update != true
+    if let n, !n.update, n.call == nil || !spoken { announce(n.text); if n.call != nil { spoken = true } }
   }
   func looked() {
     guard NSApp.isActive, string.visible else { return }
-    bar.alert = false; bar.unread = false; card?.orderOut(nil)
+    bar.alert = false; bar.unread = false; cardUp = false; card?.orderOut(nil)
   }
   func dismissNotice() {
     let next = waiting.indices.max { waiting[$0].priority.rawValue < waiting[$1].priority.rawValue }
@@ -227,7 +306,8 @@ enum Panel: Hashable {
     if let n = notice, match(n) { dismissNotice() }
   }
   func closeNotice() {
-    if let f = offered { declined.insert(f.me.path); offered = nil }
+    if notice?.call == nil, let f = offered { declined.insert(f.me.path); offered = nil }
+    if notice?.call != nil { ringing = nil }
     if notice?.priority == .silence { asked.insert("silence") }
     if let n = notice, n.priority == .urgent { asked.insert(n.text) }
     if let side = notice?.side { pending[side] = nil }
@@ -302,7 +382,7 @@ enum Panel: Hashable {
     if undo == nil { toastTask = Task { try? await Task.sleep(for: .seconds(4)); if !Task.isCancelled { dismissToast() } } }
   }
   func dismissToast() { toastGone?(); toastGone = nil; withAnimation(Theme.row) { toast = nil } }
-  func open(_ p: Panel?) { guard deleting == nil else { return }; panel = p; if let p, Panel.settings.contains(p) { settingsPage = p } }
+  func open(_ p: Panel?) { guard deleting == nil else { return }; panel = p; accepted = nil; if let p, Panel.settings.contains(p) { settingsPage = p } }
   /// Settings, at the page seen last.
   func openSettings() { open(settingsPage) }
 
@@ -429,8 +509,10 @@ enum Panel: Hashable {
     try? FileManager.default.removeItem(at: root.appending(path: "Recordings/\(r.id.uuidString)"))
   }
   func primed(call: Bool) {
+    let a = accepted  // offered, and the explanation came first
     prefs.set(true, forKey: "primedMic"); if call { prefs.set(true, forKey: "primedCall") }
     open(nil)
+    if let a, !core.inCall(a.bundleID) { gone(a.bundleID); return say(Self.over(a)) }
     Task { await record() }
   }
   /// Closes the microphone and the call's sound until Resume. The cut is made here, before anything says "Paused"; then
@@ -538,11 +620,13 @@ enum Panel: Hashable {
     page.session?.missing = lag > 0 && page.session?.files != nil ? lag : nil
     self.recording = nil
     finish()
+    if page.session?.kind == .call, page.session?.files != nil { hint() }
   }
 
   /// Lets the events sent so far arrive.
   private func events() async { await withCheckedContinuation { c in DispatchQueue.main.async { c.resume() } } }
   private func begin(_ s: Session, _ m: Mode) {
+    if m == .starting { ringing = nil }
     deleting = nil; updates.interrupt(); endTurns()
     waiting = []; asked = []; pending = [:]; offered = nil; present(nil)
     before = page.session; page.guess.partial = [:]

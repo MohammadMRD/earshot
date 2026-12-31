@@ -5,6 +5,7 @@ struct RootView: View {
   @EnvironmentObject var app: AppModel
   @ObservedObject var page: Page
   @Environment(\.accessibilityReduceMotion) private var still
+  @Environment(\.openWindow) private var openWindow
   @State private var dropping = false
   @State private var toast = CGRect.zero
   @State private var clear = EdgeInsets()  // what floats over the transcript above and below
@@ -63,7 +64,7 @@ struct RootView: View {
     .foregroundStyle(Theme.ink.color).font(.ui(14)).tint(Theme.string.color)
     .ignoresSafeArea()
     .frame(minWidth: 480, minHeight: 560)
-    .onAppear { app.string.still = still; app.bar.still = still }.onChange(of: still) { app.string.still = still; app.bar.still = still }
+    .onAppear { app.showWindow = { openWindow(id: "main"); NSApp.activate() }; app.string.still = still; app.bar.still = still }.onChange(of: still) { app.string.still = still; app.bar.still = still }
     .onChange(of: glass.enabled && (app.panel != nil || app.deleting != nil)) { app.string.slow = $1 }
     .background(WindowWatch { app.string.visible = $0; page.guess.visible = $0; if $0 { app.looked() } })
     .onDrop(of: [.fileURL], isTargeted: $dropping.animation(.easeOut(duration: 0.15))) { items in
@@ -555,14 +556,14 @@ struct SourceMenu: View {
 }
 struct LanguageMenu: View {
   @EnvironmentObject var app: AppModel
+  var card = false  // on the card that offers to record, away from the window
   var body: some View {
     Menu {
       Picker("Language", selection: $app.lang) { Text("Detect automatically").tag("auto") }.pickerStyle(.inline).labelsHidden()
       ForEach(app.installed) { p in Picker(p.name, selection: $app.lang) { ForEach(p.langs, id: \.self) { Text(langName($0)).tag($0) } }.pickerStyle(.inline) }
-      Divider()
-      Button("More Languages…") { app.open(.languages) }
+      if !card { Divider(); Button("More Languages…") { app.open(.languages) } }
     } label: { MenuFace(title: app.lang == "auto" ? "Auto-detect" : langName(app.lang), symbol: .languages) }
-      .menuStyle(.button).menuIndicator(.hidden).buttonStyle(Pill())
+      .menuStyle(.button).menuIndicator(.hidden).buttonStyle(Pill(kind: card ? .soft : .ghost))
       .accessibilityLabel("Spoken language: \(app.lang == "auto" ? "detected automatically" : langName(app.lang))").help("Spoken language")
   }
 }

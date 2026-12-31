@@ -1,7 +1,7 @@
 import SwiftUI
 
 struct AttentionCard: View {
-  let notice: Notice, close: () -> Void
+  let notice: Notice, app: AppModel, close: () -> Void
   var body: some View {
     VStack(alignment: .leading, spacing: 10) {
       HStack(spacing: 8) {
@@ -12,12 +12,13 @@ struct AttentionCard: View {
           .buttonStyle(Pill(icon: true)).accessibilityLabel("Dismiss message")
       }
       Text(notice.text).font(.ui(15)).lineSpacing(3).fixedSize(horizontal: false, vertical: true).padding(.trailing, 10)
+      if notice.call != nil { LanguageMenu(card: true).environmentObject(app).fixedSize() }
       if !notice.actions.isEmpty {
         let buttons = ForEach(Array(notice.actions.enumerated()), id: \.offset) { i, action in
           Button(action.0, action: action.1).buttonStyle(Pill(kind: i == 0 ? .filled : .ghost))
         }
         ViewThatFits(in: .horizontal) {
-          HStack(spacing: 4) { buttons }.fixedSize()
+          HStack(spacing: notice.call == nil ? 4 : 0) { buttons }.fixedSize()
           VStack(alignment: .leading, spacing: 4) { buttons }
         }.padding(.top, 4)
       }
@@ -28,7 +29,7 @@ struct AttentionCard: View {
   }
   static let room: CGFloat = 28  // around the glass, for its shadow
   private var glass = GlassPreference()
-  init(notice: Notice, close: @escaping () -> Void) { self.notice = notice; self.close = close }
+  init(notice: Notice, app: AppModel, close: @escaping () -> Void) { self.notice = notice; self.app = app; self.close = close }
 }
 
 final class AttentionWindow: NSPanel {
@@ -40,9 +41,9 @@ final class AttentionWindow: NSPanel {
     level = .statusBar; collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary, .ignoresCycle]
     isOpaque = false; backgroundColor = .clear; hasShadow = true; hidesOnDeactivate = false; isReleasedWhenClosed = false; animationBehavior = .none
   }
-  func show(_ notice: Notice, close: @escaping () -> Void) {
+  func show(_ notice: Notice, _ app: AppModel, close: @escaping () -> Void) {
     guard let screen = NSScreen.main?.visibleFrame else { return }
-    let view = Hosting(rootView: AttentionCard(notice: notice, close: close)), room = GlassPreference.now ? AttentionCard.room : 0
+    let view = Hosting(rootView: AttentionCard(notice: notice, app: app, close: close)), room = GlassPreference.now ? AttentionCard.room : 0
     hasShadow = room == 0  // glass brings its own, and macOS would frame that one with a line
     contentView = view
     let size = view.fittingSize

@@ -65,6 +65,8 @@ Earshot tells you, on top of other apps, if somebody speaks another language, a 
   </picture>
 </p>
 
+**Offer to record.** If you turn it on under Settings, Earshot notices when a call begins and asks whether to record it. It never starts by itself and hears nothing before you say yes.
+
 **Marks.** Press <kbd>⌃</kbd><kbd>⌥</kbd><kbd>⌘</kbd><kbd>M</kbd> in any app during a recording to mark a moment as important, without typing anything. Later you go from mark to mark and listen from a few seconds before.
 
 **AI apps.** If you turn it on under Settings, AI apps on your Mac, such as Claude or Codex, can list, search and read your transcripts, also the call that is running: “What did I miss in the last 5 minutes?” They can change nothing, and transcripts you mark as private stay hidden. Earshot stays offline, but an AI app may send the text it reads to its company. [How to connect one](mac/README.md#ai-apps).

@@ -159,7 +159,7 @@ struct BarMenu: View {
   var body: some View {
     if let n = app.notice { Button(n.text.count > 90 ? n.text.prefix(88) + "…" : n.text) { window() }
       ForEach(Array(n.actions.enumerated()), id: \.offset) { _, action in Button(action.0, action: action.1) }
-      Button("Dismiss Message") { app.closeNotice() }
+      if n.call == nil { Button("Dismiss Message") { app.closeNotice() } }
       Divider()
     }
     if bar.dictating { Text("Dictating"); Button("Finish Dictation") { app.dictation.finish() }; Button("Cancel Dictation") { app.dictation.cancel() }; Divider() }
@@ -179,6 +179,7 @@ struct BarMenu: View {
         if !(app.callApp != nil && app.startMuted), !app.prefs.bool(forKey: app.callApp == nil ? "primedMic" : "primedCall") { window() }  // the explanation is shown there
         app.press()
       } }
+      if app.ready { ForEach(app.calls.filter { $0.bundleID != app.notice?.call?.bundleID }) { a in Button("Record \(a.name) Call") { app.recordCall(a) } } }
     }
     Divider()
     Button("Show Window") { window() }
@@ -244,12 +245,14 @@ struct BarMenu: View {
     setbuf(stdout, nil)
     var bad = 0
     func expect(_ ok: Bool, _ what: String) { print(ok ? "ok  " : "FAIL", what); if !ok { bad += 1 } }
+    app.prefs.set(true, forKey: "offerHint")  // its own check asks for it
     await checkUpdates(expect)
     await checkRecording(expect)
     await checkStops(expect)
     await checkPause(expect)
     await checkMCP(expect)
     await checkMarks(expect)
+    await checkCalls(expect)
     final class Field: Spot, @unchecked Sendable {
       private let lock = NSLock()
       private var contents: String, available = true

@@ -474,6 +474,8 @@ public final class LiveCore: SpeechCore, @unchecked Sendable {
         do { try fm.removeItem(at: url) } catch let error as CocoaError where error.code == .fileNoSuchFile {}
     }
     public func audioApps() async -> [AudioApp] { ProcessList().apps }
+    public func watchCalls(_ event: @escaping @MainActor @Sendable (CallWatch.Event) -> Void) -> AnyObject { CallWatch(event) }
+    public func inCall(_ bundleID: String) -> Bool { CallWatch.active(bundleID) }
     public func record(_ source: Source, lang: String, onEvent: @escaping @Sendable (CoreEvent) -> Void) async throws -> any Recording {
         guard !store.installed.isEmpty else { throw CoreError.noPack }
         let muted: Bool

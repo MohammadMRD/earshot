@@ -32,6 +32,18 @@ another fifteen quiet minutes. Silence alone never stops a recording.
 If the spoken language changes, you can switch just that side of the call, downloading the pack first if needed. This leaves your
 language setting for future recordings alone.
 
+## Offer to record
+
+Off until you turn on “Offer to record calls” under Settings, General. Then, when a call app or a browser uses the microphone and
+plays sound for five seconds, a card asks whether to record it. Record starts the normal recording with that app as the source, in
+the language shown on the card. Nothing starts by itself. The card leaves after 30 seconds, or when the call ends. While the call
+goes on, the menu bar has “Record Zoom Call”. “Never for This App” can be taken back in Settings.
+
+Earshot asks for Teams, Zoom, Slack, FaceTime, WhatsApp, Telegram, Discord, Webex, Signal, Mattermost and the common browsers. In a
+browser it can be wrong: music in one tab and voice typing in another look like a call. The preview before you join may already
+bring the question. If an app joins with the microphone closed, the question comes when you first unmute. FaceTime plays through a
+part of macOS, so all sound on the Mac is recorded then, and the card says so.
+
 ## Marks
 
 Press Mark beside the record key, “Mark This Moment” in the menu bar, or Control-Option-Command-M in any app to mark a moment as
@@ -126,6 +138,8 @@ is rebuilt, and asks again, only when `Devices.swift` or `TapTest.swift` changed
   returned files to complete the text.
 - Models stay loaded for ten minutes after their last use, so the next recording has text sooner.
 
+- `CallWatch.swift` asks Core Audio which listed apps have the microphone and sound running. It opens no device. macOS does not
+  announce every change, so it looks every three seconds while a listed app uses sound, and otherwise only when something changes.
 - `MCP.swift` serves AI apps. `Earshot --mcp`, started by the AI app, speaks the Model Context Protocol over standard input and
   output, for the versions 2024-11-05 to 2026-07-28. It reads the saved transcripts and never becomes an app. The switch is read
   for each request. A file named `status`, locked by the running app, tells it which recording is going on and which deleted

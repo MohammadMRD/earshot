@@ -536,7 +536,7 @@ extension Director {
           if let rep = v.bitmapImageRepForCachingDisplay(in: v.bounds) { v.cacheDisplay(in: v.bounds, to: rep); save(rep, "\(name)-\(theme)") }
         }
         for (i, n) in [hint, Notice(text: AppModel.explain(CoreError.systemAudioDenied), actions: [("Open System Settings", {})]), Notice(text: "Still recording. Nobody has spoken for 5 minutes.", actions: [("Stop Recording", {}), ("Keep Recording", {})])].enumerated() {
-          let v = NSHostingView(rootView: AttentionCard(notice: n, close: {}))
+          let v = NSHostingView(rootView: AttentionCard(notice: n, app: app, close: {}))
           v.setFrameSize(v.fittingSize); shot(v, "card-\(i)")
         }
         for fa in [false, true] {

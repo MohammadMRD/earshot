@@ -465,9 +465,37 @@ struct General: View {
         Toggle("Check for updates once a day", isOn: $updates.daily).labelsHidden().toggleStyle(Lever())
       }
       ShortcutRow(dictation: app.dictation, kind: .mark, title: "Mark a moment", text: "Press it in any app while Earshot records, to find the moment again later.")
+      Offers()
       AIApps()
     }
     .padding(.horizontal, 22).padding(.top, 14).padding(.bottom, 24)
+  }
+}
+
+/// The switch for asking when a call begins, and the apps it no longer asks about.
+struct Offers: View {
+  @EnvironmentObject var app: AppModel
+  var body: some View {
+    let title = "Offer to record calls"
+    VStack(alignment: .leading, spacing: 10) {
+      HStack(spacing: 12) {
+        VStack(alignment: .leading, spacing: 2) {
+          Text(title).font(.ui(15.5, 600)).accessibilityHidden(true)
+          Text("When a call app or browser uses the microphone and plays sound, Earshot asks. It never starts by itself and does not listen before you say yes.").font(.ui(14)).lineSpacing(3).foregroundStyle(Theme.muted.color).fixedSize(horizontal: false, vertical: true)
+        }
+        Spacer(minLength: 0)
+        Toggle(title, isOn: $app.offers).labelsHidden().toggleStyle(Lever())
+      }
+      if app.offers {
+        ForEach(app.never.sorted { $0.value < $1.value }, id: \.key) { id, name in
+          HStack(spacing: 8) {
+            Text("Never for \(name)").font(.ui(14.5, 600)).lineLimit(1); Spacer(minLength: 0)
+            Button("Ask again") { app.askAgain(id) }.buttonStyle(Pill(kind: .soft)).accessibilityLabel("Ask again for \(name)")
+          }
+        }
+      }
+    }
+    .animation(Theme.row, value: app.never).animation(Theme.row, value: app.offers)
   }
 }
 

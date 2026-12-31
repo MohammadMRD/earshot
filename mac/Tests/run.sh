@@ -21,12 +21,12 @@ one() {
   printf '%s\n   (%s, %d s)\n' "$out" "$1" $((SECONDS - t)); return $code
 }
 export -f one
-tests=("$@"); [[ $# -gt 0 ]] || tests=(turns gaps full downloads drift files call callMute paused boundedStop refused hanging unfinished unequal leaks crashed renewals long late muted failing idle missing ring owners patience removed race write chosen languages)
+tests=("$@"); [[ $# -gt 0 ]] || tests=(turns gaps full downloads drift files call callMute paused boundedStop refused hanging unfinished unequal leaks crashed renewals long late muted failing idle missing ring owners calls patience removed race write chosen languages)
 status=0
 printf '%s\n' "${tests[@]}" | xargs -P 4 -I{} bash -c 'one {}' || status=1
 if [[ $# -eq 0 ]]; then
   # On their own, because they measure time.
-  for t in noticed dictation bench; do one $t || status=1; done
+  for t in noticed callsHeard dictation bench; do one $t || status=1; done
   clip="${EARSHOT_CLIP:-$PWD/Tests/fixtures/persian-english.wav}"
   if Tests/tap.sh Sources/Core "$work" "$clip"; then "$bin" tapped "$work/base" "$work/tap.caf" || status=1; else status=1; fi
 fi
