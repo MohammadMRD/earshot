@@ -1,8 +1,13 @@
-<p align="center"><img src="docs/images/hero.png" alt="Earshot: speech to text that stays with you. A Mac window with a call transcript and a phone recording live."></p>
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/images/hero-dark.png">
+    <img src="docs/images/hero-light.png" width="900" alt="Speech to text that stays with you. Earshot records a call on a Mac, with a browser and a phone recording beside it.">
+  </picture>
+</p>
 
 <p align="center">
-  <a href="https://mohammadmrd.github.io/earshot/"><b>Open demo</b></a> ·
   <a href="https://github.com/MohammadMRD/earshot/releases"><b>Download for Mac and Android</b></a> ·
+  <a href="https://mohammadmrd.github.io/earshot/"><b>Open the web app</b></a> ·
   <a href="docs/languages.md">Languages</a> ·
   <a href="docs/architecture.md">How it works</a>
 </p>
@@ -16,35 +21,18 @@ Earshot turns speech into text on your own device. Download a language once, 30 
 
 It is built on [TinyASR](https://huggingface.co/TelegramMessenger/TinyASR), Telegram's open speech recognition models for 75 languages.
 
-| | Web | Mac | Android |
+All three apps write live speech and audio or video files, can pause and resume, and list your transcripts by day, to search and rename. They follow the system's light or dark look, or the one you choose.
+
+| | Mac | Android | Web |
 | --- | --- | --- | --- |
-| Live dictation and audio or video files | ✓ | ✓ | ✓ |
-| Dictation into other apps | | ✓ | ✓ |
-| Calls, with you and the others apart | | ✓ | |
-| Keeps recording in the background | | ✓ | ✓ |
-| Runs on | Browsers with WebAssembly SIMD, tested in Chrome | Apple silicon, macOS 15 or later | Android 8 or later |
+| Calls, both sides apart | Yes | No | No |
+| Dictation in other apps | Yes | Yes | No |
+| Records when hidden | Yes | Yes | No |
+| Keeps the audio | Until deleted | Until deleted | Until you close the page |
+| Needs | Apple silicon, macOS 15 or later | Android 8 or later | Current browser, tested in Chrome |
+| Get it | [DMG](https://github.com/MohammadMRD/earshot/releases) | [APK](https://github.com/MohammadMRD/earshot/releases) | [Open](https://mohammadmrd.github.io/earshot/) |
 
-## Web
-
-**[Open demo →](https://mohammadmrd.github.io/earshot/)**
-
-Open it, download a language, and install it from the browser menu if you like. After that it starts and works offline.
-
-<p align="center">
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="docs/images/web-recording-dark.png">
-    <img src="docs/images/web-recording-light.png" width="720" alt="The web app shows live text above the waveform and stop button.">
-  </picture>
-</p>
-<p align="center">
-  <img src="docs/images/phone-recording-dark.png" width="220" alt="Live recording on a phone">
-  <img src="docs/images/phone-persian-light.png" width="220" alt="A Persian transcript with an English word in it, set right to left">
-  <img src="docs/images/phone-languages-dark.png" width="220" alt="The list of languages with native names and sizes">
-</p>
-
-Transcripts are listed by day and can be searched and renamed. Tap a word to hear it; copy, share or save the text or the recording.
-
-A recording stops after 30 minutes or when the page is hidden, and its audio is gone when you close the page unless you saved it. On iPhone and iPad, add Earshot to the Home Screen before downloading a language, or the browser may clear its storage.
+**Pause** lets go of the microphone and, on the Mac, of the call's sound. Nothing is heard until you resume, and it stays one transcript and one recording. The line “Paused at 0:11” is only on screen, not in text you copy or save. If the microphone is missing when you resume, Earshot stays paused and says why. A finished recording cannot be resumed; Record starts a new one.
 
 ## Mac
 
@@ -52,16 +40,30 @@ Earshot records your microphone as **Me** and the sound of the app you choose (T
 
 <p align="center">
   <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="docs/images/mac-call-dark.png">
-    <img src="docs/images/mac-call-light.png" width="720" alt="The Mac app recording a call: turns labelled Me and Others, and a string that carries both voices.">
+    <source media="(prefers-color-scheme: dark)" srcset="docs/images/mac-paused-dark.webp">
+    <img src="docs/images/mac-paused-light.webp" width="720" alt="A paused call on the Mac: turns labelled Me and Others, the line Paused at 0:11, and the keys Resume and Finish.">
   </picture>
 </p>
 
-While it records, the menu bar item and the Dock icon move with the sound. Earshot tells you, on top of other apps, if somebody speaks another language, a side gives no sound or nobody has spoken for five minutes. <kbd>⌘</kbd><kbd>⇧</kbd><kbd>M</kbd> mutes your microphone for Earshot only; the people in the call still hear you.
+The menu bar shows what Earshot is doing. While it records, the ear there and the Dock icon move with the sound.
+
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/images/mac-menu-bar-dark.webp">
+    <img src="docs/images/mac-menu-bar-light.webp" width="560" alt="The menu bar icon in six states: a plain ear when idle, a white ear on red while recording, crossed out when your microphone is off, on grey with two bars while paused, a microphone while dictating, and an exclamation mark on amber when Earshot needs you.">
+  </picture>
+</p>
+
+Earshot tells you, on top of other apps, if somebody speaks another language, a side gives no sound or nobody has spoken for five minutes. <kbd>⌘</kbd><kbd>⇧</kbd><kbd>M</kbd> mutes your microphone for Earshot only; the people in the call still hear you.
 
 **Dictation.** Turn it on under Settings. Hold <kbd>⌃</kbd><kbd>⌥</kbd><kbd>Space</kbd> and speak, or press <kbd>⌃</kbd><kbd>⌥</kbd><kbd>D</kbd> to start and again to finish. Words appear at the cursor while you speak and are corrected there; in apps that do not allow this, they arrive when you finish. Cancel takes them back. If Earshot is not sure where the text belongs, it copies it instead. It never presses Return.
 
-<p align="center"><img src="docs/images/mac-dictation.png" width="420" alt="The floating dictation panel with live words, the time, Cancel and Finish"></p>
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/images/mac-dictation-dark.webp">
+    <img src="docs/images/mac-dictation-light.webp" width="420" alt="The floating dictation panel with live words, the time, Cancel and Finish.">
+  </picture>
+</p>
 
 ### Install
 
@@ -82,12 +84,21 @@ open build/Earshot.app
 
 ## Android
 
-Earshot records with the screen off, reads audio and video files that you open or share with it, and keeps your transcripts by day, to search, play and export.
+Earshot records with the screen off, and you can pause, resume or stop from the notification. It also reads audio and video files that you open or share with it.
 
 <p align="center">
-  <img src="docs/images/android-recording-light.png" width="220" alt="The Android app while recording, with words that are not final yet in grey">
-  <img src="docs/images/android-keyboard-light.png" width="220" alt="The voice keyboard writing live words into the text field of another app">
-  <img src="docs/images/android-persian-dark.png" width="220" alt="A finished Persian transcript in the dark theme, set right to left">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/images/android-recording-dark.webp">
+    <img src="docs/images/android-recording-light.webp" width="30%" alt="The Android app while recording, with the Stop and Pause keys and words that are not final yet in grey">
+  </picture>
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/images/android-transcripts-dark.webp">
+    <img src="docs/images/android-transcripts-light.webp" width="30%" alt="Transcripts on Android, listed by day under a search field">
+  </picture>
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/images/android-keyboard-dark.webp">
+    <img src="docs/images/android-keyboard-light.webp" width="30%" alt="The voice keyboard writing live words into the text field of another app">
+  </picture>
 </p>
 
 **Dictation** into other apps works in two ways, both off until you turn them on under Settings → Dictation:
@@ -103,6 +114,35 @@ Download the APK from [releases](https://github.com/MohammadMRD/earshot/releases
 
 To build it yourself you need Java 17, Node.js, Rust and an accepted Android SDK licence. `android/setup.sh` fetches the other tools and builds the app.
 
+## Web
+
+**[Open the web app](https://mohammadmrd.github.io/earshot/)**, download a language, and install it from the browser menu if you like. After that it starts and works offline.
+
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/images/web-recording-dark.webp">
+    <img src="docs/images/web-recording-light.webp" width="720" alt="The web app recording again after a pause: live text, a line where the pause was, and the Stop and Pause keys.">
+  </picture>
+</p>
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/images/web-phone-list-dark.webp">
+    <img src="docs/images/web-phone-list-light.webp" width="30%" alt="Transcripts on a phone, listed by day under a search field">
+  </picture>
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/images/web-phone-persian-dark.webp">
+    <img src="docs/images/web-phone-persian-light.webp" width="30%" alt="A Persian transcript with an English word in it, set right to left">
+  </picture>
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/images/web-phone-languages-dark.webp">
+    <img src="docs/images/web-phone-languages-light.webp" width="30%" alt="The list of languages with native names and sizes">
+  </picture>
+</p>
+
+Tap a word to hear it; copy, share or save the text or the recording.
+
+A recording stops after 30 minutes, or when the page is hidden unless it is paused. Its audio is gone when you close the page, so save what you need. On iPhone and iPad, add Earshot to the Home Screen before downloading a language, or the browser may clear its storage.
+
 ## What to expect
 
 The apps are young and the Android one has been tested mostly on an Android 15 emulator, so please [report](https://github.com/MohammadMRD/earshot/issues) what goes wrong. The models are very small: quick, but they make mistakes and sometimes skip a phrase, so check important text against the audio. One recording has one main language. Many models, Persian among them, also understand English said in between.
@@ -113,11 +153,13 @@ The apps are young and the Android one has been tested mostly on an Android 15 e
 ## Build and contribute
 
 ```
-web/      React, Tailwind, shadcn/ui, WebAssembly in workers
-mac/      SwiftUI, Core Audio, the same engine compiled natively
+mac/      SwiftUI, Core Audio, the engine compiled natively
 android/  Kotlin, Jetpack Compose, the same engine through JNI
+web/      React, Tailwind, shadcn/ui, the engine as WebAssembly in workers
 docs/     how it works, privacy, languages
 ```
+
+The Mac and Android builds are described above. For the web:
 
 ```sh
 cd web
@@ -130,6 +172,6 @@ See [CONTRIBUTING.md](CONTRIBUTING.md), [how it works](docs/architecture.md) and
 
 ## Credits and license
 
-Earshot is free software under the [GPL-3.0](LICENSE). The speech engine and models are [tinyasr](https://github.com/dkaraush/tinyasr) by dkaraush, published with [Telegram](https://huggingface.co/TelegramMessenger/TinyASR), under the GPL-3.0 with an [additional permission](web/public/vendor/LICENSE-EXCEPTION.md). Other parts and their licenses are listed in [web/README.md](web/README.md#third-party-parts-of-the-interface) and [mac/README.md](mac/README.md#licences).
+Earshot is free software under the [GPL-3.0](LICENSE). The speech engine and models are [tinyasr](https://github.com/dkaraush/tinyasr) by dkaraush, published with [Telegram](https://huggingface.co/TelegramMessenger/TinyASR), under the GPL-3.0 with an [additional permission](web/public/vendor/LICENSE-EXCEPTION.md). Other parts and their licenses are listed in [mac/README.md](mac/README.md#licences) and [web/README.md](web/README.md#third-party-parts-of-the-interface).
 
 Earshot is an independent project, not affiliated with Telegram, Microsoft or Mattermost.

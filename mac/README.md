@@ -8,6 +8,9 @@ The menu bar shows Earshot's ear, on red while it records; the key inside it gro
 Pause, beside the record key, in the menus or with Command-Shift-P, closes the microphone and the call's sound until you resume:
 nothing is heard, the time stands still, and the transcript goes on afterwards with a line where the pause was.
 The line is not in copied or exported text. Finish ends the recording; a finished one cannot be resumed.
+The key says Pausing until the last words are written and saved, and Resuming until the microphone and the call are open again.
+If one of them cannot be opened, the recording stays paused and Earshot says why. If the microphone is
+missing in a call, mute it and resume to record only the call.
 In the Dock, the orange key inside the ear grows as the sound gets louder. With Reduce Motion on, the Dock keeps a still red dot.
 
 Choose a call app and use the microphone button beside it to decide whether Earshot records your side. Earshot remembers this
@@ -81,8 +84,9 @@ is rebuilt, and asks again, only when `Devices.swift` or `TapTest.swift` changed
 - `Engine.swift` reads behind the writer. A slow engine delays text and never loses audio. Every 15 minutes a new engine session
   takes over in a pause, and hears again everything after the last finished word.
 - If a side delivers nothing for four seconds after the start, the recording begins with the other one and a warning.
-- `pause()` closes the devices and returns the files once the words said so far are written. `resume()` moves each track's time
-  origin on by the length of the pause, so the files, word times and the app's clock count recorded time only.
+- `hold()` cuts the recording at the press. `pause()` closes the devices and returns the files once the words said so far are
+  written. `resume()` opens the devices for the cut it was pressed for, or records nothing if they fail; it moves each track's
+  time origin on by the length of the pause, so the files, word times and the app's clock count recorded time only.
 - `stop()` waits up to 30 seconds for the text to catch up. If that is not enough, the last `.behind` stays above 0; transcribe the
   returned files to complete the text.
 - Models stay loaded for ten minutes after their last use, so the next recording has text sooner.

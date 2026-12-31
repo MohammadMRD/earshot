@@ -4,10 +4,6 @@
 - **The only downloads** are the app itself and the language packs you choose, which come from [huggingface.co](https://huggingface.co/TelegramMessenger/TinyASR). Like any web server, the hosts of these files see your IP address. Every pack is checked against a SHA-256 hash stored in the app.
 - **Updates.** Once a day, the Mac and Android apps ask GitHub for the list of Earshot versions. The request holds nothing about you or your recordings, but like any web server, GitHub sees your IP address. You can turn this off in Settings. Nothing is downloaded or installed until you choose it.
 
-## Web
-
-Transcripts are kept in this browser's storage. Recordings are kept in memory until you save them or leave the page. A content security policy lets the page connect only to its own site and Hugging Face. Clearing the site's data removes everything.
-
 ## Mac
 
 Everything lies in `~/Library/Application Support/Earshot`: language packs, transcripts, and the audio of recordings, which is kept until you delete the transcript. Deleted items go to the Trash.
@@ -29,8 +25,12 @@ Language packs, transcripts and recordings lie in the app's private storage. Del
 | Permission | What for |
 | --- | --- |
 | Microphone | Recording and dictation |
-| Notifications | To show that a recording is running, with a Stop button |
+| Notifications | To show that a recording is running, with buttons to pause and stop it |
 | Voice keyboard, if you enable it | To write your words into the field you are in. It reads the text around the cursor to place and correct them |
 | Accessibility, if you enable the floating button | To find the active text field and write into it. It reads that field, and on Android 8 to 12 sets its whole text again |
 
 Dictated text is not kept in the history, and its audio is deleted after use. Password fields are skipped. If the field changes, does not tell what is selected, or the screen locks, your words are copied to the clipboard instead. If Cancel cannot put replaced text back, that text is copied.
+
+## Web
+
+Transcripts are kept in this browser's storage. Recordings are kept in memory until you save them or leave the page. A content security policy lets the page connect only to its own site and Hugging Face. Clearing the site's data removes everything.
