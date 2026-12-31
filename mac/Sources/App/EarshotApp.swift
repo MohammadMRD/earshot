@@ -516,10 +516,12 @@ struct BarMenu: View {
     await wait(1.2); expect(!d.busy, "and ends the dictation without waiting for that start")
     FakeCore.hang = false; await wait(1.5); expect(typed.isEmpty && stops == 1 && left() == 0, "nothing of it arrives later")
     d.close(); stops = 0; FakeCore.plan = [(2, nil)]; d.press(); await wait(0.7); d.release(); await wait(0.4)
-    expect(!d.busy, "letting go during the question of macOS ends the dictation")
+    expect(!d.busy && !app.bar.dictating, "letting go during the question of macOS ends the dictation, in the menu bar too")
     await wait(2.2); expect(stops == 0 && FakeCore.running == 0 && typed.isEmpty && left() == 0, "and the microphone is not opened afterwards")
     d.close(); FakeCore.plan = [(2, nil)]; d.press(); await wait(0.1); d.release(); await wait(2.6)
     expect(stops == 0 && FakeCore.running == 0 && typed.isEmpty && d.phase == .hidden, "nor after a short press during that question")
+    d.close(); stops = 0; d.press(); d.release(); await wait(1.4)
+    expect(stops == 0 && FakeCore.running == 0, "a key let go before the dictation has begun opens no microphone")
     // one text is still being placed, the next dictation is cancelled, a third one speaks: the first text comes first
     var placing = 0, together = false, order = [Int]()
     d.insert = { t, _, _ in let n = order.count; order.append(n); placing += 1; if placing > 1 { together = true }; await wait(n == 0 ? 3 : 0.1); placing -= 1; typed.append(t); return .inserted }

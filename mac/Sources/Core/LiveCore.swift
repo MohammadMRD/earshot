@@ -57,13 +57,16 @@ private final class Meters: @unchecked Sendable {
 }
 
 /// Keep the engine and hardware callbacks separate from the final stop result.
-/// A stuck reader may outlive the recording, including the view that started it.
+/// A stuck reader may outlive the recording, including the view that started it. And whoever listens usually keeps the
+/// recording: this is the only place that keeps the listener, so that the end lets both go.
 private final class RecordingEvents: @unchecked Sendable {
     private let lock = NSLock()
     private var target: Emit?
     init(_ emit: @escaping Emit) { target = emit }
-    func send(_ event: CoreEvent) { lock.withLock { target }?(event) }
-    func end() { lock.withLock { target = nil } }
+    var listener: Emit? { lock.withLock { target } }
+    func send(_ event: CoreEvent) { listener?(event) }
+    /// Returns the listener for the last words of whoever ends it.
+    @discardableResult func end() -> Emit? { lock.withLock { defer { target = nil }; return target } }
 }
 
 private final class Readers: @unchecked Sendable {
@@ -81,7 +84,7 @@ private final class Readers: @unchecked Sendable {
 final class DiskRecording: Recording, @unchecked Sendable {
     var id: UUID { journal.id }
     let journal: Journal
-    private let origin: Double, clock: @Sendable () -> Double, lock = NSLock(), meters: Meters, emit: Emit, patience: Double
+    private let origin: Double, clock: @Sendable () -> Double, lock = NSLock(), meters: Meters, patience: Double
     private let events: RecordingEvents, progress = Readers(), drainTime: Double, begun = DispatchGroup()
     private let devices = DispatchQueue(label: "Earshot.microphone", qos: .userInitiated)
     private var muted: Bool, revision = 0
@@ -97,7 +100,7 @@ final class DiskRecording: Recording, @unchecked Sendable {
          end: @escaping @Sendable (LiveDecoder) throws -> Void = { try $0.finish() },
          clock: @escaping @Sendable () -> Double = { captureTime() }, emit: @escaping Emit, sound: ((Journal, @escaping Emit) -> any SoundSource)? = nil) throws {
         try LanguageChoice.check(pool.store, lang)
-        self.clock = clock; self.emit = emit; self.patience = patience; origin = clock()
+        self.clock = clock; self.patience = patience; origin = clock()
         self.drainTime = drainTime
         events = RecordingEvents(emit)
         let emit: Emit = { [events] in events.send($0) }
@@ -126,6 +129,7 @@ final class DiskRecording: Recording, @unchecked Sendable {
                 if !ended { for side in left { emit(.leftOpen(side)) } }  // otherwise stop() says it
                 for track in journal.tracks.values { track.close(at: 0) }
                 try? fm.removeItem(at: journal.dir)
+                events.end()  // whoever got this recording with .opened may keep it: without this, each would keep the other and the files stay open
                 begun.leave()
                 throw error
             }
@@ -192,8 +196,9 @@ final class DiskRecording: Recording, @unchecked Sendable {
             answer.signal()
         }
         var limit = DispatchTime.now() + seconds
+        let asked = DispatchTime.now() + 300  // a question nobody answers, or a state macOS never tells, does not hold the start for ever
         while answer.wait(timeout: .now() + 0.01) == .timedOut {
-            if source.asking { limit = .now() + seconds; usleep(50000) }
+            if source.asking, .now() < asked { limit = .now() + seconds; usleep(50000) }
             if Task.isCancelled || ended { return }
             if .now() > limit {
                 if meters.begun { return }
@@ -203,7 +208,7 @@ final class DiskRecording: Recording, @unchecked Sendable {
         if let failure { throw failure }
     }
     /// Closes each device on its own, so that one that hangs cannot keep the other open. Returns those that are not closed by then.
-    private func close(by limit: DispatchTime) -> [Speaker] { Self.close(source, journal.tracks.keys.sorted { $0 == .me && $1 != .me }, by: limit, late: emit) }
+    private func close(by limit: DispatchTime) -> [Speaker] { Self.close(source, journal.tracks.keys.sorted { $0 == .me && $1 != .me }, by: limit, late: events.listener) }
     private static func close(_ source: (any SoundSource)?, _ sides: [Speaker], by limit: DispatchTime, late: Emit? = nil) -> [Speaker] {
         guard let source else { return [] }
         let all = DispatchGroup(), lock = NSLock()
@@ -285,7 +290,7 @@ final class DiskRecording: Recording, @unchecked Sendable {
         let tracks = Array(journal.tracks.values)
         // Reserve the last fifth for the files, even if a driver never returns.
         let drain = deadline - drainTime / 5
-        for side in close(by: drain) { emit(.leftOpen(side)) }
+        for side in close(by: drain) { events.send(.leftOpen(side)) }
         _ = begun.wait(timeout: deadline)
         let readers = lock.withLock { self.readers }
         let writes = DispatchGroup()
@@ -309,11 +314,11 @@ final class DiskRecording: Recording, @unchecked Sendable {
             for reader in readers { reader.cancel() }
             _ = progress.group.wait(timeout: limit + 0.5)
         }
-        events.end()
+        let emit = events.end()
         if !progress.complete(journal.tracks.keys) {
             let reached = progress.minimum
-            emit(.behind(max(0.001, Double(end - reached) / 16000)))
-            emit(.warning("The text is incomplete. The audio is saved and can be transcribed again.", urgent: true))
+            emit?(.behind(max(0.001, Double(end - reached) / 16000)))
+            emit?(.warning("The text is incomplete. The audio is saved and can be transcribed again.", urgent: true))
         }
         let cleanup = DispatchGroup()
         DispatchQueue.global().async(group: cleanup) { [journal] in journal.release() }

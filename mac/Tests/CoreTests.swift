@@ -835,6 +835,43 @@ func unfinishedText(_ core: LiveCore) async throws {
     print("PASS unfinished text: a side whose recognition cannot finish leaves the text marked incomplete")
 }
 /// Recovery meets a file whose length the folder does not tell: a link.
+/// Dictations and recordings, finished, cancelled and failed: when each has ended, nothing of it is left in memory or among the open files.
+func leaks(_ core: LiveCore) async throws {
+    /// What an app keeps for a recording. The recording sends its events there, so each holds the other.
+    final class Holder: @unchecked Sendable { var recording: (any Recording)? }
+    func files() -> Int { (try? fm.contentsOfDirectory(atPath: "/dev/fd").count) ?? -1 }
+    let alive = Box([@Sendable () -> Bool]())
+    func one(_ sides: [Speaker], _ how: Int) async throws {
+        let holder = Holder()
+        let start = Task.detached {
+            try DiskRecording(pool: core.pool, sides: sides, lang: "en", patience: 10, drainTime: 1, wait: how == 2 ? 0.2 : 2, emit: { if case .opened(let r) = $0 { holder.recording = r } }) { journal, _ in
+                Partly(journal, how == 2 ? [] : sides)
+            }
+        }
+        if how == 1 { start.cancel() }
+        guard let r = try? await start.value else { return }
+        alive.update { $0.append { [weak r] in r != nil } }
+        for t in r.journal.tracks.values { alive.update { $0.append { [weak t] in t != nil } } }
+        if how == 0 { usleep(150_000) }
+        _ = try await r.stop()
+    }
+    try await one([.me], 0)  // the model is loaded and stays
+    usleep(1_500_000)
+    let before = files(), seen = alive.get.count
+    for i in 0..<50 { try await one([.me], i % 3) }
+    for i in 0..<10 { try await one(Speaker.allCases, i % 3) }
+    var left = 0, open = 0
+    for _ in 0..<100 {
+        left = alive.get.filter { $0() }.count; open = files()
+        if left == 0, open <= before { break }
+        usleep(100_000)
+    }
+    try require(alive.get.count - seen >= 40, "Too few recordings ran: \(alive.get.count - seen) objects")
+    try require(left == 0, "\(left) of \(alive.get.count) recordings and tracks are still in memory")
+    try require(open <= before, "\(open) files are open, \(before) before")
+    print("PASS leaks: 50 dictations and 10 calls, finished, cancelled and failed, leave no recording, no track and no open file (\(open) open, \(before) before)")
+}
+
 func unequal(_ core: LiveCore) async throws {
     func make(_ me: Int, _ others: Int) throws -> URL {
         let dir = core.store.recordings.appendingPathComponent(UUID().uuidString)
@@ -1130,6 +1167,7 @@ func benchmark(_ core: LiveCore) async throws {
             case "hanging": try await hanging(core)
             case "unfinished": try await unfinishedText(core)
             case "unequal": try await unequal(core)
+            case "leaks": try await leaks(core)
             case "callMute": try await callMute(core)
             case "call": try await simulated(core)
             case "dictation": try await dictation(core)

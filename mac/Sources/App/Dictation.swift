@@ -172,7 +172,7 @@ import EarshotCore
   /// that has not come that far is cancelled, and one that opens later all the same is closed as it opens.
   private func letGo(_ h: Hold) {
     h.released.open(); h.moved.open()
-    if h.recording != nil { close(h) } else { h.starting?.cancel() }
+    if h.recording != nil { close(h) } else { h.starting?.cancel(); open.remove(ObjectIdentifier(h)) }  // nothing listens: the menu bar says so at once
   }
   @discardableResult private func close(_ h: Hold) -> Task<Result<RecordingFiles, Error>, Never>? {
     if h.stop == nil, let r = h.recording {
@@ -180,7 +180,7 @@ import EarshotCore
         let result: Result<RecordingFiles, Error>
         do { result = .success(try await stopping(r)) } catch { result = .failure(error) }
         await withCheckedContinuation { c in DispatchQueue.main.async { c.resume() } }  // events sent before stop() returned
-        h.closed = true
+        h.closed = true; h.recording = nil  // or the last dictation would keep its files open until the next one
         return result
       }
     }
@@ -188,7 +188,7 @@ import EarshotCore
   }
   /// The core has a recording, told by its first event or by the start returning, whichever comes first.
   private func opened(_ h: Hold, _ r: any Recording) {
-    guard h.recording == nil else { return }
+    guard h.recording == nil, !h.closed else { return }
     h.recording = r; ids.append(r.id.uuidString)
     guard h.released.isOpen else { return }
     h.late = true
@@ -248,11 +248,16 @@ import EarshotCore
 
   private func run(_ h: Hold) async {
     let me = ObjectIdentifier(h), writer = LiveWriter()
+    guard !h.released.isOpen else {  // let go before this began: the microphone is not even asked for
+      await h.previous?.settled.wait(); h.previous = nil
+      return done(h, nil, bad: false)
+    }
     open.insert(me)
     Task { [spot] in await writer.bind(h.target, find: spot, free: h.kind == .free) }  // now, while the keyboard is where the key was pressed
     if app.mode != .starting, let now = folders() { app.prefs.set(now, forKey: "dictationStarting") }  // see start()
     h.starting = Task {
-      do { opened(h, try await app.core.record(.microphone, lang: lang) { e in DispatchQueue.main.async { MainActor.assumeIsolated { self.on(e, h) } } }) }
+      // weakly: the core keeps this for as long as the recording lives, and the hold keeps the recording
+      do { opened(h, try await app.core.record(.microphone, lang: lang) { [weak h] e in DispatchQueue.main.async { MainActor.assumeIsolated { if let h { self.on(e, h) } } } }) }
       catch { h.startError = error }
       app.prefs.removeObject(forKey: "dictationStarting")
       h.opening = false
@@ -262,7 +267,7 @@ import EarshotCore
     await h.moved.wait()
     // A start that failed, or one the key was let go of before it had a recording (see `opened` for a late one).
     guard let r = h.recording, !h.late, h.released.isOpen || h.startError == nil else {
-      if h.recording != nil, !h.late { h.late = true; Task { _ = await close(h)?.value; open.remove(me); if let r = h.recording { erase(r.id.uuidString) } } }
+      if let r = h.recording, !h.late { h.late = true; Task { _ = await close(h)?.value; open.remove(me); erase(r.id.uuidString) } }
       await h.previous?.settled.wait(); h.previous = nil
       let quiet = h.cancelled || h.released.isOpen && (h.opening || h.late || h.startError is CancellationError || h.startError as? CoreError == .aborted)
       return done(h, quiet ? nil : h.startError.map(AppModel.explain), bad: true)
