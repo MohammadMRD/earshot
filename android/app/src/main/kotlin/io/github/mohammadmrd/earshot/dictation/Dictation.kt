@@ -131,6 +131,8 @@ internal class Dictation(private val context: Context) {
         ContextCompat.registerReceiver(context.applicationContext, off, IntentFilter(Intent.ACTION_SCREEN_OFF), ContextCompat.RECEIVER_NOT_EXPORTED)
         task = CoroutineScope(Dispatchers.Main.immediate).launch {
             var recording: Recording? = null
+            /** Always before anything else: an app may take long to answer about its text. */
+            fun close() { recording?.cancel(); recording = null }
             val words = mutableListOf<Word>()
             var guess = emptyList<Word>()
             var missing = false
@@ -215,16 +217,18 @@ internal class Dictation(private val context: Context) {
                 }
                 if (needsPack && !copyOnly && context.unlocked()) context.settings()
             } catch (e: CancellationException) {
+                close()
                 withContext(NonCancellable) { takeBack(live)?.let(::tell) }
                 throw e
             } catch (e: Exception) {
+                close()
                 when ((e as? SpeechException)?.problem) {
                     Problem.MicDenied, Problem.NoPack -> if (!copyOnly) context.settings()
                     Problem.MicBusy -> tell("Microphone in use. Stop the other recording and try again.")
                     else -> tell("Could not start dictation. Check microphone access in Earshot.")
                 }
             } finally {
-                recording?.cancel()
+                close()
                 if (floating) DictationService.leave(this@Dictation)
                 context.applicationContext.unregisterReceiver(off)
                 preview = ""

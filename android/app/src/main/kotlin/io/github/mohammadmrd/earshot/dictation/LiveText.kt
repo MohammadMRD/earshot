@@ -42,7 +42,7 @@ internal class LiveText(private val spot: Spot, private val now: () -> Long, val
     private var seen: Around? = null
     private var since = 0L
 
-    /** Before the first word. False: the field cannot be read, so the text can only be inserted at the end. */
+    /** Before the first word. False: the field cannot be read yet, so nothing can be shown before the end. */
     fun begin(): Boolean { begun = spot.around(CHECK); return readable }
     val readable get() = begun != null
     val active get() = tried
@@ -67,7 +67,9 @@ internal class LiveText(private val spot: Spot, private val now: () -> Long, val
 
     /** False: the text could not be placed. */
     fun show(words: List<Word>, final: Boolean = false): Boolean {
-        if (!readable || slow && !final) return false
+        if (!final && (!readable || slow)) return false
+        // The first look failed, but the field answers now. What is selected in it may have been selected since.
+        if (!readable) begun = read(CHECK)?.takeIf { it.selected.isEmpty() } ?: return false
         var rest = rest(words)
         var text = format(rest)
         if (!final && (text.isEmpty() || sure && seen == null && written.trimEnd() == lead + text)) return true

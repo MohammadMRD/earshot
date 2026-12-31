@@ -55,6 +55,7 @@ class DictationTest {
         @Volatile var starts = 0
         @Volatile var stops = 0
         @Volatile var cancelled = 0
+        @Volatile var cancelledAt = 0L
         @Volatile var busy = false
         /** In the end there were no words. */
         @Volatile var nothing = false
@@ -82,7 +83,7 @@ class DictationTest {
                     queue.close()
                     return root
                 }
-                override fun cancel() { cancelled++; queue.close() }
+                override fun cancel() { cancelled++; cancelledAt = SystemClock.uptimeMillis(); queue.close() }
             }
         }
     }
@@ -90,18 +91,21 @@ class DictationTest {
     /** An app that answers questions about its text late, or not at all. */
     private class Odd(context: android.content.Context) : EditText(context) {
         @Volatile var wait = 0L
+        /** When it was last asked. */
+        @Volatile var askedAt = 0L
+        private fun think() { askedAt = SystemClock.uptimeMillis(); Thread.sleep(wait) }
         @Volatile var mute = false
         override fun onCreateInputConnection(info: android.view.inputmethod.EditorInfo) = super.onCreateInputConnection(info)?.let {
             object : android.view.inputmethod.InputConnectionWrapper(it, false) {
                 override fun getSurroundingText(before: Int, after: Int, flags: Int): android.view.inputmethod.SurroundingText? {
-                    Thread.sleep(wait)
+                    think()
                     return if (mute) null else super.getSurroundingText(before, after, flags)
                 }
                 override fun getTextBeforeCursor(n: Int, flags: Int) = if (mute) null else super.getTextBeforeCursor(n, flags)
                 override fun getSelectedText(flags: Int) = if (mute) null else super.getSelectedText(flags)
             }
         }
-        override fun onInitializeAccessibilityNodeInfo(info: AccessibilityNodeInfo) { Thread.sleep(wait); super.onInitializeAccessibilityNodeInfo(info) }
+        override fun onInitializeAccessibilityNodeInfo(info: AccessibilityNodeInfo) { think(); super.onInitializeAccessibilityNodeInfo(info) }
     }
     private fun shell(command: String) = ParcelFileDescriptor.AutoCloseInputStream(ui.executeShellCommand(command))
         .bufferedReader().use { it.readText().trim() }
@@ -327,8 +331,13 @@ class DictationTest {
                     start()
                     waitFor("words in the slow field") { slow.now() == "Hi Meet me by the lake!" }
                     slow.wait = 700
+                    script.cancelledAt = 0
                     press("Cancel dictation")
                     copied("there")
+                    // The microphone is closed before the app is asked about its text.
+                    val asked = slow.askedAt
+                    waitFor("no recording") { script.cancelledAt > 0 }
+                    assertTrue("${script.cancelledAt - asked} ms late", script.cancelledAt <= asked)
                     slow.wait = 0
                     return@use
                 }

@@ -113,6 +113,14 @@ class LiveTextTest {
         val short = Field(""); short.limit = 5; l = live(short)
         l.show(w("one")); l.show(w("one two three")); l.show(w("one two three"), true); assertFalse(l.settled())
     }
+    @Test fun firstLookMayFail() {
+        val f = Field("a !", 2); f.readable = false; val l = live(f)
+        assertFalse(l.show(w("one"))); f.readable = true
+        assertTrue(l.show(w("one two"), true)); assertTrue(l.settled()); assertEquals("a one two!", f.text)
+        // Nobody knows whether this was selected before or since.
+        val g = Field("one two", 4, 7); g.readable = false; val m = live(g); g.readable = true
+        assertFalse(m.show(w("three"), true)); assertFalse(m.readable); assertEquals("one two", g.text)
+    }
     @Test fun knowsItsOwnWord() {
         val f = Field("go "); val l = live(f)
         l.show(w("go")); assertEquals("go go", f.text)
