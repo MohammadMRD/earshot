@@ -27,6 +27,8 @@ test("real live recognition, replay, failures and language detection", { timeout
   for (const name of ["vendor", "workers", "engine.js", "packs.js"]) cpSync("public/" + name, root + "/" + name, {recursive:true});
   writeFileSync(root + "/index.html", "<!doctype html><title>engine</title>");
   writeFileSync(root + "/packs.js", readFileSync(root + "/packs.js","utf8").replace(BASE, "/models/"));
+  // lets a test see what the recognizer still holds
+  writeFileSync(root + "/workers/recognizer.js", readFileSync(root + "/workers/recognizer.js", "utf8") + '\naddEventListener("message", e => { if (e.data.type === "probe") postMessage({ type: "probe", session: !!S, words: said.length + now.length }); });\n');
   const server = createServer((req,res) => {
     try {
       if (req.url.startsWith("/models/")) return res.end(readFileSync(".cache/" + req.url.split("/").pop()));
@@ -138,6 +140,7 @@ test("real live recognition, replay, failures and language detection", { timeout
     window.open = () => mics.filter(m => m.getTracks().some(t => t.readyState === "live")).length;
     const post = window.realPost ??= Worker.prototype.postMessage; window.fed = [];
     Worker.prototype.postMessage = function (m, ...a) {
+      if (m.type === "start") window.recognizer = this;
       if (m.type === "audio") fed.push(m.x.slice());
       if (m.type === "predict" && window.undecided) return this.dispatchEvent(new MessageEvent("message", { data: { type: "probs", probs: null } }));
       return post.call(this, m, ...a);
@@ -221,6 +224,19 @@ test("real live recognition, replay, failures and language detection", { timeout
     }, manual);
     assert.deepEqual(r.out, ["mic-denied", "mic-missing", "hidden", 0, "aborted", "aborted", 1]);
     assert.ok(r.again > r.at); assert.equal(r.seconds, r.again); assert.ok(r.next > 0.2); assert.ok(!r.failed); assert.equal(r.errors, 0); assert.equal(r.left, 0);
+  });
+  await t.test("a resume whose microphone has already ended leaves no recognizer session, and Finish leaves no words", async () => {
+    const r = await page.evaluate(async opts => {
+      const probe = () => new Promise(done => { const on = e => { if (e.data.type === "probe") { recognizer.removeEventListener("message", on); done([e.data.session, e.data.words > 0]); } }; recognizer.addEventListener("message", on); recognizer.postMessage({ type: "probe" }); });
+      const get = navigator.mediaDevices.getUserMedia, out = [];
+      await run(opts); await say(); await session.pause(); out.push(await probe());
+      navigator.mediaDevices.getUserMedia = async o => { const s = await get(o); s.getTracks().forEach(t => t.stop()); return s; };
+      out.push(await session.resume().catch(e => e.code), await probe()); navigator.mediaDevices.getUserMedia = get;
+      await session.stop(); out.push(await probe());
+      await run(opts); await wait(300); await session.stop(); out.push(await probe());
+      return out;
+    }, manual);
+    assert.deepEqual(r, [[false, true], "mic-missing", [false, true], [false, false], [false, false]]);
   });
   await t.test("pause and stop at once, and a lost microphone while pausing", async () => {
     const r = await page.evaluate(async opts => {

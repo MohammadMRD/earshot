@@ -48,6 +48,8 @@ export const wordsOf = (s: Session) => s.batches.flat();
 export const hasWords = (s: Session) => s.batches.length > 0;
 export const isLive = (s: Session) => (x: State) => s.live || x.elsewhere.includes(s.id);
 export const openSession = (s: State) => s.sessions.find(x => x.id === s.open);
+/** Of one that is recorded, here or in another tab: its length is known only while it is paused. */
+export const isPaused = (s: Session) => s.seconds !== null && s.pauses?.at(-1) === s.seconds;
 /** What a transcript is called when it has no name of its own. */
 export const autoName = (s: Session) => s.file || "Recording";
 export const nameOf = (s: Session) => s.title || autoName(s);
@@ -454,6 +456,7 @@ async function resume() {
   }
   if (!mine()) return;
   patch(id, () => ({ seconds: null }));  // not known again until the next pause or the end
+  dirty.add(id); flush();  // so that other tabs know too
   set({ mode: "live" }); stayAwake();
 }
 async function stop() {

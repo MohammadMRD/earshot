@@ -461,10 +461,9 @@ function autoStep(rec) {
 }
 
 export async function startLive(options) {
-  const rec = await begin(options);
-  // A pause ends a part. `parts` has the index of the first chunk of each part.
-  Object.assign(rec, { live: true, chunks: [], parts: [0], length: 0, step: 0, next: 0 });
+  let rec;
   let stream, ctx, node, source, stopping, pausing, resuming, paused = false, watch, flushed, reason;
+  let opening = true, asking = false, gone = null;
   let peak = 0, heard = 0, quiet = 0, retrying = false, retried = false;
   const stop = () => stopping ||= finish();
   function end(message) {
@@ -472,12 +471,27 @@ export async function startLive(options) {
     stop();
   }
   const interrupted = () => end("Microphone interrupted. Recording stopped.");
-  const hidden = () => { if (document.hidden) end(HIDDEN); };
+  // While the microphone opens there is no part to end yet: it is let go at once, and open() rejects.
+  function cancel() {
+    gone ||= failure("hidden", HIDDEN);
+    stream?.getTracks().forEach(t => t.stop());
+  }
+  const hidden = () => {
+    if (!document.hidden) return;
+    if (!opening) end(HIDDEN);
+    else if (!asking) cancel();
+  };
+  const left = () => opening ? cancel() : interrupted();
+
+  function look() {
+    document.addEventListener("visibilitychange", hidden);
+    window.addEventListener("pagehide", left);
+  }
 
   function unwatch() {
     clearInterval(watch);
     document.removeEventListener("visibilitychange", hidden);
-    window.removeEventListener("pagehide", interrupted);
+    window.removeEventListener("pagehide", left);
     stream?.getTracks().forEach(t => { t.onended = null; });
     if (ctx) ctx.onstatechange = null;
   }
@@ -528,7 +542,9 @@ export async function startLive(options) {
   // Rejects when the microphone does not open; the recording is then still paused.
   async function resume() {
     if (stopping || resuming || !paused) throw failure("aborted");
-    resuming = true;
+    resuming = opening = true;
+    gone = null;
+    look();
     try {
       await open();
       paused = false;
@@ -541,16 +557,10 @@ export async function startLive(options) {
     if (pausing) await pausing;
     else if (!paused) await endPart();
     close();
-    try {
-      // a part that was about to begin
-      if (resuming && !rec.failed) await send(asr, { type: "stop" }, "stopped");
-    } catch (err) {
-      rec.failed = true;
-      reason ||= err.message;
-    } finally {
-      if (rec.failed) shutdown();
-      active = null;
-    }
+    // also a part that was about to begin
+    if (rec.failed) shutdown();
+    else asr.postMessage({ type: "discard", all: true });
+    active = null;
     const result = { wav: wav(rec.chunks), seconds: rec.length / 16000, failed: !!rec.failed };
     rec.chunks = [];
     if (reason) rec.emit({ type: "error", message: reason });
@@ -617,10 +627,15 @@ export async function startLive(options) {
 
   // Opens the microphone and starts a part. The model is loaded by the first one: after that, its pack may be removed.
   async function open() {
-    const go = () => { if (stopping) throw failure("aborted"); };
+    const go = () => { if (stopping) throw failure("aborted"); if (gone) throw gone; };
+    let begun = false;
     heard = peak = quiet = 0;
     retrying = retried = false;
     try {
+      go();
+      // The browser's question may hide the page. There is none when the permission is there already.
+      asking = true;
+      navigator.permissions?.query({ name: "microphone" }).then(p => { if (p.state === "granted") asking = false; }, () => {});
       try {
         stream = await navigator.mediaDevices.getUserMedia({
           audio: { echoCancellation: false, noiseSuppression: false, autoGainControl: false }
@@ -628,12 +643,16 @@ export async function startLive(options) {
       } catch (err) {
         throw failure(["NotAllowedError", "SecurityError"].includes(err.name) ? "mic-denied"
           : ["NotReadableError", "AbortError"].includes(err.name) ? "mic-busy" : "mic-missing", err.message);
+      } finally {
+        asking = false;
       }
+      hidden();
       go();
       ctx = new AudioContext();
       await Promise.all([ctx.resume(), ctx.audioWorklet.addModule(url("workers/mic.js")), !paused && load(rec.file)]);
       go();
       node = new AudioWorkletNode(ctx, "p");
+      begun = true;
       await send(asr, { type: "start", file: rec.file, lang: rec.lang, at: rec.length }, "started");
       go();
       if (!paused) {
@@ -645,8 +664,10 @@ export async function startLive(options) {
       }
       node.port.onmessage = chunk;
       connect();
+      opening = false;
     } catch (err) {
       close();
+      if (begun && !stopping) asr?.postMessage({ type: "discard" });
       throw err;
     }
     if (rec.parts.at(-1) !== rec.chunks.length) rec.parts.push(rec.chunks.length);
@@ -656,11 +677,18 @@ export async function startLive(options) {
       if (now - lastTick > 5000 || (!retrying && stream.getAudioTracks()[0]?.readyState === "ended")) interrupted();
       lastTick = now;
     }, 1000);
-    document.addEventListener("visibilitychange", hidden);
-    window.addEventListener("pagehide", interrupted);
     ctx.onstatechange = () => { if (ctx.state !== "running") interrupted(); };
   }
 
+  look();
+  try {
+    rec = await begin(options);
+  } catch (err) {
+    unwatch();
+    throw err;
+  }
+  // A pause ends a part. `parts` has the index of the first chunk of each part.
+  Object.assign(rec, { live: true, chunks: [], parts: [0], length: 0, step: 0, next: 0 });
   try {
     await open();
     return { stop, pause, resume };

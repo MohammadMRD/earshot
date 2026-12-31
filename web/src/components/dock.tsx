@@ -28,6 +28,13 @@ export function Dock({ pack, lifted }: { pack?: Pack; lifted: boolean }) {
     y.set(y.get() + (lifted ? LIFT : -LIFT) * innerHeight);
     animate(y, 0, { type: "spring", stiffness: 170, damping: 24 });
   }, [lifted, y]);
+  // The key that ended a recording may be gone: Finish always, Stop when its language was removed meanwhile. The
+  // keyboard goes on from the big key, or from the download in its place.
+  const pressed = useRef(false);
+  useEffect(() => {
+    if (mode === "idle" && pressed.current && document.activeElement === document.body) document.querySelector<HTMLElement>("#rec, #first-download")?.focus({ preventScroll: true });
+    if (mode !== "stopping") pressed.current = false;
+  }, [mode]);
   const loading = !!install?.ctrl;
   const string: StringMode = pack ? (loading ? "progress" : "idle") : mode === "live" ? "live" : mode === "file" ? "progress" : mode === "idle" || mode === "pausing" || mode === "paused" ? "idle" : "busy";
   const progress = pack ? (install ? install.done / install.total : 0) : fileDone;
@@ -38,7 +45,7 @@ export function Dock({ pack, lifted }: { pack?: Pack; lifted: boolean }) {
       aria-label={pack ? "First download" : "Recorder"}
       className="sticky bottom-0 z-20 bg-background pb-[max(0.75rem,env(safe-area-inset-bottom))] before:pointer-events-none before:absolute before:inset-x-0 before:bottom-full before:h-10 before:bg-linear-to-t before:from-background before:to-transparent"
     >
-      <div className="relative grid h-32 place-items-center short:h-28">
+      <div onClick={() => { pressed.current = true; }} className="relative grid h-32 place-items-center short:h-28">
         <SoundString mode={string} progress={progress} energy={energy} className="absolute inset-0 size-full" />
         {pack ? <DownloadKey pack={pack} loading={loading} failed={!!install?.error} waiting={waiting} /> : <><RecordKey mode={mode} energy={energy} /><SideKey mode={mode} /></>}
       </div>
@@ -98,18 +105,13 @@ function RecordKey({ mode, energy }: { mode: Mode; energy: ReturnType<typeof use
 
 /** Pause while recording, Finish while paused. Beside the big key, out of the flow, so nothing moves for it. */
 function SideKey({ mode }: { mode: Mode }) {
-  const press = usePress(mode, pressSide), finish = mode === "paused" || mode === "resuming", left = useRef(false);
-  useEffect(() => {  // Finish is gone now: the keyboard goes on from the big key
-    if (mode === "idle" && left.current && document.activeElement === document.body) document.getElementById("rec")?.focus({ preventScroll: true });
-    if (mode !== "stopping") left.current = false;
-  }, [mode]);
+  const press = usePress(mode, pressSide), finish = mode === "paused" || mode === "resuming";
   if (!LISTENING.includes(mode)) return null;
   const Icon = finish ? SquareIcon : PauseIcon;
   return (
     <div className="absolute inset-y-0 right-0 left-[calc(50%+3.25rem)] grid max-w-24 place-items-center">
       <button
         {...press} type="button" id="side" aria-label={finish ? "Finish recording" : "Pause recording"} aria-disabled={mode === "pausing" || undefined}
-        onClick={e => { left.current = finish; press.onClick(e); }}
         className="group relative grid w-[min(3rem,100%)] place-items-center rounded-full outline-none aria-disabled:cursor-default"
       >
         <span className="grid aspect-square w-full place-items-center rounded-full border border-input bg-secondary text-secondary-foreground transition-[background-color,scale] duration-200 group-hover:bg-accent group-focus-visible:ring-[3px] group-focus-visible:ring-ring group-active:scale-[0.96] group-aria-disabled:text-muted-foreground motion-reduce:group-active:scale-100">

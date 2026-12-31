@@ -144,6 +144,39 @@ test("pausing a recording", { timeout: 200000, concurrency: 3 }, async t => {
     await page.context().close();
   });
 
+  flow("hidden while the microphone is opening: it is let go at once, and nothing records by itself on return", async () => {
+    const page = await open(), slow = on => page.evaluate(on => { const real = window.addModule ??= Worklet.prototype.addModule; Worklet.prototype.addModule = on ? async function (...a) { window.opening = true; await new Promise(r => setTimeout(r, 1700)); return real.apply(this, a); } : real; window.opening = false; }, on);
+    const away = async (key, back) => {  // for 1250 ms, while it opens
+      await slow(true); await page.click(key); await page.waitForFunction(() => window.opening); assert.equal(await mics(page), 1);
+      await hide(page, true); assert.equal(await mics(page), 0, "let go while hidden"); await page.waitForTimeout(1250); assert.equal(await mics(page), 0); await hide(page, false);
+      await mode(page, back); assert.match(await text(page, ".notice"), back === "paused" ? /in view.*press Resume/ : /in view.*press Record/); await page.waitForTimeout(500);
+      assert.equal(await page.getAttribute("#rec", "data-mode"), back); assert.equal(await mics(page), 0); await slow(false);
+    };
+    await away("#rec", "idle"); assert.equal(await page.locator(".words").count(), 0);
+    // hidden while the permission is there already and the device is slow
+    await page.evaluate(() => { window.ask = o => new Promise(r => setTimeout(r, 1000)).then(() => window.device(o)); });
+    await page.click("#rec"); await page.waitForTimeout(300); await hide(page, true); await page.waitForTimeout(100); await hide(page, false); await mode(page, "idle"); await page.waitForSelector(".notice"); assert.equal(await mics(page), 0);
+    // the browser's question hides the page: not the user's doing
+    await page.evaluate(() => { const real = navigator.permissions.query; window.known = () => { navigator.permissions.query = real; }; navigator.permissions.query = async () => ({ state: "prompt" }); });
+    await page.click("#rec"); await page.waitForTimeout(300); await hide(page, true); await page.waitForTimeout(100); await hide(page, false); await mode(page, "live");
+    await page.evaluate(() => { window.known(); window.ask = null; }); await hear(page); await pause(page); const before = await words(page);
+    await away("#rec", "paused"); assert.equal(await words(page), before);
+    await page.click("#rec"); await mode(page, "live"); await hear(page); await page.click("#rec"); await mode(page, "idle"); assert.ok((await words(page)).startsWith(before));
+    await page.context().close();
+  });
+
+  flow("the last language goes while paused: after Finish, or Stop, the keyboard is on the download; another tab says Paused", async () => {
+    const page = await open(), b = await tab(page.context()); await b.click("#open-history"); const row = t => b.waitForSelector(`#history li .text-destructive:text-is("${t}")`);
+    await record(page); await hear(page); await row("Recording"); await pause(page); await row("Paused");
+    await page.click("#rec"); await mode(page, "live"); await row("Recording"); await pause(page); await row("Paused");
+    const gone = () => page.evaluate(async () => { for (const n of await caches.keys()) if (n.startsWith("tinyasr-packs:")) await caches.delete(n); document.dispatchEvent(new Event("visibilitychange")); });
+    await gone(); await page.waitForTimeout(300); await page.focus("#side"); await page.keyboard.press("Enter"); await page.waitForSelector("#first-download"); await page.waitForTimeout(200);
+    assert.equal(await page.evaluate(() => document.activeElement.id), "first-download");
+    await installFirst(page); await record(page); await hear(page); await gone(); await page.waitForTimeout(300); await page.focus("#rec"); await page.keyboard.press("Enter"); await page.waitForSelector("#first-download"); await page.waitForTimeout(200);
+    assert.equal(await page.evaluate(() => document.activeElement.id), "first-download");
+    await page.context().close();
+  });
+
   flow("by keyboard: focus stays on the keys, holding one does nothing more; and every width has room", async () => {
     const page = await open(), focus = () => page.evaluate(() => document.activeElement.id);
     await page.focus("#rec"); await page.keyboard.press("Enter"); await mode(page, "live"); await hear(page); await page.focus("#side");

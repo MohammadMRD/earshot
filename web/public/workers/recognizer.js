@@ -93,6 +93,10 @@ onmessage = async ev => {
       stop();
       begin(m, m.at);
       postMessage({ type: "started" });
+    } else if (m.type === "discard") {
+      // a part that never began, without events; with `all` the recording is over
+      if (S) { x.tinyasr_session_free(S); S = 0; }
+      if (m.all) said = now = [];
     } else if (m.type === "replay") {
       // auto-detect switched the language: the old session is dropped (no events), a new one hears the recording so far
       if (S) { x.tinyasr_session_free(S); S = 0; }
