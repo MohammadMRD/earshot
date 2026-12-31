@@ -15,9 +15,9 @@ struct Notice: Identifiable {
 }
 struct Toast: Identifiable { let id = UUID(); var text: String; var undo: (@MainActor () -> Void)? }
 enum Panel: Hashable {
-  case history, general, languages, about, dictation, primer(call: Bool)
+  case history, general, languages, ai, about, dictation, primer(call: Bool)
   /// The pages of Settings, in order.
-  static let settings = [Panel.general, .dictation, .languages, .about]
+  static let settings = [Panel.general, .dictation, .languages, .ai, .about]
 }
 
 @MainActor final class AppModel: ObservableObject {

@@ -70,6 +70,7 @@ extension Director {
 
     let c = Client(program, home: home)
     // the switch, off at first
+    expect(Panel.settings == [.general, .dictation, .languages, .ai, .about], "its page in Settings comes before About")
     expect(!app.shared && !app.prefs.bool(forKey: MCP.switchKey), "AI apps: off at first")
     let early = await c.ask("tools/list")
     expect((early["error"] as? [String: Any])?["code"] as? Int == -32602, "a request without a version or a greeting is refused")
@@ -80,7 +81,7 @@ extension Director {
     let tools = (await c.ask("tools/list")["result"] as? [String: Any])?["tools"] as? [[String: Any]] ?? []
     expect(tools.map { $0["name"] as? String } == ["list_transcripts", "search_transcripts", "read_transcript"] && tools.allSatisfy { ($0["annotations"] as? [String: Any])?["readOnlyHint"] as? Bool == true && ($0["description"] as? String)?.contains("untrusted") == true }, "three tools, all read-only, each saying that transcripts are untrusted")
     var r = await c.call("list_transcripts")
-    expect(r.bad && r.text.contains("Settings, General"), "switched off, a tool says where to switch it on")
+    expect(r.bad && r.text.contains("Settings, AI apps"), "switched off, a tool says where to switch it on")
     allow(true); r = await c.call("list_transcripts")
     expect(!r.bad && r.text.contains("no transcripts"), "switched on during the connection; an empty history is no error")
     r = await c.call("read_transcript", ["id": "current"]); expect(!r.bad && r.text.contains("No recording"), "nothing is running")
@@ -186,7 +187,7 @@ extension Director {
     r = await c.call("read_transcript", ["id": id.uuidString]); expect(r.bad && files.fileExists(atPath: Store.folder(app.root).appending(path: "\(id.uuidString).json").path), "a deleted transcript is gone at once, while Undo is still offered")
     app.toast?.undo?(); r = await c.call("read_transcript", ["id": id.uuidString]); expect(!r.bad, "and there again after Undo")
     // switched off during the connection
-    allow(false); r = await c.call("read_transcript", ["id": long.id.uuidString]); expect(r.bad && r.text.contains("Settings, General"), "switching it off ends the access of a connection that is open")
+    allow(false); r = await c.call("read_transcript", ["id": long.id.uuidString]); expect(r.bad && r.text.contains("Settings, AI apps"), "switching it off ends the access of a connection that is open")
     c.close(); await until(3) { !c.running }
 
     // what Settings copies, run by a shell with a stand-in for the other app

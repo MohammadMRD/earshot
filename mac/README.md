@@ -65,7 +65,7 @@ stays. Where Earshot cannot write safely, it copies the text and says why.
 
 ## AI apps
 
-Under Settings, General, you can let AI apps on this Mac read your transcripts, for example Claude Desktop, Claude Code, Codex or
+Under Settings, AI apps, you can let AI apps on this Mac read your transcripts, for example Claude Desktop, Claude Code, Codex or
 Cursor. It is off at first. Earshot itself stays offline, but an AI app may send the text it reads to its company.
 
 Settings has a button for each app that copies the setup:

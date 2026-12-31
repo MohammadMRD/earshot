@@ -112,6 +112,7 @@ struct Panels: View {
           case .languages: LanguageList()
           case .dictation: DictationSettings(dictation: app.dictation)
           case .general: General(updates: app.updates)
+          case .ai: AIApps()
           case .about: ViewThatFits(in: .vertical) { About(updates: app.updates); ScrollView { About(updates: app.updates) }.modifier(NoEdgeEffect()) }
           case .primer(let call): Primer(call: call)
           }
@@ -132,7 +133,7 @@ struct Panels: View {
       else { withAnimation(Theme.panel) { out = false }; Task { try? await Task.sleep(for: .seconds(0.6)); if app.panel == nil { card = nil } } }
     }
   }
-  private func title(_ p: Panel) -> String { switch p { case .history: "Transcripts"; case .languages: "Languages"; case .about: "About"; case .general: "General"; case .dictation: "Dictation"; case .primer(let call): call ? "Before your first call" : "Before you record" } }
+  private func title(_ p: Panel) -> String { switch p { case .history: "Transcripts"; case .languages: "Languages"; case .ai: "AI apps"; case .about: "About"; case .general: "General"; case .dictation: "Dictation"; case .primer(let call): call ? "Before your first call" : "Before you record" } }
 }
 
 /// Right under the title bar, macOS 26 gives a scroll view an edge effect that hides the head of the panel with its close button.
@@ -466,7 +467,6 @@ struct General: View {
       }
       ShortcutRow(dictation: app.dictation, kind: .mark, title: "Mark a moment", text: "Press it in any app while Earshot records, to find the moment again later.")
       Offers()
-      AIApps()
     }
     .padding(.horizontal, 22).padding(.top, 14).padding(.bottom, 24)
   }
@@ -504,8 +504,9 @@ struct AIApps: View {
   @EnvironmentObject var app: AppModel
   @State private var copied: String?
   var fleeting = Setup.fleeting()
-  var body: some View {
-    let title = "Let AI apps read transcripts"
+  var body: some View { ViewThatFits(in: .vertical) { content; ScrollView { content }.modifier(NoEdgeEffect()) } }
+  private let title = "Let AI apps read transcripts"
+  private var content: some View {
     VStack(alignment: .leading, spacing: 14) {
       HStack(spacing: 12) {
         VStack(alignment: .leading, spacing: 2) {
@@ -525,7 +526,7 @@ struct AIApps: View {
         }
       }
     }
-    .animation(Theme.row, value: app.shared)
+    .padding(.horizontal, 22).padding(.top, 14).padding(.bottom, 24).animation(Theme.row, value: app.shared)
   }
   private func small(_ t: String) -> some View { Text(t).font(.ui(14)).lineSpacing(3).foregroundStyle(Theme.muted.color).fixedSize(horizontal: false, vertical: true) }
   private func setup(_ name: String, _ text: String, _ what: String) -> some View {

@@ -124,7 +124,7 @@ final class MCP {
   private struct Refusal: Error { let text: String; init(_ t: String) { text = t } }
   private func call(_ name: String, _ arguments: [String: Any], _ tool: [String: Any]) -> [String: Any] {
     func said(_ text: String, bad: Bool = false) -> [String: Any] { ["content": [["type": "text", "text": text]], "isError": bad] }
-    let off = said("Earshot does not let AI apps read its transcripts at the moment. The user can allow it in Earshot, under Settings, General, “Let AI apps read transcripts”.", bad: true)
+    let off = said("Earshot does not let AI apps read its transcripts at the moment. The user can allow it in Earshot, under Settings, AI apps, “Let AI apps read transcripts”.", bad: true)
     guard Self.allowed else { return off }
     do {
       let known = (tool["inputSchema"] as? [String: Any])?["properties"] as? [String: Any] ?? [:]

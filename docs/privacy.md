@@ -24,7 +24,7 @@ Off until you turn it on. Then Earshot asks macOS which call apps and browsers h
 
 ### AI apps
 
-Off until you turn it on in Settings. Then AI apps that you connect can list, search and read your transcripts through Earshot, also the one being recorded. Earshot opens no network port and sends nothing itself, but **an AI app may send the text it reads to its company**. It gets no audio and no file paths and can change nothing. Switching it off takes effect at once, also for an app that is connected.
+Off until you turn it on in Settings, under AI apps. Then AI apps that you connect can list, search and read your transcripts through Earshot, also the one being recorded. Earshot opens no network port and sends nothing itself, but **an AI app may send the text it reads to its company**. It gets no audio and no file paths and can change nothing. Switching it off takes effect at once, also for an app that is connected.
 
 A transcript you mark as private is left out as if it did not exist. This binds Earshot only: an AI app that may read all files of your account could open the transcript files itself.
 
