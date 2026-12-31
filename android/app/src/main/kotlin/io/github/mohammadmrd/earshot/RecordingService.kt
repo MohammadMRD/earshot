@@ -1,5 +1,6 @@
 package io.github.mohammadmrd.earshot
 
+import android.annotation.SuppressLint
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
@@ -56,6 +57,7 @@ class RecordingService : Service() {
         update(status(), started = intent?.action != STOP)
         return START_NOT_STICKY
     }
+    @SuppressLint("WakelockTimeout") // Recordings may last longer than any guess. onDestroy releases it.
     private fun update(now: Status?, started: Boolean) {
         val recording = now?.job == Job.Recording || now?.job == Job.Finishing
         val type = if (recording) ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE else ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC
@@ -66,7 +68,7 @@ class RecordingService : Service() {
         catch (_: SecurityException) { return stopSelf() } // The microphone was forbidden meanwhile. onDestroy tells the app.
         catch (_: IllegalStateException) { return stopSelf() }
         else if (now != null) getSystemService(NotificationManager::class.java).notify(1, shown)
-        if (now != null) { if (!awake.isHeld) awake.acquire(12 * 3_600_000L) }
+        if (now != null) { if (!awake.isHeld) awake.acquire() }
         else if (last == 0 || stopSelfResult(last)) { if (awake.isHeld) awake.release(); ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE); held = 0 }
     }
     private fun notification(s: Status): Notification {

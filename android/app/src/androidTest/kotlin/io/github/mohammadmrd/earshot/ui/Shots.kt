@@ -73,7 +73,8 @@ class Shots {
             act { open(Uri.parse("content://io.github.mohammadmrd.earshot.lender/file/1/interview.m4a")) }; shot("10-file", 2200); idle(); Thread.sleep(300)
             act { go(Screen.History) }; shot("11-history")
             press("More for"); shot("12-menu"); press("Delete"); shot("12-delete"); press("Delete"); shot("12-undo")
-            act { dismissToast(); back(); go(Screen.Settings) }; shot("13-settings"); act { go(Screen.Languages); install("fr-de.tzf") }; shot("13-languages", 1500)
+            act { dismissToast(); show(sessions[0]) }; act { delete(session!!) }; shot("12-undo-main")
+            act { dismissToast(); home(); go(Screen.Settings) }; shot("13-settings"); act { go(Screen.Languages); install("fr-de.tzf") }; shot("13-languages", 1500)
             act { back(); go(Screen.About) }; shot("14-about"); act { home() }
             core.fail = Problem.MicDenied; act { record() }; shot("15-error", 1200)
         }

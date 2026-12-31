@@ -149,7 +149,7 @@ class AppTest {
         see("فارسی"); see("Download a language once")
         ui.onNodeWithContentDescription("Download 35.8 MB").assertIsDisplayed().performClick()
         ui.waitUntil(5000) { ui.onAllNodes(hasContentDescription("Downloading Persian", substring = true)).fetchSemanticsNodes().isNotEmpty() }
-        see("Persian is ready for offline use."); see("Say something.")
+        see("Say something."); assertNull(model.toast) // The Record key says it.
         ui.onNodeWithContentDescription("Record").assertHasClickAction()
         assertEquals("fa", model.lang)
     }
@@ -211,7 +211,6 @@ class AppTest {
         record()
         see("The text is incomplete: 0:12")
         ui.onNodeWithText("Finish the text").performClick()
-        see("The text is complete.")
         until("saved") { disk().single().let { it.missing == null && it.words > 60 } }
     }
     @Test fun tapOnAWordPlaysFromThere() {
@@ -278,8 +277,8 @@ class AppTest {
         val dir = File(root, "Recordings/${UUID.randomUUID()}")
         core.wav(File(dir, "audio.wav"), 65.0); File(dir, "open").createNewFile()
         launch()
-        see("Its 1:05 of audio is safe."); ui.onNodeWithText("Transcribe").performClick()
-        see("Recording recovered."); see("The new build")
+        see("Its 1:05 of audio is safe."); act { go(Screen.History) }; see("No text yet."); act { home() }; ui.onNodeWithText("Transcribe").performClick()
+        see("The new build")
         until("saved") { disk().singleOrNull()?.let { it.missing == null && !it.cut && it.audio == "Recordings/${dir.name}/audio.wav" } == true }
         assertTrue(File(dir, "audio.wav").exists()) // It never moves.
     }
@@ -296,6 +295,33 @@ class AppTest {
     }
 
     // ---- nothing is lost, nothing gets stuck ----
+    @Test fun fileSharedToAClosedAppIsKept() {
+        launch(); repeat(200) { store("Old $it", "word ".repeat(200).trim()) }
+        act { player.pause() }
+        // As on a cold start: the transcripts are still being read when the file comes.
+        test.runOnMainSync { app.model = AppModel(app, core, root).apply { open(lent("once")) } }; window!!.recreate()
+        until("read") { model.loaded && model.mode == Mode.Idle }
+        see("The new build"); assertTrue(File(root, model.session!!.audio!!).exists())
+    }
+    @Test fun damagedTranscriptIsSaidOnceAndKept() {
+        launch(); store("Meeting", "the release")
+        val bad = File(root, "Transcripts/${UUID.randomUUID()}.json").apply { writeText("{\"id\":") }
+        val copy = core.wav(File(root, "Files/${UUID.randomUUID()}/audio"), 1.0) // It may belong to the damaged one.
+        restart(); see("One transcript could not be read."); assertEquals(1, model.sessions.size)
+        restart(); restart(); assertNull(model.notice); assertEquals(1, model.sessions.size)
+        assertTrue(copy.exists()); assertEquals("{\"id\":", File(bad.path + ".bad").readText())
+    }
+    @Test fun twoQuickDeletionsComeBackTogether() {
+        launch(); store("Shopping", "milk"); store("Meeting", "the release"); reload()
+        act { open(lent("file")) }; until("transcribing") { model.mode == Mode.File }
+        act { sessions.filter { it.title in setOf("Shopping", "Meeting") }.forEach { delete(it) } }
+        see("Transcripts deleted."); assertTrue(disk().none { it.title in setOf("Shopping", "Meeting") })
+        ui.onNodeWithText("Undo").performClick()
+        until("back") { disk().map { it.title }.containsAll(listOf("Shopping", "Meeting")) }
+        act { rename(sessions.first { it.title == "Meeting" }.id, "Release") }
+        until("finished") { model.mode == Mode.Idle && disk().size == 3 && disk().none { it.cut } }
+        assertEquals(setOf("Shopping", "Release", "voice.ogg"), disk().map { it.title }.toSet())
+    }
     @Test fun endedProcessLeavesNothingBehind() {
         core = FakeCore(root)
         val shelf = Transcripts(root)
@@ -324,7 +350,7 @@ class AppTest {
         tap("Record"); until("words") { (model.session?.words?.size ?: 0) >= 9 }; tap("Stop recording")
         see("The end could not be written."); see("The new build"); see("The text is incomplete")
         until("saved") { disk().single().let { it.missing != null && !it.cut && File(root, it.audio!!).exists() } }
-        ui.onNodeWithText("Finish the text").performClick(); see("The text is complete.")
+        ui.onNodeWithText("Finish the text").performClick(); until("complete") { model.mode == Mode.Idle && model.session?.missing == null }
     }
     @Test fun recordingThatEndsByItselfIsSaved() {
         launch { limit = 3.0 }
@@ -347,6 +373,11 @@ class AppTest {
         Transcripts(root).purge(Session(kind = Kind.File, audio = "Files/"))
         Transcripts(root).purge(Session(kind = Kind.File, audio = "Files/../Transcripts/audio"))
         assertTrue(File(root, disk().single().audio!!).exists())
+    }
+    @Test fun endIsSaidOnlyOnOtherPages() {
+        launch()
+        act { open(lent("file")) }; until("read") { model.mode == Mode.Idle }; assertNull(model.toast)
+        act { open(lent("file")); go(Screen.History) }; see("Transcription finished.")
     }
     @Test fun tooLargeAFileIsReadButNotKept() {
         launch()

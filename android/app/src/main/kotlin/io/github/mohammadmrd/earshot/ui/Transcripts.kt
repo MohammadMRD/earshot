@@ -75,6 +75,8 @@ class Transcripts(val root: File) {
     private fun file(id: UUID, end: String = "json") = File(folder, "$id.$end")
     private fun File.moveTo(to: File) { if (!renameTo(to)) throw IOException("Cannot rename $name.") }
     private fun read(f: File) = session(JSONObject(f.readText()))
+    /** Copies of shared files from before this start. Later ones may belong to a transcript that is not written yet. */
+    private val copies = File(root, "Files").listFiles().orEmpty()
 
     /** Finishes what an earlier process began, and returns the transcripts with the number of those that cannot be read. */
     fun load(): Pair<List<Session>, Int> {
@@ -84,10 +86,15 @@ class Transcripts(val root: File) {
             "deleted" -> try { purge(read(f)) } catch (_: Exception) {}
         }
         var bad = 0
-        val all = files.filter { it.extension == "json" }.mapNotNull { f -> try { read(f) } catch (_: Exception) { bad++; null } }
+        val all = files.filter { it.extension == "json" }.mapNotNull { f -> try { read(f) } catch (e: Exception) {
+            bad++
+            // Put aside, so that it is kept but not complained about at every start.
+            if (e !is IOException) f.renameTo(File(f.path + ".bad"))
+            null
+        } }
         // Copies of shared files that no transcript came to need.
         val used = all.mapNotNull { it.audio }.toSet()
-        if (bad == 0) for (dir in File(root, "Files").listFiles().orEmpty()) if (used.none { it.startsWith("Files/${dir.name}/") }) dir.deleteRecursively()
+        if (bad == 0 && files.none { it.extension == "bad" }) for (dir in copies) if (used.none { it.startsWith("Files/${dir.name}/") }) dir.deleteRecursively()
         return all to bad
     }
     /** Returns when it is safely on the disk; else the version before is still there. */

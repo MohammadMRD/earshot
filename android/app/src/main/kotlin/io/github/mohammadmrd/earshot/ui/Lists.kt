@@ -148,10 +148,10 @@ private fun SessionRow(app: AppModel, s: Session, live: Boolean, open: Boolean, 
         Row(Modifier.fillMaxWidth().padding(start = 14.dp, top = 10.dp, bottom = 12.dp)) {
             Column(Modifier.weight(1f)) {
                 Text(mixed(s.name), Modifier.padding(top = 2.dp).then(if (page) Modifier.sharedName(s) else Modifier), style = type(16, 600, 1.3), maxLines = 1, overflow = TextOverflow.MiddleEllipsis)
-                val facts = listOfNotNull(timeOfDay(context, s.at), if (s.duration > 0) clock(s.duration) else null, s.lang?.let(::langName), if (s.missing != null) "incomplete" else null)
+                val facts = listOfNotNull(timeOfDay(context, s.at), if (s.duration > 0) length(s.duration) else null, s.lang?.let(::langName), if (s.missing != null) "incomplete" else null)
                 Text(mixed(facts.joinToString("   ", transform = ::isolate)), color = c.muted, style = type(13, digits = true).copy(textDirection = TextDirection.Ltr), maxLines = 1, overflow = TextOverflow.Ellipsis)
                 val first = remember(s.words) { plain(s.words.take(40)).replace('\n', ' ') }
-                Text(mixed(first.ifEmpty { "No speech recognized." }), Modifier.fillMaxWidth().padding(top = 3.dp), c.muted, style = type(14.5, line = if (hasArabic(first)) 1.65 else 1.4).copy(textDirection = TextDirection.Content), maxLines = 1, overflow = TextOverflow.Ellipsis)
+                Text(mixed(first.ifEmpty { if (s.missing != null) "No text yet." else "No speech recognized." }), Modifier.fillMaxWidth().padding(top = 3.dp), c.muted, style = type(14.5, line = if (hasArabic(first)) 1.65 else 1.4).copy(textDirection = TextDirection.Content), maxLines = 1, overflow = TextOverflow.Ellipsis)
             }
             if (!live) SessionMenu(app, s, share = true)
         }

@@ -20,6 +20,7 @@ import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.vector.ImageVector
@@ -47,6 +48,7 @@ class DictationSettings : ComponentActivity() {
         var mic by remember { mutableStateOf(allowed()) }
         var keyboard by remember { mutableStateOf(false) }
         var floating by remember { mutableStateOf(false) }
+        var tried by rememberSaveable { mutableStateOf(false) }
         val manager = getSystemService(InputMethodManager::class.java)
         val notifications = getSystemService(android.app.NotificationManager::class.java)
         var notify by remember { mutableStateOf(notifications.areNotificationsEnabled()) }
@@ -66,7 +68,7 @@ class DictationSettings : ComponentActivity() {
         Box(Modifier.fillMaxSize().background(c.background)) { Page("Dictation", ::finish) {
             Column(Modifier.verticalScroll(rememberScrollState()).padding(horizontal = 18.dp).navigationBarsPadding(),
                 verticalArrangement = Arrangement.spacedBy(14.dp)) {
-                Text("Hold to talk, or tap to start and tap again to finish. Words appear at the cursor while you speak. They are not kept in Transcripts.",
+                Text("Words appear at the cursor while you speak. They are not kept in Transcripts.",
                     Modifier.padding(horizontal = 4.dp), color = c.muted)
                 if (!mic) {
                     Text("Allow microphone access so Earshot can hear you while you dictate.")
@@ -76,8 +78,8 @@ class DictationSettings : ComponentActivity() {
                         TextButton(::details) { Text("App info") }
                     }
                 }
-                if (!notify) {
-                    Text("Notifications are off. Allow them for an extra Stop button while using the floating key.", color = c.muted)
+                if (!notify && floating) {
+                    Text("Notifications are off. Allow them for an extra Stop button while you dictate.", color = c.muted)
                     TextButton({ startActivity(Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS)
                         .putExtra(Settings.EXTRA_APP_PACKAGE, packageName)) }) { Text("Notification settings") }
                 }
@@ -87,7 +89,7 @@ class DictationSettings : ComponentActivity() {
                     finish()
                 }) { Text("Download a language") }
                 Section("Voice keyboard", Icons.Keyboard, keyboard) {
-                    Text("Android lets keyboards read what you type. Earshot skips password fields and reads the text around the cursor to place and correct your words.", color = c.muted)
+                    Text("Tap the microphone to start and stop, or hold it while you talk. It reads only the text around the cursor and never works in password fields.", color = c.muted)
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         FilledTonalButton({ startActivity(Intent(Settings.ACTION_INPUT_METHOD_SETTINGS)) }) {
                             Text(if (keyboard) "Manage keyboards" else "Enable keyboard")
@@ -98,16 +100,15 @@ class DictationSettings : ComponentActivity() {
                     Option("Switch back after dictating", "return")
                 }
                 Section("Floating button", Icons.Accessibility, floating) {
-                    Text("Accessibility can read your screen. Earshot asks only for the focused field, including its text, to skip passwords and place your words. It never saves the field.", color = c.muted)
+                    Text("A microphone beside your own keyboard: tap, hold or drag it. Accessibility can read your screen, but Earshot reads only the field you are in, never a password, and saves nothing of it.", color = c.muted)
                     if (Build.VERSION.SDK_INT < 33) Text("Earshot edits the whole field to insert your words at the cursor." +
                         if (Build.VERSION.SDK_INT < 29) " If the app does not allow that, it borrows the clipboard for a moment to paste." else "", color = c.muted)
-                    Text("Drag anywhere on the button to move it. Tap the dots for options. Tap the microphone to start or stop, or hold it until it vibrates and release to stop.", color = c.muted)
-                    Text(if (Build.VERSION.SDK_INT >= 30)
+                    if (floating) Text(if (Build.VERSION.SDK_INT >= 30)
                         "Assign both volume keys to Earshot in Accessibility to start and stop dictation."
                     else "Use the accessibility button in the navigation bar to dictate. Both volume keys toggle the service.", color = c.muted)
-                    FilledTonalButton({ startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)) }) { Text("Open Accessibility") }
-                    if (Build.VERSION.SDK_INT >= 33) {
-                        Text("Installed outside a store? If Android blocks access, open App info, tap ⋮ and choose Allow restricted settings. Only do this if you trust the source.", color = c.muted, style = type(14))
+                    FilledTonalButton({ tried = true; startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)) }) { Text("Open Accessibility") }
+                    if (Build.VERSION.SDK_INT >= 33 && tried && !floating) {
+                        Text("If Android blocks access, open App info, tap ⋮ and choose Allow restricted settings. Only do this if you trust the source.", color = c.muted, style = type(14))
                         TextButton(::details) { Text("App info") }
                     }
                 }
@@ -116,7 +117,7 @@ class DictationSettings : ComponentActivity() {
                     Text("Language", Modifier.weight(1f))
                     Language()
                 }
-                Text("If the field changes or the screen locks, your words go to the clipboard. Other apps may read pasted text. Dictation audio is deleted after use.", color = c.muted, style = type(14))
+                Text("If the field changes or the screen locks, your words go to the clipboard. The audio is deleted after use.", color = c.muted, style = type(14))
                 Spacer(Modifier.height(16.dp))
             }
         } }
@@ -139,7 +140,7 @@ class DictationSettings : ComponentActivity() {
     @Composable
     private fun Option(label: String, name: String) {
         var checked by remember { mutableStateOf(options.getBoolean(name, false)) }
-        Row(Modifier.fillMaxWidth().toggleable(checked, role = Role.Switch) {
+        Row(Modifier.fillMaxWidth().heightIn(min = 48.dp).toggleable(checked, role = Role.Switch) {
             options.edit { putBoolean(name, it) }
             checked = it
         }, verticalAlignment = Alignment.CenterVertically) {

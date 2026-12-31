@@ -11,6 +11,7 @@ import java.time.LocalDate
 import java.time.ZoneId
 import java.time.format.DateTimeFormatter
 import java.util.Locale
+import kotlin.math.roundToLong
 
 // Each language by its own name, as in the Mac and web apps (web/public/packs.js).
 private val names = mapOf(
@@ -57,6 +58,13 @@ fun megabytes(n: Long): String = String.format(Locale.ROOT, if (n < 100_000_000)
 fun clock(seconds: Double): String {
     val t = seconds.toLong().coerceAtLeast(0)
     return if (t < 3600) String.format(Locale.ROOT, "%d:%02d", t / 60, t % 60) else String.format(Locale.ROOT, "%d:%02d:%02d", t / 3600, t / 60 % 60, t % 60)
+}
+/** In words, because it stands beside a time of day. As in the Mac app. */
+fun length(seconds: Double): String {
+    val t = seconds.roundToLong()
+    val h = t / 3600
+    val m = t % 3600 / 60
+    return if (h > 0 && m > 0) "$h h $m min" else if (h > 0) "$h h" else if (m > 0) "$m min" else "${maxOf(1, t)} s"
 }
 private fun local(at: Long) = Instant.ofEpochMilli(at).atZone(ZoneId.systemDefault())
 fun day(at: Long): LocalDate = local(at).toLocalDate()

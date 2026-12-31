@@ -189,7 +189,9 @@ private fun Window(app: AppModel) {
         }
         val main = app.screens.last() == Screen.Main
         val low = main && maxHeight >= 480.dp
-        Toasts(app, Modifier.align(if (main && !low && maxWidth > maxHeight) Alignment.BottomEnd else Alignment.BottomCenter).windowInsetsPadding(WindowInsets.safeDrawing).padding(start = if (panes && low) 340.dp else 0.dp, bottom = if (low && app.session != null) 196.dp else 16.dp))
+        // Below the key there is room for one line of ordinary size, and none at all under a transcript.
+        val above = if (!low || app.session == null && LocalDensity.current.fontScale <= 1.3f) 16.dp else if (app.session == null) 196.dp + maxHeight * 0.09f else 196.dp
+        Toasts(app, Modifier.align(if (main && !low && maxWidth > maxHeight) Alignment.BottomEnd else Alignment.BottomCenter).windowInsetsPadding(WindowInsets.safeDrawing).padding(start = if (panes && low) 340.dp else 0.dp, bottom = above))
     }
     if (app.asking) Primer(app)
 }
@@ -338,7 +340,7 @@ private fun SessionBar(app: AppModel, s: Session, live: Boolean) {
         Row(Modifier.fillMaxWidth().padding(start = ((maxWidth - 696.dp) / 2).coerceAtLeast(24.dp), end = ((maxWidth - 720.dp) / 2).coerceAtLeast(6.dp)).heightIn(min = 56.dp), verticalAlignment = Alignment.CenterVertically) {
             Column(Modifier.weight(1f)) {
                 Text(mixed(s.name), Modifier.sharedName(s), style = type(16, 600, 1.3), maxLines = 1, overflow = TextOverflow.MiddleEllipsis)
-                val facts = listOfNotNull(s.lang?.let(::langName), if (!live && s.duration > 0) clock(s.duration) else null, dayAndTime(context, s.at).removePrefix("Today, "))
+                val facts = listOfNotNull(s.lang?.let(::langName), if (!live && s.duration > 0) length(s.duration) else null, dayAndTime(context, s.at).removePrefix("Today, "))
                 Text(mixed(facts.joinToString("   ", transform = ::isolate)), color = c.muted, style = type(13, line = 1.4, digits = true).copy(textDirection = TextDirection.Ltr), maxLines = 1, overflow = TextOverflow.Ellipsis)
             }
             if (!live) {

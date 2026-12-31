@@ -107,12 +107,13 @@ class DictationTest {
         }
         return null
     }
-    private fun press(label: String, hold: Boolean = false) {
+    private fun press(label: String, hold: Boolean = false, late: Boolean = false) {
         var bounds: Rect? = null
         waitFor(label) { bounds = locate(label); bounds != null }
         // The keyboard can still be sliding up when it first appears in the accessibility tree.
         Thread.sleep(450)
         val point = locate(label) ?: bounds!!
+        if (late) android.os.Handler(android.os.Looper.getMainLooper()).post { Thread.sleep(700) }
         val down = SystemClock.uptimeMillis()
         for (action in listOf(MotionEvent.ACTION_DOWN, MotionEvent.ACTION_UP)) {
             val event = MotionEvent.obtain(down, if (hold) SystemClock.uptimeMillis() else down, action, point.exactCenterX(), point.exactCenterY(), 0)
@@ -298,7 +299,7 @@ class DictationTest {
                             event.recycle()
                         }
                         send(MotionEvent.ACTION_DOWN, 0)
-                        if (hold) waitFor("hold to talk") { script.starts == 2 }
+                        if (hold) waitFor("hold to talk") { script.starts == 3 }
                         if (slow) Thread.sleep(100)
                         for (i in 1..6) {
                             send(MotionEvent.ACTION_MOVE, dx * i / 6)
@@ -307,7 +308,7 @@ class DictationTest {
                         if (slow) Thread.sleep(350)
                         if (hold) {
                             waitFor("stop button") { locate("Stop dictation") != null }
-                            assertEquals(1, script.stops)
+                            assertEquals(2, script.stops)
                             assertEquals(point.centerX(), requireNotNull(locate("Stop dictation")).centerX())
                         }
                         send(MotionEvent.ACTION_UP, dx)
@@ -332,8 +333,22 @@ class DictationTest {
                     assertEquals(0, script.cancelled)
                     finish()
                     waitFor("stop") { script.stops == 1 }
+                    // On a slow phone the touch is seen long after it was made. It is a tap all the same.
+                    press("Dictate", late = true)
+                    waitFor("late tap") { script.starts == 2 }
+                    finish()
+                    waitFor("stop") { script.stops == 2 }
                     gesture("Dictate", -step, hold = true)
-                    waitFor("release") { script.stops == 2 }
+                    waitFor("release") { script.stops == 3 }
+
+                    // After a rotation an app may take seconds to lay out its window, and says nothing when it has.
+                    waitFor("button") { locate("Dictate") != null }
+                    scene.onActivity { fields[1].alpha = 0f }
+                    focus(1)
+                    waitFor("no button without a field") { locate("Dictate") == null }
+                    Thread.sleep(1500)
+                    scene.onActivity { fields[1].alpha = 1f }
+                    waitFor("button again") { locate("Dictate") != null }
                     return@use
                 }
                 if (floating && options) {

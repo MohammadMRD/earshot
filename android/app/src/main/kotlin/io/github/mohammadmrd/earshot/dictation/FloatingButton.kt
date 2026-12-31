@@ -82,9 +82,15 @@ class FloatingButton : AccessibilityService() {
     private var open by mutableStateOf(false)
     private val main = Handler(Looper.getMainLooper())
     private var generation = 0
-    /** Where the user wants the button. */
+    /** Where the user wants the button. Null until it has been moved. */
     private var x = 0
-    private var y = 0
+    private var y: Int? = null
+    /** A phone on its side has a place of its own. */
+    private val side get() = if (resources.configuration.orientation == Configuration.ORIENTATION_LANDSCAPE) "Side" else ""
+    private fun loadPosition() {
+        x = options.getInt("x$side", Int.MAX_VALUE)
+        y = if (options.contains("y$side")) options.getInt("y$side", 0) else null
+    }
     @SuppressLint("RtlHardcoded") // Raw touch coordinates always start at the left.
     private val position = WindowManager.LayoutParams(
         WindowManager.LayoutParams.WRAP_CONTENT, WindowManager.LayoutParams.WRAP_CONTENT,
@@ -108,7 +114,7 @@ class FloatingButton : AccessibilityService() {
     }
     private val screen = object : BroadcastReceiver() {
         override fun onReceive(context: Context, intent: Intent) {
-            if (intent.action == Intent.ACTION_SCREEN_OFF) hide() else refresh()
+            if (intent.action == Intent.ACTION_SCREEN_OFF) hide() else look()
         }
     }
 
@@ -118,9 +124,8 @@ class FloatingButton : AccessibilityService() {
             addAction(Intent.ACTION_USER_PRESENT)
             addAction(Intent.ACTION_SCREEN_ON)
         }, androidx.core.content.ContextCompat.RECEIVER_NOT_EXPORTED)
-        x = options.getInt("x", resources.displayMetrics.widthPixels)
-        y = options.getInt("y", resources.displayMetrics.heightPixels / 3)
-        refresh()
+        loadPosition()
+        look()
     }
 
     override fun onAccessibilityEvent(event: AccessibilityEvent) {
@@ -128,13 +133,14 @@ class FloatingButton : AccessibilityService() {
             generation++
             if (event.isPassword) return hide()
         }
-        refresh()
+        look()
     }
     override fun onInterrupt() {}
     override fun onConfigurationChanged(newConfig: Configuration) {
         super.onConfigurationChanged(newConfig)
         hide()
-        refresh()
+        loadPosition()
+        look()
     }
     override fun onDestroy() {
         hide()
@@ -153,7 +159,7 @@ class FloatingButton : AccessibilityService() {
                 key.interrupt()
             }
             // The app may report its focus a moment after the editor starts.
-            for (wait in longArrayOf(0, 400, 1200)) main.postDelayed({ refresh() }, wait)
+            for (wait in longArrayOf(0, 400, 1200)) main.postDelayed(::look, wait)
         }
         override fun onFinishInput() {
             generation++
@@ -169,6 +175,7 @@ class FloatingButton : AccessibilityService() {
     private fun focused(): AccessibilityNodeInfo? {
         if (!unlocked()) return null
         val node = findFocus(FOCUS_INPUT) ?: return null
+        if (!node.isVisibleToUser) node.refresh() // Android may remember it from before its window was laid out.
         if (!node.isEnabled || !node.isVisibleToUser ||
             node.isPassword || (node.inputType != 0 && privateField(node.inputType))) return null
         if (Build.VERSION.SDK_INT >= 33) {
@@ -183,21 +190,23 @@ class FloatingButton : AccessibilityService() {
     }
 
     private val check = Runnable { refresh() }
-    private var missed = false
+    private var missed = 0
+    /** Something has changed. */
+    private fun look() { missed = 0; refresh() }
     private fun refresh() {
         main.removeCallbacks(check)
         val now = focused()?.identity()
         if (now == null) {
-            // A busy app may miss one answer. The field is checked again before anything is inserted.
-            if (key.active && !missed) { missed = true; main.postDelayed(check, 250); return }
-            return hide()
+            // A busy app may miss an answer, or lay out its window seconds after a rotation, and says nothing once it
+            // has. The field is checked again before anything is inserted.
+            if (++missed > 1) hide()
+            if (missed < 10) main.postDelayed(check, 250L * missed)
+            return
         }
-        missed = false
+        missed = 0
         if (now == hidden?.copy(generation = generation)) return
         hidden = null
-        if (now != field) {
-            main.removeCallbacks(hold)
-            tracking = false
+        if (now != field) { // A touch goes on: the app may only now report the focus that was there before it.
             open = false
             key.interrupt()
         }
@@ -217,7 +226,7 @@ class FloatingButton : AccessibilityService() {
                 windows.addView(view, position)
                 button = view
             } catch (_: WindowManager.BadTokenException) { hide() }
-        }
+        } else if (y == null && button?.isLaidOut == true) place() // The keyboard may have come up since.
         // Some editors clear focus without sending TYPE_VIEW_FOCUSED.
         if (key.active || Build.VERSION.SDK_INT < 33) main.postDelayed(check, if (key.active) 250 else 900)
     }
@@ -226,7 +235,6 @@ class FloatingButton : AccessibilityService() {
         open = false
         main.removeCallbacks(check)
         key.interrupt()
-        missed = false
         field = null
         button?.let { windows.removeViewImmediate(it) }
         button = null
@@ -234,7 +242,7 @@ class FloatingButton : AccessibilityService() {
 
     private fun begin() {
         open = false
-        val node = focused() ?: return hide()
+        val node = focused() ?: return look()
         val target = node.identity()
         if (target != field || button?.isShown != true) return
         val multi = node.isMultiLine || (Build.VERSION.SDK_INT >= 33 &&
@@ -322,15 +330,24 @@ class FloatingButton : AccessibilityService() {
         Rect(0, 0, metrics.widthPixels, metrics.heightPixels)
     }
 
+    /** A third of the way down, but above the keyboard. */
+    private fun first(): Int {
+        val third = resources.displayMetrics.heightPixels / 3
+        if (Build.VERSION.SDK_INT < 30) return third
+        val metrics = windows.currentWindowMetrics
+        val keyboard = metrics.windowInsets.getInsets(WindowInsets.Type.ime()).bottom
+        return minOf(third, metrics.bounds.height() - keyboard - (72 * resources.displayMetrics.density).roundToInt())
+    }
     /** As close to where the user wants it as its size allows. */
     private fun place() {
         val view = button ?: return
+        val y = y ?: first()
         position.x = x.coerceIn(bounds.left, maxOf(bounds.left, bounds.right - view.width))
         position.y = y.coerceIn(bounds.top, maxOf(bounds.top, bounds.bottom - view.height))
         windows.updateViewLayout(view, position)
     }
     private fun savePosition() {
-        options.edit { putInt("x", position.x); putInt("y", position.y) }
+        options.edit { putInt("x$side", position.x); putInt("y$side", position.y) }
     }
 
     private fun shift(dx: Int, dy: Int): Boolean {
@@ -403,7 +420,8 @@ class FloatingButton : AccessibilityService() {
             main.removeCallbacks(hold)
             when {
                 dragging -> savePosition()
-                holding -> key.finish()
+                // Seen late, a tap can look like a hold. The times in the event tell.
+                holding -> if (event.actionMasked == MotionEvent.ACTION_CANCEL || event.eventTime - event.downTime >= ViewConfiguration.getLongPressTimeout()) key.finish()
                 event.actionMasked == MotionEvent.ACTION_CANCEL || recording != key.active -> Unit
                 microphone -> if (recording) key.finish() else begin()
                 dots -> if (recording) key.cancel() else open = !open

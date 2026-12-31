@@ -319,7 +319,7 @@ class LiveCoreTest {
         val mic = Mic {
             if (++opened == 2) { Thread.sleep(200); ready = true }
             object : Mic.Input {
-                override fun read(x: ShortArray) = if (ready) x.size else 0
+                override fun read(x: ShortArray) = if (ready) { x.fill(1); x.size } else 0 // Silence would be a reason to try again.
                 override fun release() {}
             }
         }

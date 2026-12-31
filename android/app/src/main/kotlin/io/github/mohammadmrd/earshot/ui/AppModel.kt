@@ -1,6 +1,7 @@
 package io.github.mohammadmrd.earshot.ui
 
 import android.Manifest
+import android.app.UiModeManager
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
@@ -82,7 +83,12 @@ class AppModel internal constructor(val context: Context, val core: SpeechCore, 
     /** "system", "light" or "dark". */
     var theme by mutableStateOf(prefs.getString("theme", null) ?: "system")
         private set
-    fun appearance(choice: String) { theme = choice; prefs.edit { putString("theme", choice) } }
+    fun appearance(choice: String) { theme = choice; prefs.edit { putString("theme", choice) }; night() }
+    /** From Android 12 on the system remembers it, for the window it shows before the app can draw. */
+    private fun night() {
+        if (Build.VERSION.SDK_INT >= 31) context.getSystemService(UiModeManager::class.java).setApplicationNightMode(
+            when (theme) { "light" -> UiModeManager.MODE_NIGHT_NO; "dark" -> UiModeManager.MODE_NIGHT_YES; else -> UiModeManager.MODE_NIGHT_AUTO })
+    }
 
     var mode by mutableStateOf(Mode.Idle)
         private set
@@ -142,6 +148,7 @@ class AppModel internal constructor(val context: Context, val core: SpeechCore, 
     private var writing = 0L // How long the last transcript took to write.
 
     init {
+        if (theme != "system") night() // Chosen in an earlier version.
         scope.launch {
             core.packs.collect { list ->
                 packs = list
@@ -238,6 +245,7 @@ class AppModel internal constructor(val context: Context, val core: SpeechCore, 
     fun choose(code: String) { lang = code; prefs.edit { putString("lang", code) } }
     fun install(file: String) {
         val pack = packs.firstOrNull { it.file == file } ?: return
+        val first = !ready
         if (installs[file]?.job != null) return
         installs[file] = Install(total = pack.bytes)
         // From here at once: a job that is cancelled before it begins would never say so.
@@ -247,7 +255,8 @@ class AppModel internal constructor(val context: Context, val core: SpeechCore, 
                 packs = core.packs.value // Together, or the offer would show for a moment again.
                 installs -= file
                 if (!prefs.contains("lang")) { choose(pack.langs.singleOrNull() ?: "auto"); string.pluck() }
-                toast("${pack.name} is ready for offline use.")
+                // The list of languages shows it, and so does the first Record key.
+                if (screens.last() != Screen.Languages && !(first && screens.last() == Screen.Main)) toast("${pack.name} is ready for offline use.")
                 next()
             } catch (_: CancellationException) { installs[file] = Install(error = "Download cancelled.", soft = true)
             } catch (e: Exception) { installs[file] = Install(error = explain(e)) }
@@ -450,7 +459,7 @@ class AppModel internal constructor(val context: Context, val core: SpeechCore, 
                 val events = core.transcribe(source, session!!.lang ?: lang).buffer(Channel.UNLIMITED).produceIn(scope)
                 try { for (e in events) on(e) } finally { events.cancel() }
                 val was = current()
-                if (again && session!!.words.isEmpty() && was?.words?.isNotEmpty() == true) { session = was; say("Nothing was recognized this time. The earlier text is kept.") } else toast(ended)
+                if (again && session!!.words.isEmpty() && was?.words?.isNotEmpty() == true) { session = was; say("Nothing was recognized this time. The earlier text is kept.") } else if (screens.last() != Screen.Main) toast(ended) // There the text itself is to be seen.
                 finish()
             } catch (e: Exception) {
                 val was = again

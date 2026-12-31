@@ -5,6 +5,8 @@ import org.junit.Assert.assertEquals
 import org.junit.Test
 
 class TextTest {
+    @Test fun lengthsInWords() =
+        assertEquals(listOf("1 s", "35 s", "1 min", "33 min", "1 h", "1 h 2 min"), listOf(0.2, 35.4, 59.6, 1999.0, 3630.0, 3725.0).map(::length))
     @Test fun daysByName() {
         val today = LocalDate.of(2026, 1, 2) // A Friday.
         fun name(daysAgo: Long) = dayName(today.minusDays(daysAgo), today)
