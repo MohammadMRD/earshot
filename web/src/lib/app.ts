@@ -12,16 +12,17 @@ export type Session = {
   stored: boolean;  // was in the database; if it is not there now, it was deleted
   batches: Word[][];  // words as they were committed; a batch never changes, so its rendering is memoized
   open: Word[]; tail: Word[]; live: boolean;
+  pauses?: number[];  // in recorded seconds
   url?: string; wav?: Blob;  // in memory only
 };
-export type Mode = "idle" | "starting" | "live" | "stopping" | "file";
+export type Mode = "idle" | "starting" | "live" | "pausing" | "paused" | "resuming" | "stopping" | "file";
 export type Look = "system" | "light" | "dark";
 export type Panel = "history" | "general" | "languages" | "about";
 export type Notice = { id: number; text: string; bad?: boolean; quiet?: boolean; action?: string; run?: () => void };
 export type Toast = { id: number; text: string; undo?: () => void };
 type State = {
   phase: "loading" | "ready" | "failed"; packs: Pack[]; shell: "pending" | "ready" | "failed"; suggested: string;
-  installs: Record<string, Install>; choice: string; mode: Mode; done: boolean; startedAt: number; progress: number;
+  installs: Record<string, Install>; choice: string; mode: Mode; done: boolean; progress: number;
   sessions: Session[]; notice: Notice | null; toast: Toast | null; canInstall: boolean;
   sheet: Panel | null; look: Look;
   open: string | null;      // the transcript on the page; null is the start screen
@@ -33,7 +34,7 @@ type State = {
 };
 let state: State = {
   phase: "loading", packs: [], shell: "pending", suggested: "", installs: {}, choice: "auto", mode: "idle", done: false,
-  startedAt: 0, progress: 0, sessions: [], notice: null, toast: null, canInstall: false, sheet: null,
+  progress: 0, sessions: [], notice: null, toast: null, canInstall: false, sheet: null,
   look: "system", open: null, deleting: null, playing: null, run: 0, elsewhere: [], unsaved: [],
 };
 const listeners = new Set<() => void>();
@@ -214,7 +215,7 @@ async function takeOver(id: string) {
 }
 
 const toSave = (s: Session, words = wordsOf(s)): store.Saved =>
-  ({ id: s.id, at: s.at, lang: s.lang, title: s.title, file: s.file, seconds: s.seconds, rev: s.rev, words: words.map(({ text, start, join }) => ({ text, start, join })) });
+  ({ id: s.id, at: s.at, lang: s.lang, title: s.title, file: s.file, seconds: s.seconds, rev: s.rev, ...(s.pauses && { pauses: s.pauses }), words: words.map(({ text, start, join }) => ({ text, start, join })) });
 let rev = 0;
 /** All words on the page, the guess too. Only the tab that records makes later snapshots. */
 function snapshot(s: Session) {
@@ -350,7 +351,9 @@ const patch = (id: string, f: (s: Session) => Partial<Session>) =>
   set({ sessions: state.sessions.map(s => s.id === id ? { ...s, ...f(s) } : s) });
 const get = (id: string) => state.sessions.find(s => s.id === id)!;
 
-let lastLevel = 0;
+let lastLevel = 0, recorded = 0;
+/** The length of the current recording. Pauses do not count. */
+export const recordedTime = () => recorded;
 function onEvent(id: string, e: EngineEvent) {
   const clear = { open: [], tail: [] };
   switch (e.type) {
@@ -358,11 +361,11 @@ function onEvent(id: string, e: EngineEvent) {
       if (e.on) notice("No sound for 10 seconds. Check that the microphone is not muted.", { bad: true, quiet: true });
       else if (state.notice?.quiet) dismissNotice();
       return;
-    case "level": lastLevel = performance.now(); return setLevel(Math.min(1, Math.max(0, e.rms || 0)));
+    case "level": lastLevel = performance.now(); recorded = e.seconds; return setLevel(Math.min(1, Math.max(0, e.rms || 0)));
     case "progress": return set({ progress: e.done });
     case "error":
       // when the engine lost the microphone no more levels arrive: collect what was recorded
-      if (state.mode === "live") setTimeout(() => { if (state.mode === "live" && get(id)?.live && performance.now() - lastLevel > 900) stop(); }, 1000);
+      if (LISTENS.has(state.mode)) setTimeout(() => { if (LISTENS.has(state.mode) && get(id)?.live && performance.now() - lastLevel > 900) stop(); }, 1000);
       return notice(e.message, { bad: true });
     case "missing-pack": {
       const p = state.packs.find(p => p.file === e.file);
@@ -380,6 +383,7 @@ function onEvent(id: string, e: EngineEvent) {
     case "reset": patch(id, () => ({ batches: [], ...clear })); return saveSoon(id);
   }
 }
+const LISTENS = new Set<Mode>(["live", "paused", "resuming"]);
 let before: string | null = null;  // shown before the current recording or file
 function begin(more: Partial<Session> = {}) {
   player.pause();
@@ -412,16 +416,45 @@ let session: LiveSession | null = null, wake: WakeLockSentinel | null = null, fi
 export function pressKey() {
   if (state.mode === "idle") record();
   else if (state.mode === "live") stop();
+  else if (state.mode === "paused") resume();
   else if (state.mode === "file") fileCtrl?.abort();
 }
+/** The small key beside it. */
+export function pressSide() {
+  if (state.mode === "live") pause();
+  else if (state.mode === "paused" || state.mode === "resuming") stop();
+}
+const stayAwake = () => navigator.wakeLock?.request("screen").then(w => { if (state.mode === "live") { letSleep(); wake = w; } else w.release(); }).catch(() => {});
+const letSleep = () => { wake?.release().catch(() => {}); wake = null; };
 async function record() {
   set({ mode: "starting", done: false });
-  const id = recording = begin();
+  const id = recording = begin(); recorded = 0;
   try {
     session = await engine.startLive({ ...engineChoice(), onEvent: e => onEvent(id, e) });
   } catch (err) { drop(id); return fail(err); }
-  set({ mode: "live", startedAt: performance.now() });
-  navigator.wakeLock?.request("screen").then(w => { if (state.mode === "live") wake = w; else w.release(); }).catch(() => {});
+  set({ mode: "live" }); stayAwake();
+}
+async function pause() {
+  const id = recording;
+  set({ mode: "pausing" });
+  const seconds = await session!.pause().catch(() => null);
+  if (seconds === null) return stop();  // it ended meanwhile
+  recorded = seconds; setLevel(0); letSleep();
+  patch(id, s => ({ seconds, open: [], tail: [], pauses: s.pauses?.at(-1) === seconds ? s.pauses : [...s.pauses ?? [], seconds] }));
+  set({ mode: "paused" });
+  dirty.add(id); flush();
+}
+async function resume() {
+  const id = recording, mine = () => recording === id && state.mode === "resuming";
+  set({ mode: "resuming", notice: null });
+  try { await session!.resume(); }
+  catch (err) {
+    if (mine()) { set({ mode: "paused" }); notice(explain(err).replace("press Record", "press Resume"), { bad: true }); }
+    return;
+  }
+  if (!mine()) return;
+  patch(id, () => ({ seconds: null }));  // not known again until the next pause or the end
+  set({ mode: "live" }); stayAwake();
 }
 async function stop() {
   const id = recording;
@@ -432,7 +465,7 @@ async function stop() {
     failed = end.failed;
     more = { wav, seconds, url: URL.createObjectURL(wav) };
   } catch (err) { fail(err); }
-  session = null; setLevel(0); wake?.release().catch(() => {}); wake = null;
+  session = null; setLevel(0); letSleep();
   finish(id, more, failed);
 }
 addEventListener("beforeunload", ev => { if (state.mode !== "idle" || state.unsaved.length) ev.preventDefault(); });
@@ -493,6 +526,8 @@ export function dayName(at: number) {
 export const when = (at: number) => `${daysAgo(at) < 2 ? dayName(at) : format(at, { month: "short", day: "numeric", year: "numeric" })}, ${time(at)}`;
 /** Beside its row: the time within a week, the date after that, as the group no longer tells the day. */
 export const rowTime = (at: number) => daysAgo(at) < 7 ? time(at) : format(at, { month: "short", day: "numeric" });
+/** Like a clock: 1:05. */
+export const clock = (seconds: number) => `${Math.floor(seconds / 60)}:${String(Math.floor(seconds % 60)).padStart(2, "0")}`;
 /** In words, so that nobody takes it for a time of day. */
 export function length(seconds: number) {
   const t = Math.round(seconds), h = Math.floor(t / 3600), m = Math.floor(t % 3600 / 60);

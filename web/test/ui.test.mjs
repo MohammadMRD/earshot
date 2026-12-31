@@ -90,7 +90,7 @@ test("UI flows on the real engine", { timeout: 300000, concurrency: 3 }, async t
     await page.waitForTimeout(4500);
     assert.equal(await page.getAttribute("canvas", "data-mode"), "live");
     await fits(page);
-    await page.click("#rec"); await page.waitForSelector(".w"); await label(page, "New recording");
+    await page.click("#rec"); await page.waitForSelector(".w"); await label(page, "Record");
     assert.match(await text(page, ".words"), /hello|speech|weather/i);  // the fake microphone may start mid-sentence
     let [d] = await Promise.all([page.waitForEvent("download"), choose(page, "main", "Save recording")]);
     assert.equal(readFileSync(await d.path()).toString("latin1", 0, 4), "RIFF");
@@ -238,7 +238,7 @@ test("UI flows on the real engine", { timeout: 300000, concurrency: 3 }, async t
     await history(page); await page.click("#history li button >> nth=0"); await page.waitForSelector(".words");
     await page.evaluate(() => scrollTo(0, 1e9)); await page.waitForTimeout(100); assert.ok(await page.evaluate(() => scrollY > 5000));
     await page.setInputFiles("#file", { name: "bad.wav", mimeType: "audio/wav", buffer: Buffer.from("not audio") });
-    await page.waitForSelector(".notice"); await label(page, "New recording");
+    await page.waitForSelector(".notice"); await label(page, "Record");
     const { y } = await page.locator(".notice").boundingBox(); assert.ok(y >= 0 && y < 100, "message at " + y);
     assert.match(await text(page, "#title"), /long\.wav/, "the transcript from before is back");
     await page.context().close();
@@ -248,7 +248,7 @@ test("UI flows on the real engine", { timeout: 300000, concurrency: 3 }, async t
     const page = await open();
     await page.click("#rec"); await label(page, "Stop recording"); await page.waitForSelector(".open, .tail"); await page.waitForTimeout(1500);
     await page.evaluate(() => { Object.defineProperty(document, "hidden", { value: true, configurable: true }); document.dispatchEvent(new Event("visibilitychange")); });
-    await label(page, "New recording");
+    await label(page, "Record");
     await page.evaluate(() => { delete document.hidden; });
     assert.ok(await page.isVisible("#play"));
     assert.match(await text(page, ".notice"), /no longer in view/);
@@ -281,7 +281,7 @@ test("UI flows on the real engine", { timeout: 300000, concurrency: 3 }, async t
     }, data);
     await drop(repeated(40).toString("base64"));
     await page.waitForFunction(() => document.querySelector("#rec").getAttribute("aria-label") === "Cancel transcription");
-    await page.click("#rec"); await label(page, "New recording");
+    await page.click("#rec"); await label(page, "Record");
     await page.context().close();
   });
 
@@ -336,7 +336,7 @@ test("UI flows on the real engine", { timeout: 300000, concurrency: 3 }, async t
     let page = await open({ reducedMotion: "reduce" });
     await page.evaluate(() => { const e = new Event("beforeinstallprompt", { cancelable: true }); e.prompt = async () => { window.prompted = true; }; dispatchEvent(e); });
     await page.click("#open-settings"); await page.click("#install"); assert.ok(await page.evaluate(() => window.prompted)); await page.keyboard.press("Escape"); await page.waitForSelector("[role=dialog]", { state: "detached" });
-    await page.click("#rec"); await label(page, "Stop recording"); await page.waitForTimeout(800); await page.click("#rec"); await label(page, "New recording");
+    await page.click("#rec"); await label(page, "Stop recording"); await page.waitForTimeout(800); await page.click("#rec"); await label(page, "Record");
     await page.context().close();
     page = await open({ install: false, userAgent: "Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X)" });
     await page.waitForSelector(".ios"); await page.context().close();
@@ -369,14 +369,14 @@ test("UI flows on the real engine", { timeout: 300000, concurrency: 3 }, async t
 
   flow("what another tab records cannot be deleted; later, its full text comes back with Undo", async () => {
     const a = await open(), b = await a.context().newPage();
-    await a.setInputFiles("#file", file("done.wav")); await a.waitForSelector(".w"); await label(a, "New recording");
+    await a.setInputFiles("#file", file("done.wav")); await a.waitForSelector(".w"); await label(a, "Record");
     await a.click("#rec"); await a.waitForSelector(".open, .tail"); await stored(a, 2);
     await b.goto(h.home); await label(b, "Record"); await history(b); await rows(b, 2);
     const row = "#history li:has-text('Recording')";
     await b.click(`${row} [data-more]`); await b.waitForSelector("[role=menuitem][data-disabled]:has-text('Delete')"); await b.keyboard.press("Escape");
     assert.equal(await b.locator("#delete-all").count(), 0, "one finished transcript is not a list to clear");
     await b.click("#history li:has-text('done.wav') [data-more]"); await b.click("[role=menuitem]:has-text('Delete')"); await b.click("#confirm-delete"); await rows(b, 1);
-    await a.click("#rec"); await label(a, "New recording"); const said = await text(a, ".words");
+    await a.click("#rec"); await label(a, "Record"); const said = await text(a, ".words");
     await b.waitForSelector("#history li:not(:has-text('Recording'))", { state: "detached" }); await b.waitForFunction(() => /\d+ s/.test(document.querySelector("#history li").innerText));
     await b.waitForSelector(`${row} [data-more]`); await choose(b, row, "Delete"); await b.click("#confirm-delete"); await stored(b, 0); await rows(b, 0);
     assert.ok(await a.waitForSelector("#empty"));
@@ -405,7 +405,7 @@ test("UI flows on the real engine", { timeout: 300000, concurrency: 3 }, async t
     await b.goto(h.home); await label(b, "Record"); await history(b); await rows(b, 1);
     const call = async name => { await choose(b, "#history li", "Rename"); await b.fill("[data-rename]", name); await b.keyboard.press("Enter"); };
     await call("During"); await a.waitForFunction(() => document.querySelector("#title").innerText === "During"); await a.waitForTimeout(2500);
-    await a.click("#rec"); await label(a, "New recording"); await a.waitForTimeout(500);
+    await a.click("#rec"); await label(a, "Record"); await a.waitForTimeout(500);
     const [full] = await stored(a, 1); assert.equal(full.title, "During"); assert.ok(full.seconds > 1);
     await call("After"); await a.waitForFunction(() => document.querySelector("#title").innerText === "After");
     assert.deepEqual((await stored(a, 1))[0], { ...full, title: "After", name: "After" });
@@ -451,7 +451,7 @@ test("UI flows on the real engine", { timeout: 300000, concurrency: 3 }, async t
     const o = await open(), context = o.context(); await o.close();
     const page = await tab(context, script), begin = async () => { await page.click("#rec"); await label(page, "Stop recording"); await page.evaluate(() => window.hear("one two three")); await stored(page, 1); };
     await begin(); await page.click("#rec"); await page.waitForSelector("text=No speech recognized"); await stored(page, 0);
-    await begin(); await page.evaluate(() => window.die()); await label(page, "New recording");
+    await begin(); await page.evaluate(() => window.die()); await label(page, "Record");
     assert.equal(await text(page, ".words"), "one two three"); assert.ok(await page.isVisible("#play")); await page.waitForTimeout(300); assert.equal(said((await stored(page, 1))[0]), "one two three");
     await context.close();
   });
@@ -491,7 +491,7 @@ test("UI flows on the real engine", { timeout: 300000, concurrency: 3 }, async t
   flow("a retry of the last save loses nothing, and respects a deletion", async () => {
     const page = await open({ init: () => { const put = IDBObjectStore.prototype.put; window.fail = true; IDBObjectStore.prototype.put = function (s) { const r = put.call(this, s); if (window.fail && s.seconds) this.transaction.abort(); return r; }; } });
     for (const deleted of [false, true]) {
-      await page.evaluate(() => { window.fail = true; }); await page.setInputFiles("#file", voice); await page.waitForSelector(".w"); await label(page, "New recording"); await page.waitForSelector("#unsaved");
+      await page.evaluate(() => { window.fail = true; }); await page.setInputFiles("#file", voice); await page.waitForSelector(".w"); await label(page, "Record"); await page.waitForSelector("#unsaved");
       const [early] = await stored(page, 1); assert.equal(early.seconds, null, "stored on the way");
       if (deleted) await erase(page, early.id);
       await page.evaluate(() => { window.fail = false; }); await page.click("#unsaved >> text=Try again"); await page.waitForSelector("#unsaved", { state: "detached" });
@@ -516,7 +516,7 @@ test("UI flows on the real engine", { timeout: 300000, concurrency: 3 }, async t
     const a = await open({ init }), heard = () => a.evaluate(() => fetch(window.sound).then(r => r.ok, () => false));
     for (const end of ["dismiss", "close"]) {
       const b = await a.context().newPage(); await b.goto(h.home); await label(b, "Record");
-      await a.setInputFiles("#file", file("a.wav")); await a.waitForSelector(".w"); await label(a, "New recording");
+      await a.setInputFiles("#file", file("a.wav")); await a.waitForSelector(".w"); await label(a, "Record");
       await history(b); await rows(b, 1); await choose(b, "#history li", "Delete"); await b.click("#confirm-delete"); await a.waitForSelector("#empty");
       await a.waitForTimeout(300); assert.ok(await heard(), "kept while it can be undone");
       if (end === "dismiss") await b.click("[role=dialog] [aria-label=Dismiss]"); else await b.close();
@@ -575,7 +575,7 @@ test("UI flows on the real engine", { timeout: 300000, concurrency: 3 }, async t
     const page = await open(), cdp = await page.context().newCDPSession(page), origin = new URL(h.home).origin;
     await cdp.send("Storage.overrideQuotaForOrigin", { origin, quotaSize: 1 });
     for (const n of [1, 2]) {  // the second failure must be as visible as the first
-      await page.setInputFiles("#file", voice); await page.waitForSelector(".w"); await label(page, "New recording");
+      await page.setInputFiles("#file", voice); await page.waitForSelector(".w"); await label(page, "Record");
       await page.waitForFunction(n => document.querySelector("#unsaved")?.textContent.startsWith(n === 1 ? "One transcript" : "2 transcripts"), n);
     }
     const [d] = await Promise.all([page.waitForEvent("download"), page.click("#unsaved >> text=Save text")]);
@@ -590,7 +590,7 @@ test("UI flows on the real engine", { timeout: 300000, concurrency: 3 }, async t
   flow("a dead database connection is opened again", async () => {
     const page = await open({ init: () => { const real = IDBDatabase.prototype.transaction; window.broken = 0; IDBDatabase.prototype.transaction = function (...a) { if (window.kill === undefined && window.armed) window.kill = this; if (this === window.kill) { window.broken++; throw new DOMException("The connection was lost", "InvalidStateError"); } return real.apply(this, a); }; } });
     await page.evaluate(() => { window.armed = true; });
-    await page.setInputFiles("#file", voice); await page.waitForSelector(".w"); await label(page, "New recording");
+    await page.setInputFiles("#file", voice); await page.waitForSelector(".w"); await label(page, "Record");
     await page.waitForFunction(() => window.broken > 0); await page.reload(); await stored(page, 1);
     await page.context().close();
   });
@@ -679,7 +679,7 @@ test("UI flows on the real engine", { timeout: 300000, concurrency: 3 }, async t
     await page.click("#rec"); await label(page, "Stop recording"); await page.waitForTimeout(1500);
     const scales = await page.evaluate(async () => { const out = new Set(); for (let i = 0; i < 20; i++) { for (const n of [...document.querySelectorAll("#rec > span")].slice(0, 2)) out.add(n.style.transform); await new Promise(r => setTimeout(r, 50)); } return [...out]; });
     assert.ok(scales.every(s => !s || s === "none"), scales.join());
-    await page.click("#rec"); await label(page, "New recording");
+    await page.click("#rec"); await label(page, "Record");
     const frames = () => page.evaluate(async () => { const n = window.frames; await new Promise(r => setTimeout(r, 1000)); return window.frames - n; });
     await page.setInputFiles("#file", { name: "l.wav", mimeType: "audio/wav", buffer: repeated(60) }); await mode(page, "file"); await page.waitForTimeout(600);
     const during = await frames(); assert.ok(during < 40, during + " frames in a second of file progress");  // only as it advances
@@ -696,7 +696,7 @@ test("UI flows on the real engine", { timeout: 300000, concurrency: 3 }, async t
   flow("a finished recording without text can be deleted", async () => {
     const page = await open({ init: () => { navigator.mediaDevices.getUserMedia = async () => { const c = new AudioContext(), g = c.createGain(), o = c.createOscillator(), d = c.createMediaStreamDestination(); g.gain.value = 0.02; o.connect(g).connect(d); o.start(); return d.stream; }; } });
     await page.click("#rec"); await label(page, "Stop recording"); await page.waitForTimeout(1500);
-    await page.click("#rec"); await label(page, "New recording");
+    await page.click("#rec"); await label(page, "Record");
     await page.waitForSelector("text=No speech recognized"); assert.ok(await page.isDisabled("#copy"));
     await choose(page, "main", "Delete"); await page.click("#confirm-delete"); await page.waitForSelector("#empty");
     await page.context().close();

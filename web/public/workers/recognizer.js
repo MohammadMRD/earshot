@@ -44,11 +44,37 @@ function create(make, lang) {
   if (!p) throw new Error(e || "could not start recognition");
   return p;
 }
+// A pause ends a session and the next one goes on: `said` has the words before it, `at` the samples before it.
+let at = 0, heard = 0, said = [], now = [];
+function read(p) {
+  const ev = JSON.parse(str(p));
+  for (const e of ev) {
+    for (const w of [...e.words || [], ...e.open || [], ...e.tail || []]) w.start = at / 16000 + Math.max(0, Math.min(w.start, heard / 16000 - 0.01));
+    if (e.type === "commit") now.push(...e.words);
+    if (e.type === "replace") { now = e.words; e.words = [...said, ...now]; }
+  }
+  return ev;
+}
+function begin(m, from) {
+  if (!from) said = [];
+  M = models[m.file];
+  S = newSession(m.lang);
+  at = from; heard = 0; now = [];
+}
+function push(pcm) {
+  heard += pcm.length;
+  return read(withPcm(pcm, p => x.tinyasr_session_push(S, p, pcm.length)));
+}
+function finish() {
+  const ev = read(x.tinyasr_session_finish(S));
+  x.tinyasr_session_free(S); S = 0;
+  said = [...said, ...now];
+  return ev;
+}
 const newSession = lang => create((l, err, n) => x.tinyasr_session_new(M, l, x.tinyasr_clock(), BEAM, 0, err, n), lang);
 function stop() {
   if (!S) return;
-  postMessage({ type: "events", ev: JSON.parse(str(x.tinyasr_session_finish(S))) });
-  x.tinyasr_session_free(S); S = 0;
+  postMessage({ type: "events", ev: finish() });
 }
 
 onmessage = async ev => {
@@ -65,23 +91,21 @@ onmessage = async ev => {
       postMessage({ type: "loaded", file: m.file, ms: performance.now() - t });
     } else if (m.type === "start") {
       stop();
-      M = models[m.file];
-      S = newSession(m.lang);
+      begin(m, m.at);
       postMessage({ type: "started" });
     } else if (m.type === "replay") {
       // auto-detect switched the language: the old session is dropped (no events), a new one hears the recording so far
       if (S) { x.tinyasr_session_free(S); S = 0; }
-      M = models[m.file];
-      S = newSession(m.lang);
+      begin(m, 0);
       const ev = [];
-      for (const pcm of m.chunks) {
-        const c = Float32Array.from(pcm, v => v / 32768);
-        ev.push(...JSON.parse(str(withPcm(c, p => x.tinyasr_session_push(S, p, c.length)))));
-      }
+      m.chunks.forEach((pcm, i) => {
+        if (i && m.parts.includes(i)) { ev.push(...finish()); begin(m, at + heard); }
+        ev.push(...push(Float32Array.from(pcm, v => v / 32768)));
+      });
       postMessage({ type: "events", reset: true, ev });
       if (m.finish) stop();
     } else if (m.type === "audio") {
-      if (S) postMessage({ type: "events", ev: JSON.parse(str(withPcm(m.x, p => x.tinyasr_session_push(S, p, m.x.length)))) });
+      if (S) postMessage({ type: "events", ev: push(m.x) });
     } else if (m.type === "stop") {
       stop(); postMessage({ type: "stopped" });
     } else if (m.type === "file") {

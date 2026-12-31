@@ -1,16 +1,18 @@
-import { useEffect, useLayoutEffect, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useRef, useState, type KeyboardEvent, type MouseEvent } from "react";
 import { animate, motion, useMotionValue, useTransform } from "motion/react";
-import { ChevronDownIcon, FileAudioIcon } from "lucide-react";
+import { ChevronDownIcon, FileAudioIcon, PauseIcon, SquareIcon } from "lucide-react";
 import { SoundString, type StringMode } from "@/components/sound-string";
 import { Button } from "@/components/ui/button";
 import { DropdownMenu, DropdownMenuContent, DropdownMenuGroup, DropdownMenuLabel, DropdownMenuRadioGroup, DropdownMenuRadioItem, DropdownMenuTrigger } from "@/components/ui/dropdown-menu";
 import { Progress } from "@/components/ui/progress";
-import { chooseLang, installPack, openFile, openSheet, pressKey, useApp, type Install, type Mode } from "@/lib/app";
+import { chooseLang, clock, installPack, openFile, openSheet, pressKey, pressSide, recordedTime, useApp, type Install, type Mode } from "@/lib/app";
 import { dirOf, engine, htmlLang, mb, type Pack } from "@/lib/engine";
 
 const spring = { type: "spring", stiffness: 420, damping: 30 } as const;
 export const LIFT = 0.11;  // of the viewport height, while there is no text
-const LABEL: Record<Mode, string> = { idle: "Record", starting: "Starting", live: "Stop", stopping: "Finishing", file: "Cancel" };
+const LABEL: Record<Mode, string> = { idle: "Record", starting: "Starting", live: "Stop", pausing: "Pausing", paused: "Resume", resuming: "Resuming", stopping: "Finishing", file: "Cancel" };
+
+const LISTENING: Mode[] = ["live", "pausing", "paused", "resuming"];
 
 /** The one control of the app, on its string. `pack` is the language offered while none is installed. */
 export function Dock({ pack, lifted }: { pack?: Pack; lifted: boolean }) {
@@ -27,7 +29,7 @@ export function Dock({ pack, lifted }: { pack?: Pack; lifted: boolean }) {
     animate(y, 0, { type: "spring", stiffness: 170, damping: 24 });
   }, [lifted, y]);
   const loading = !!install?.ctrl;
-  const string: StringMode = pack ? (loading ? "progress" : "idle") : mode === "live" ? "live" : mode === "file" ? "progress" : mode === "idle" ? "idle" : "busy";
+  const string: StringMode = pack ? (loading ? "progress" : "idle") : mode === "live" ? "live" : mode === "file" ? "progress" : mode === "idle" || mode === "pausing" || mode === "paused" ? "idle" : "busy";
   const progress = pack ? (install ? install.done / install.total : 0) : fileDone;
   const waiting = useApp(s => s.shell === "pending");
   return (
@@ -38,7 +40,7 @@ export function Dock({ pack, lifted }: { pack?: Pack; lifted: boolean }) {
     >
       <div className="relative grid h-32 place-items-center short:h-28">
         <SoundString mode={string} progress={progress} energy={energy} className="absolute inset-0 size-full" />
-        {pack ? <DownloadKey pack={pack} loading={loading} failed={!!install?.error} waiting={waiting} /> : <RecordKey mode={mode} energy={energy} />}
+        {pack ? <DownloadKey pack={pack} loading={loading} failed={!!install?.error} waiting={waiting} /> : <><RecordKey mode={mode} energy={energy} /><SideKey mode={mode} /></>}
       </div>
       {pack ? <DownloadInfo install={install} name={pack.name} /> : <Controls mode={mode} />}
     </motion.section>
@@ -46,37 +48,47 @@ export function Dock({ pack, lifted }: { pack?: Pack; lifted: boolean }) {
 }
 
 // ---- record ----
-function RecordKey({ mode, energy }: { mode: Mode; energy: ReturnType<typeof useMotionValue<number>> }) {
-  const done = useApp(s => s.done) && mode === "idle", busy = mode === "starting" || mode === "stopping";
-  const skin = useTransform(energy, v => 1 + v * 0.62), bezel = useTransform(energy, v => 1 + v * 0.16);
-  const shape = done ? { width: 30, height: 30, borderRadius: 15, scale: 0 }
-    : busy ? { width: 12, height: 12, borderRadius: 6, scale: 1 }
-    : mode === "idle" ? { width: 30, height: 30, borderRadius: 15, scale: 1 }
-    : { width: 26, height: 26, borderRadius: 7, scale: 1 };
-  // A press belongs to the action it started on. If a file ends while Cancel is held, letting go must not open the
-  // microphone. A click without a press comes from assistive technology and means what the button says now.
+/**
+ * A press belongs to the action it started on. If a file ends while Cancel is held, letting go must not open the
+ * microphone. A click without a press comes from assistive technology and means what the button says now. The second
+ * click of a double click is not meant for the button that the first one made of this.
+ */
+function usePress(mode: Mode, act: () => void) {
   const action = `${mode} ${useApp(s => s.run)}`, now = useRef(action), pressed = useRef<string | null>(null);
   useLayoutEffect(() => { now.current = action; }, [action]);
   const press = (up: "pointerup" | "keyup") => {
     pressed.current = action;
     addEventListener(up, () => setTimeout(() => { pressed.current = null; }), { once: true });  // after the click
   };
+  return {
+    onPointerDown: () => press("pointerup"),
+    onKeyDown: (e: KeyboardEvent) => { if (e.repeat) e.preventDefault(); else if (e.key === "Enter" || e.key === " ") press("keyup"); },
+    onClick: (e: MouseEvent) => { if (e.detail < 2 && (!pressed.current || pressed.current === now.current)) act(); },
+  };
+}
+
+function RecordKey({ mode, energy }: { mode: Mode; energy: ReturnType<typeof useMotionValue<number>> }) {
+  const done = useApp(s => s.done) && mode === "idle", busy = mode.endsWith("ing"), press = usePress(mode, pressKey);
+  const skin = useTransform(energy, v => 1 + v * 0.62), bezel = useTransform(energy, v => 1 + v * 0.16);
+  const shape = done ? { width: 30, height: 30, borderRadius: 15, scale: 0 }
+    : busy && mode !== "pausing" ? { width: 12, height: 12, borderRadius: 6, scale: 1 }
+    : mode === "idle" || mode === "pausing" || mode === "paused" ? { width: 30, height: 30, borderRadius: 15, scale: 1 }
+    : { width: 26, height: 26, borderRadius: 7, scale: 1 };
   return (
     <motion.button
-      onPointerDown={() => press("pointerup")}
-      onKeyDown={e => { if (e.repeat) e.preventDefault(); else if (e.key === "Enter" || e.key === " ") press("keyup"); }}
-      type="button" id="rec" data-mode={mode} data-done={done || undefined} disabled={busy} onClick={() => { if (!pressed.current || pressed.current === now.current) pressKey(); }}
-      aria-label={{ idle: useApp(s => s.open) ? "New recording" : "Record", starting: "Starting", live: "Stop recording", stopping: "Finishing", file: "Cancel transcription" }[mode]}
+      {...press}
+      type="button" id="rec" data-mode={mode} data-done={done || undefined} aria-disabled={busy || undefined}
+      aria-label={{ ...LABEL, live: "Stop recording", paused: "Resume recording", file: "Cancel transcription" }[mode]}
       whileTap={{ scale: 0.92 }} transition={spring}
-      className="group relative grid size-24 place-items-center rounded-full outline-none focus-visible:ring-[3px] focus-visible:ring-ring focus-visible:ring-offset-4 focus-visible:ring-offset-background"
+      className="group relative grid size-24 aria-disabled:cursor-default place-items-center rounded-full outline-none focus-visible:ring-[3px] focus-visible:ring-ring focus-visible:ring-offset-4 focus-visible:ring-offset-background"
     >
       <motion.span className="absolute inset-1 rounded-full bg-primary/20" style={{ scale: skin }} />
       <motion.span className="absolute -inset-1 rounded-full border border-string/25 bg-background" style={{ scale: bezel }} />
       <motion.span
         layoutId="key" layoutDependency="record" transition={spring} style={{ borderRadius: 999 }}
-        className="absolute inset-1.5 bg-primary shadow-[0_10px_24px_-10px_var(--primary)] transition-colors duration-300 group-data-[done]:bg-string group-data-[done]:shadow-none group-data-[mode=starting]:bg-string group-data-[mode=stopping]:bg-string"
+        className="absolute inset-1.5 bg-primary shadow-[0_10px_24px_-10px_var(--primary)] transition-colors duration-300 group-data-[done]:bg-string group-data-[done]:shadow-none group-data-[mode=resuming]:bg-string group-data-[mode=starting]:bg-string group-data-[mode=stopping]:bg-string"
       />
-      <motion.span className="relative bg-primary-foreground group-disabled:bg-background" initial={false} animate={shape} transition={spring} />
+      <motion.span className="relative bg-primary-foreground group-aria-disabled:bg-background" initial={false} animate={shape} transition={spring} />
       <svg viewBox="0 0 32 32" className="absolute size-9 fill-none stroke-background" strokeWidth="3.500" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
         <motion.path d="M7 17l6 6L25 10" initial={false} animate={{ pathLength: done ? 1 : 0, opacity: done ? 1 : 0 }} transition={{ duration: done ? 0.35 : 0.12, delay: done ? 0.12 : 0, ease: [0.2, 0.7, 0.2, 1] }} />
       </svg>
@@ -84,17 +96,41 @@ function RecordKey({ mode, energy }: { mode: Mode; energy: ReturnType<typeof use
   );
 }
 
+/** Pause while recording, Finish while paused. Beside the big key, out of the flow, so nothing moves for it. */
+function SideKey({ mode }: { mode: Mode }) {
+  const press = usePress(mode, pressSide), finish = mode === "paused" || mode === "resuming", left = useRef(false);
+  useEffect(() => {  // Finish is gone now: the keyboard goes on from the big key
+    if (mode === "idle" && left.current && document.activeElement === document.body) document.getElementById("rec")?.focus({ preventScroll: true });
+    if (mode !== "stopping") left.current = false;
+  }, [mode]);
+  if (!LISTENING.includes(mode)) return null;
+  const Icon = finish ? SquareIcon : PauseIcon;
+  return (
+    <div className="absolute inset-y-0 right-0 left-[calc(50%+3.25rem)] grid max-w-24 place-items-center">
+      <button
+        {...press} type="button" id="side" aria-label={finish ? "Finish recording" : "Pause recording"} aria-disabled={mode === "pausing" || undefined}
+        onClick={e => { left.current = finish; press.onClick(e); }}
+        className="group relative grid w-[min(3rem,100%)] place-items-center rounded-full outline-none aria-disabled:cursor-default"
+      >
+        <span className="grid aspect-square w-full place-items-center rounded-full border border-input bg-secondary text-secondary-foreground transition-[background-color,scale] duration-200 group-hover:bg-accent group-focus-visible:ring-[3px] group-focus-visible:ring-ring group-active:scale-[0.96] group-aria-disabled:text-muted-foreground motion-reduce:group-active:scale-100">
+          <Icon className={finish ? "size-4 fill-current" : "size-5"} aria-hidden="true" />
+        </span>
+        <span aria-hidden="true" className="absolute top-full mt-0.5 rounded-full bg-background px-0.5 text-sm leading-tight font-medium whitespace-nowrap">{finish ? "Finish" : "Pause"}</span>
+      </button>
+    </div>
+  );
+}
+
 function Controls({ mode }: { mode: Mode }) {
-  const file = useRef<HTMLInputElement>(null), idle = mode === "idle", percent = useApp(s => Math.round(s.progress * 100)), another = useApp(s => !!s.open);
+  const file = useRef<HTMLInputElement>(null), idle = mode === "idle", percent = useApp(s => Math.round(s.progress * 100));
   const side = `flex min-w-0 transition-opacity duration-300 ${idle ? "" : "pointer-events-none invisible opacity-0 [transition:opacity_.3s,visibility_0s_.3s]"}`;
-  const busy = mode === "starting" || mode === "stopping";
   return (<>
     {mode === "file" && <div className="sr-only"><Progress value={percent} aria-label="Transcription progress" /></div>}
     <div className="mx-auto grid max-w-3xl grid-cols-[minmax(0,1fr)_auto_minmax(0,1fr)] items-center gap-1 px-2 sm:px-6">
       <div className={side}><LanguageSelect disabled={!idle} /></div>
       <div id="rec-label" aria-hidden="true" className="flex h-11 min-w-20 items-center justify-center gap-2 text-lg font-semibold whitespace-nowrap tabular-nums max-[26rem]:text-base max-[13rem]:hidden">
-        <span className={busy ? "text-muted-foreground" : ""}>{mode === "idle" && another ? "New recording" : LABEL[mode]}</span>
-        {mode === "live" && <Clock />}
+        <span className={mode.endsWith("ing") ? "text-muted-foreground" : ""}>{LABEL[mode]}</span>
+        {LISTENING.includes(mode) && <Clock />}
         {mode === "file" && <span className="font-normal text-muted-foreground">{percent}%</span>}
       </div>
       <div className={`${side} justify-end`}>
@@ -107,10 +143,9 @@ function Controls({ mode }: { mode: Mode }) {
 }
 
 function Clock() {
-  const from = useApp(s => s.startedAt), [now, tick] = useState(from);
-  useEffect(() => { const t = setInterval(() => tick(performance.now()), 250); return () => clearInterval(t); }, []);
-  const s = Math.max(0, Math.floor((now - from) / 1000));
-  return <span id="clock" className="font-normal text-muted-foreground">{Math.floor(s / 60)}:{String(s % 60).padStart(2, "0")}{s >= 25 * 60 && " of 30:00"}</span>;
+  const [, tick] = useState(0), s = recordedTime();
+  useEffect(() => { const t = setInterval(() => tick(recordedTime()), 250); return () => clearInterval(t); }, []);
+  return <span id="clock" className="font-normal text-muted-foreground">{clock(s)}{s >= 25 * 60 && " of 30:00"}</span>;
 }
 
 function LanguageSelect({ disabled }: { disabled: boolean }) {

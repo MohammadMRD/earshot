@@ -50,7 +50,7 @@ function searchable(s: Session) {
 }
 
 function Row({ s }: { s: Session }) {
-  const open = useApp(x => x.open === s.id), busy = useApp(x => x.mode !== "idle"), live = useApp(isLive(s)), [editing, edit] = useState(false);
+  const open = useApp(x => x.open === s.id), busy = useApp(x => x.mode !== "idle"), live = useApp(isLive(s)), paused = useApp(x => s.live && (x.mode === "paused" || x.mode === "resuming")), [editing, edit] = useState(false);
   const Icon = s.file ? FileAudioIcon : MicIcon, Body = editing ? "div" : "button";
   return (
     <li data-session={s.id} className={cn("flex items-start rounded-xl", open ? "bg-accent" : "hover:bg-accent/50")}>
@@ -63,7 +63,7 @@ function Row({ s }: { s: Session }) {
             <span className="shrink-0 text-sm text-muted-foreground tabular-nums">{rowTime(s.at)}</span>
           </span>
           <span className="flex gap-3 text-sm text-muted-foreground tabular-nums">
-            {live ? <span className="font-semibold text-destructive">{s.file ? "Transcribing" : "Recording"}</span> : s.seconds && <span className="shrink-0">{length(s.seconds)}</span>}
+            {live ? <span className="font-semibold text-destructive">{s.file ? "Transcribing" : paused ? "Paused" : "Recording"}</span> : s.seconds && <span className="shrink-0">{length(s.seconds)}</span>}
             {s.lang && <bdi className="truncate" lang={htmlLang(s.lang)}>{langName(s.lang)}</bdi>}
           </span>
           {!s.live && <span dir="auto" className="block truncate text-[0.9375rem] text-muted-foreground" lang={hasWords(s) && s.lang ? htmlLang(s.lang) : undefined}>

@@ -48,8 +48,8 @@ export function App() {
 }
 
 function Header() {
-  const shell = useApp(s => s.shell), ready = useApp(hasPack), phase = useApp(s => s.phase);
-  const status = phase === "loading" ? "Starting" : phase === "failed" ? "Could not start"
+  const shell = useApp(s => s.shell), ready = useApp(hasPack), phase = useApp(s => s.phase), mode = useApp(s => s.mode);
+  const status = mode === "live" || mode === "pausing" ? "Recording" : mode === "paused" || mode === "resuming" ? "Paused" : phase === "loading" ? "Starting" : phase === "failed" ? "Could not start"
     : shell === "failed" ? "Needs a connection to open" : shell === "pending" ? "Saving for offline use" : ready ? "Ready for offline use" : "Needs a language";
   return (
     <header className="flex items-center justify-between gap-2 pt-[max(0.625rem,env(safe-area-inset-top))] pr-[max(0.5rem,env(safe-area-inset-right))] pl-[max(1.25rem,env(safe-area-inset-left))] sm:pt-4 sm:pr-5 sm:pl-7">

@@ -7,6 +7,7 @@ export type Saved = {
   file: string | null;     // the name of the audio file; null for a recording
   seconds: number | null;
   rev: number;             // grows with each snapshot of the text
+  pauses?: number[];       // where the recording was paused, in recorded seconds
 };
 const LEGACY = "earshot.transcripts";  // before the database: every session in one localStorage value
 
@@ -16,9 +17,10 @@ function clean(s: any, id: string): Saved | null {
   if (!words.length) return null;
   // The first version knew only `title`: the name of the file. Records still have it, so that version can read them.
   const [title, file] = "name" in s ? [s.name, s.file] : "file" in s ? [s.title, s.file] : [null, s.title];
-  return { id, at: +s.at || 0, lang: text(s.lang), words, title: text(title), file: text(file), seconds: +s.seconds || null, rev: +s.rev || 0 };
+  const pauses = Array.isArray(s.pauses) ? s.pauses.filter((p: unknown) => Number.isFinite(p)) : [];
+  return { id, at: +s.at || 0, lang: text(s.lang), words, title: text(title), file: text(file), seconds: +s.seconds || null, rev: +s.rev || 0, ...(pauses.length && { pauses }) };
 }
-const record = ({ id, at, lang, words, title, file, seconds, rev }: Saved) => ({ id, at, lang, words, title: title ?? file, name: title, file, seconds, rev });
+const record = ({ id, at, lang, words, title, file, seconds, rev, pauses }: Saved) => ({ id, at, lang, words, title: title ?? file, name: title, file, seconds, rev, ...(pauses && { pauses }) });
 export function legacy(): Saved[] {
   try {
     return (JSON.parse(localStorage.getItem(LEGACY) || "[]") as unknown[])

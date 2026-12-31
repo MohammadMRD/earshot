@@ -8,12 +8,16 @@ export type EngineEvent =
   | { type: "reset" }
   | { type: "lang"; lang: string; p: number | null }
   | { type: "missing-pack"; lang: string; file: string }
-  | { type: "level"; rms: number }
+  | { type: "level"; rms: number; seconds: number }
   | { type: "quiet"; on: boolean }
   | { type: "progress"; done: number }
   | { type: "error"; message: string };
 type Choice = { file?: string; lang: string; onEvent(e: EngineEvent): void };
-export type LiveSession = { stop(): Promise<{ wav: Blob; seconds: number; failed: boolean }> };
+export type LiveSession = {
+  stop(): Promise<{ wav: Blob; seconds: number; failed: boolean }>;
+  pause(): Promise<number | null>;  // the seconds recorded so far; null when the recording ended instead
+  resume(): Promise<void>;  // rejects when the microphone does not open: still paused then
+};
 export type Engine = {
   registerServiceWorker(): Promise<unknown>;
   listPacks(): Promise<Pack[]>;

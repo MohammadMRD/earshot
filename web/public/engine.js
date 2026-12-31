@@ -380,7 +380,7 @@ async function detect(rec, speech, seconds, threshold, fallback = false) {
     if (rec.live && switched) {
       await load(pack.file);
       if (rec.failed) return;
-      asr.postMessage({ type: "replay", file: pack.file, lang: variant, chunks: rec.chunks });
+      asr.postMessage({ type: "replay", file: pack.file, lang: variant, chunks: rec.chunks, parts: rec.parts });
     }
     Object.assign(rec, { file: pack.file, lang: variant, p, confirmed: sure && lang === best.lang });
     if (rec.live) announce(rec);
@@ -462,8 +462,9 @@ function autoStep(rec) {
 
 export async function startLive(options) {
   const rec = await begin(options);
-  Object.assign(rec, { live: true, chunks: [], length: 0, step: 0, next: 0 });
-  let stream, ctx, node, source, stopping, watch, flushed, reason;
+  // A pause ends a part. `parts` has the index of the first chunk of each part.
+  Object.assign(rec, { live: true, chunks: [], parts: [0], length: 0, step: 0, next: 0 });
+  let stream, ctx, node, source, stopping, pausing, resuming, paused = false, watch, flushed, reason;
   let peak = 0, heard = 0, quiet = 0, retrying = false, retried = false;
   const stop = () => stopping ||= finish();
   function end(message) {
@@ -473,19 +474,24 @@ export async function startLive(options) {
   const interrupted = () => end("Microphone interrupted. Recording stopped.");
   const hidden = () => { if (document.hidden) end(HIDDEN); };
 
-  function close() {
+  function unwatch() {
     clearInterval(watch);
     document.removeEventListener("visibilitychange", hidden);
     window.removeEventListener("pagehide", interrupted);
-    stream?.getTracks().forEach(t => t.stop());
-    if (node) node.port.onmessage = null;
-    if (ctx) {
-      ctx.onstatechange = null;
-      ctx.close();
-    }
+    stream?.getTracks().forEach(t => { t.onended = null; });
+    if (ctx) ctx.onstatechange = null;
   }
 
-  async function finish() {
+  function close() {
+    unwatch();
+    stream?.getTracks().forEach(t => t.stop());
+    if (node) node.port.onmessage = null;
+    ctx?.close();
+    stream = ctx = node = null;
+  }
+
+  // Takes in what was said so far and lets go of the microphone.
+  async function endPart() {
     // Drain queued audio before disconnecting. A suspended device may never acknowledge.
     await new Promise(resolve => {
       const timer = setTimeout(resolve, 500);
@@ -501,6 +507,43 @@ export async function startLive(options) {
         if (sec >= 0.5 && sec <= 30) await detect(rec, speech, sec, 0.6, true);
       }
       if (!rec.failed) await send(asr, { type: "stop" }, "stopped");
+    } catch (err) {
+      rec.failed = true;
+      end(err.message);
+    }
+  }
+
+  // The seconds recorded so far, or null when the recording ended instead.
+  async function pause() {
+    if (stopping || pausing || paused) return null;
+    unwatch();  // from here on it does not matter whether the page is in view
+    if (quiet >= QUIET) rec.emit({ type: "quiet", on: false });
+    pausing = endPart();
+    await pausing;
+    pausing = null;
+    paused = true;
+    return stopping ? null : rec.length / 16000;
+  }
+
+  // Rejects when the microphone does not open; the recording is then still paused.
+  async function resume() {
+    if (stopping || resuming || !paused) throw failure("aborted");
+    resuming = true;
+    try {
+      await open();
+      paused = false;
+    } finally {
+      resuming = false;
+    }
+  }
+
+  async function finish() {
+    if (pausing) await pausing;
+    else if (!paused) await endPart();
+    close();
+    try {
+      // a part that was about to begin
+      if (resuming && !rec.failed) await send(asr, { type: "stop" }, "stopped");
     } catch (err) {
       rec.failed = true;
       reason ||= err.message;
@@ -524,19 +567,20 @@ export async function startLive(options) {
   }
 
   async function retryInput() {
+    const mine = ctx, over = () => stopping || pausing || ctx !== mine;
     retrying = retried = true;
     source.disconnect();
     stream.getTracks().forEach(t => t.stop());
     try {
       const next = await navigator.mediaDevices.getUserMedia({ audio: true });
-      if (stopping) return next.getTracks().forEach(t => t.stop());
+      if (over()) return next.getTracks().forEach(t => t.stop());
       stream = next;
       heard = peak = 0;
       connect();
     } catch {
-      if (!stopping) interrupted();
+      if (!over()) interrupted();
     } finally {
-      retrying = false;
+      if (ctx === mine) retrying = false;
     }
   }
 
@@ -557,9 +601,10 @@ export async function startLive(options) {
     heard += x.length;
     if (rec.failed) return;
     asr.postMessage({ type: "audio", x }, [x.buffer]);
-    rec.emit({ type: "level", rms: Math.min(1, Math.sqrt(energy / pcm.length)) });
+    rec.emit({ type: "level", rms: Math.min(1, Math.sqrt(energy / pcm.length)), seconds: rec.length / 16000 });
     if (stopping) return;
     if (rec.length >= RECORDING_LIMIT) return end("Recording stopped at the 30-minute limit.");
+    if (pausing) return;
     const silent = quiet >= QUIET;
     quiet = loudest < 0.001 ? quiet + pcm.length : 0;
     if (silent !== (quiet >= QUIET)) rec.emit({ type: "quiet", on: !silent });
@@ -570,26 +615,41 @@ export async function startLive(options) {
     if (rec.auto) autoStep(rec);
   }
 
-  try {
+  // Opens the microphone and starts a part. The model is loaded by the first one: after that, its pack may be removed.
+  async function open() {
+    const go = () => { if (stopping) throw failure("aborted"); };
+    heard = peak = quiet = 0;
+    retrying = retried = false;
     try {
-      stream = await navigator.mediaDevices.getUserMedia({
-        audio: { echoCancellation: false, noiseSuppression: false, autoGainControl: false }
-      });
+      try {
+        stream = await navigator.mediaDevices.getUserMedia({
+          audio: { echoCancellation: false, noiseSuppression: false, autoGainControl: false }
+        });
+      } catch (err) {
+        throw failure(["NotAllowedError", "SecurityError"].includes(err.name) ? "mic-denied"
+          : ["NotReadableError", "AbortError"].includes(err.name) ? "mic-busy" : "mic-missing", err.message);
+      }
+      go();
+      ctx = new AudioContext();
+      await Promise.all([ctx.resume(), ctx.audioWorklet.addModule(url("workers/mic.js")), !paused && load(rec.file)]);
+      go();
+      node = new AudioWorkletNode(ctx, "p");
+      await send(asr, { type: "start", file: rec.file, lang: rec.lang, at: rec.length }, "started");
+      go();
+      if (!paused) {
+        rec.fatal = message => {
+          rec.failed = true;
+          end(message);
+        };
+        announce(rec);
+      }
+      node.port.onmessage = chunk;
+      connect();
     } catch (err) {
-      throw failure(["NotAllowedError", "SecurityError"].includes(err.name) ? "mic-denied"
-        : ["NotReadableError", "AbortError"].includes(err.name) ? "mic-busy" : "mic-missing", err.message);
+      close();
+      throw err;
     }
-    ctx = new AudioContext();
-    await Promise.all([ctx.resume(), ctx.audioWorklet.addModule(url("workers/mic.js")), load(rec.file)]);
-    node = new AudioWorkletNode(ctx, "p");
-    await send(asr, { type: "start", file: rec.file, lang: rec.lang }, "started");
-    rec.fatal = message => {
-      rec.failed = true;
-      end(message);
-    };
-    announce(rec);
-    node.port.onmessage = chunk;
-    connect();
+    if (rec.parts.at(-1) !== rec.chunks.length) rec.parts.push(rec.chunks.length);
     let lastTick = Date.now();
     watch = setInterval(() => {
       const now = Date.now();
@@ -599,9 +659,12 @@ export async function startLive(options) {
     document.addEventListener("visibilitychange", hidden);
     window.addEventListener("pagehide", interrupted);
     ctx.onstatechange = () => { if (ctx.state !== "running") interrupted(); };
-    return { stop };
+  }
+
+  try {
+    await open();
+    return { stop, pause, resume };
   } catch (err) {
-    close();
     active = null;
     throw err;
   }
