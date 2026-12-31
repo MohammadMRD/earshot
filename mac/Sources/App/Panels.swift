@@ -297,7 +297,7 @@ struct HistoryList: View {
     @Environment(\.onGlass) private var onGlass
     /// In words, so that nobody takes it for a time of day.
     static func length(_ seconds: Double) -> String {
-      let t = Int(seconds.rounded()), h = t / 3600, m = t % 3600 / 60
+      let t = whole(seconds.rounded()), h = t / 3600, m = t % 3600 / 60
       return h > 0 ? m > 0 ? "\(h) h \(m) min" : "\(h) h" : m > 0 ? "\(m) min" : "\(max(1, t)) s"
     }
     private var preview: String {

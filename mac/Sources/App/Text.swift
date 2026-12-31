@@ -61,8 +61,10 @@ func fold(_ s: String) -> String {
   return String(out)
 }
 func megabytes(_ n: Int) -> String { String(format: n < 100_000_000 ? "%.1f MB" : "%.0f MB", Double(n) / 1e6) }
+/// Whole seconds. A damaged file can hold any number, and Int() ends the app on one it cannot hold.
+func whole(_ s: Double) -> Int { s > 0 ? Int(min(s, 1e9)) : 0 }
 func clock(_ s: Double) -> String {
-  let t = max(0, Int(s))
+  let t = whole(s)
   return t < 3600 ? String(format: "%d:%02d", t / 60, t % 60) : String(format: "%d:%02d:%02d", t / 3600, t / 60 % 60, t % 60)
 }
 

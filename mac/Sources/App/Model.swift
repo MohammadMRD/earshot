@@ -537,7 +537,7 @@ enum Panel: Hashable {
       pausing = false
       guard mode == .paused, var s = page.session, let files else { return }
       page.guess.partial = [:]
-      s.marks = s.marks?.map { $0 == pausedAt ? files.duration : $0 }  // marked before the pause knew its exact time
+      s.marks = s.marks?.map { $0 == pausedAt ? files.duration : $0 }.sorted()  // marked before the pause knew its exact time
       pausedAt = files.duration
       s.files = files; s.missing = lag > 0 ? lag : nil
       if s.pauses?.last != files.duration { s.pauses = (s.pauses ?? []) + [files.duration] }

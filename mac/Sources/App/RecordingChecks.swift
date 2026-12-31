@@ -12,6 +12,7 @@ extension Director {
     let groups = HistoryList.days([0, 0, 1, 3, 400].map { Session(at: noon - $0 * 86400, kind: .call) }, now: noon)
     expect(groups.map(\.sessions.count) == [2, 1, 1, 1] && groups[0].name == "Today" && groups[1].name == "Yesterday", "transcripts by day")
     expect([0.2, 42, 1984, 3600, 3725].map(HistoryList.Row.length) == ["1 s", "42 s", "33 min", "1 h", "1 h 2 min"], "lengths in words")
+    expect([1e30, .infinity, .nan, -1e30].map(clock) == ["277777:46:40", "277777:46:40", "0:00", "0:00"] && [1e30, .infinity, .nan, -5].map(HistoryList.Row.length).allSatisfy { !$0.isEmpty } && !HistoryList.days([Session(at: Date(timeIntervalSinceReferenceDate: 1e30), kind: .call), Session(at: Date(timeIntervalSinceReferenceDate: -1e30), kind: .call)]).isEmpty, "absurd numbers from a damaged file end nothing")
     app.openSettings(); expect(app.panel == .general, "Settings opens at its first page")
     let look = NSApp.appearance
     app.look = .dark; expect(NSApp.appearance?.name == .darkAqua && app.prefs.string(forKey: "look") == "dark", "dark, and remembered")
