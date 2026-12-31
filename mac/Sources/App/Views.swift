@@ -33,8 +33,9 @@ struct RootView: View {
           TranscriptText(page: page, guess: page.guess, player: app.player, still: still, toast: toast, clear: clear)
             .mask { VStack(spacing: 0) {
               // lines dissolve right under what floats above; behind it, half a line would only be noise
-              Color.clear.frame(height: max(0, clear.top - 6))
-              LinearGradient(colors: [.clear, .black], startPoint: .top, endPoint: .bottom).frame(height: 20)
+              // slowly at first: the tips of letters above would show as dots
+              Color.clear.frame(height: max(0, clear.top - 4))
+              LinearGradient(stops: [.init(color: .clear, location: 0), .init(color: .black.opacity(0.05), location: 0.4), .init(color: .black, location: 1)], startPoint: .top, endPoint: .bottom).frame(height: 24)
               Color.black
               LinearGradient(stops: [.init(color: .black, location: 0), .init(color: .black.opacity(0.35), location: 0.3), .init(color: .clear, location: 0.6)], startPoint: .top, endPoint: .bottom).frame(height: clear.bottom)
             } }
@@ -312,18 +313,19 @@ struct Dock: View {
   @EnvironmentObject var app: AppModel
   let call: Bool
   private var glass = GlassPreference()
+  private static let mic: CGFloat = 86  // the microphone button sits on the string, this far right of the key
   init(call: Bool) { self.call = call }
   var body: some View {
     let offer = app.offer, load = offer.flatMap { app.installs[$0.file] }, loading = load?.task != nil
     VStack(spacing: 0) {
       ZStack {
-        SoundString(motion: app.string, rings: offer == nil, open: glass.enabled)
+        SoundString(motion: app.string, rings: offer == nil, open: glass.enabled, gap: app.canMute ? Self.mic : nil)
         if call, app.mode == .live {
           HStack { Text("Others").foregroundStyle(Theme.string.color); Spacer(); Text(app.muted ? "Your microphone is off" : "Me").foregroundStyle(Theme.danger.color) }
             .font(.ui(13, 600)).padding(.horizontal, 22).offset(y: -46).transition(.opacity).accessibilityHidden(true)
         }
         Key(offer: offer, loading: loading, failed: load?.error != nil)
-        if app.canMute { MicButton(off: app.muted).offset(x: 86) }
+        if app.canMute { MicButton(off: app.muted).offset(x: Self.mic) }
       }
       .frame(height: 128)
       Group {

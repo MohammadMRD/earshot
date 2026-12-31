@@ -33,6 +33,7 @@ import EarshotCore
   var front: () -> pid_t? = { NSWorkspace.shared.frontmostApplication?.processIdentifier }
   var spot: LiveWriter.Find = { try AXSpot.focused($0) }
   var insert: (_ text: String, _ target: pid_t?, _ copyOnly: String?) async -> Insertion.Result = Insertion.insert
+  var stopping: (any Recording) async throws -> RecordingFiles = { try await $0.stop() }
   var keyIsDown: (UInt32) -> Bool = { CGEventSource.keyState(.combinedSessionState, key: CGKeyCode($0)) }
   static let tap = 0.35  // seconds; anything shorter is a slip of the finger
   static let limit = 600.0  // no hold is longer, whatever the keyboard says
@@ -178,8 +179,11 @@ import EarshotCore
   }
   /// Before quitting: one still held is dropped; a hands-free one is finished, and one being written is waited for.
   func wrapUp() async {
-    let dropped = speaking?.kind == .hold
-    if dropped { cancel() } else { interrupt("Earshot was closed.") }
+    let held = speaking.flatMap { $0.kind == .hold ? $0 : nil }, dropped = held != nil
+    if let held {
+      cancel()
+      if !held.opening { await atMost(3) { await held.settled.wait() } }  // its field gets its text back before anything else
+    } else { interrupt("Earshot was closed.") }
     var all = [Task<Void, Never>](), h = last
     while let x = h { if let t = x.task { all.append(t) }; h = x.previous }
     // a cancelled start may hang on a macOS question; writing takes as long as the core allows
@@ -197,6 +201,7 @@ import EarshotCore
     case .reset: h.words = []; h.guess = []
     case .behind(let s): h.missing = s
     case .warning(let text, _): h.warning = text
+    case .leftOpen(let side): app.leftOpen(side)
     default: break
     }
     if case .level = e { return }
@@ -211,8 +216,9 @@ import EarshotCore
   }
 
   private func run(_ h: Hold) async {
-    let me = ObjectIdentifier(h)
+    let me = ObjectIdentifier(h), writer = LiveWriter()
     open.insert(me)
+    Task { [spot] in await writer.bind(h.target, find: spot, free: h.kind == .free) }  // now, while the keyboard is where the key was pressed
     if app.mode != .starting, let now = folders() { app.prefs.set(now, forKey: "dictationStarting") }  // see start()
     let r: any Recording
     do {
@@ -226,7 +232,6 @@ import EarshotCore
     h.opening = false
     let id = r.id.uuidString
     ids.append(id)
-    let writer = LiveWriter()
     let ticks = Task {
       while !h.released.isOpen {
         try? await Task.sleep(for: .milliseconds(250))
@@ -237,8 +242,17 @@ import EarshotCore
     }
     await h.released.wait()
     ticks.cancel()
+    // The microphone first. Recognition may need half a minute to stop, and what gives a field its text back must not wait for that.
+    let stopped = Task { () -> Result<RecordingFiles, Error> in do { return .success(try await stopping(r)) } catch { return .failure(error) } }
+    await ticks.value
+    if h.cancelled {  // Escape, or quitting with the key held
+      done(h, await takeBack(writer, h), bad: true, stays: true)
+      _ = await stopped.value
+      open.remove(me)
+      return erase(id)
+    }
     var failed: Error?, files: RecordingFiles?
-    do { files = try await r.stop() } catch { failed = error }
+    switch await stopped.value { case .success(let f): files = f; case .failure(let e): failed = e }
     open.remove(me)
     await withCheckedContinuation { c in DispatchQueue.main.async { c.resume() } }  // events sent before stop() returned
     // Recognition was still behind when the core stopped waiting: read the saved sound again rather than lose words.
@@ -250,7 +264,6 @@ import EarshotCore
       }
     }
     await h.previous?.settled.wait(); h.previous = nil  // texts arrive in the order they were spoken
-    await ticks.value
     defer { erase(id) }
     if h.cancelled { return done(h, await takeBack(writer, h), bad: true, stays: true) }
     let incomplete = h.missing > 0 || failed != nil || h.warning != nil
@@ -260,7 +273,7 @@ import EarshotCore
       let lost = await takeBack(writer, h)
       return done(h, [failed.map(AppModel.explain) ?? h.warning ?? "No speech recognized.", lost].compactMap { $0 }.joined(separator: " "), bad: failed != nil || lost != nil, stays: lost != nil)
     }
-    let shown = await writer.show(final, in: h.copyOnly == nil && h.target == front() ? h.target : nil, find: spot, last: true)
+    let shown = await writer.show(final, in: h.copyOnly == nil ? front() : nil, find: spot, last: true)
     let placement = await writer.settle(shown)
     if h.cancelled { return done(h, await takeBack(writer, h), bad: true, stays: true) }
     if hold === h { keys.forgetEscape() }
@@ -268,7 +281,9 @@ import EarshotCore
     let result: Insertion.Result
     switch placement {
     case .placed: result = .inserted
-    case .copy: result = await insert(text, h.target, h.copyOnly ?? "The field could not be updated.")
+    case .copy:
+      let began = await writer.began, foreign = await writer.foreign
+      result = await insert(text, h.target, h.copyOnly ?? (began ? "The field could not be updated." : foreign ? "Text is selected where the words would go." : "The cursor is not where you started."))
     case .paste: result = await insert(text, h.target, h.copyOnly)
     }
     switch result {

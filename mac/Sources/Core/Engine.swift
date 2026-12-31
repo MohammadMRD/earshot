@@ -177,7 +177,8 @@ final class LanguageChoice {
 
 /// One live side: 16 kHz audio in, events out, for as long as the recording lasts.
 final class LiveDecoder {
-    private let choice: LanguageChoice, pool: ModelPool, side: Speaker, emit: Emit, segment: Int
+    let side: Speaker
+    private let choice: LanguageChoice, pool: ModelPool, emit: Emit, segment: Int
     private var watch: LanguageWatch?, reported = [String: Int]()
     private var model: Model, loaded: (pack: Catalog.Entry, lang: String), session: OpaquePointer?
     /// Frames heard in all, and where the session began.

@@ -30,6 +30,8 @@ public enum Source: Hashable, Sendable {
 }
 
 public enum CoreEvent: Sendable {
+  /// The recording can be muted and stopped from now on. Sent before a device is opened, so also while a start waits or hangs.
+  case opened(any Recording)
   /// Capture really started: show "Recording" only now.
   case started
   case partial(Speaker, open: [Word], tail: [Word])
@@ -50,6 +52,8 @@ public enum CoreEvent: Sendable {
   /// The recording goes on, but the user should know (device changed, one side silent, an app quit).
   /// Urgent: something is being lost, or the user has to do something about it.
   case warning(String, urgent: Bool = false)
+  /// The device of this side was told to close and has not. Nothing it hears is kept, but it may still be on.
+  case leftOpen(Speaker)
 }
 
 public enum CoreError: Error, Equatable, Sendable {
@@ -64,7 +68,7 @@ public struct RecordingFiles: Codable, Hashable, Sendable {
 
 public protocol Recording: Sendable {
   var id: UUID { get }
-  /// Ends capture, transcribes what is left, then returns. Safe to call twice.
+  /// Ends capture, transcribes what is left, then returns. Safe to call twice. The sound counts as unfinished until `SpeechCore.saved`.
   func stop() async throws -> RecordingFiles
   /// Writes this side in another installed language from where it was first heard. Earlier text stays.
   func write(_ side: Speaker, in lang: String)
@@ -82,8 +86,10 @@ public protocol SpeechCore: Sendable {
   func record(_ source: Source, lang: String, onEvent: @escaping @Sendable (CoreEvent) -> Void) async throws -> any Recording
   /// Cancel the surrounding task to abort.
   func transcribe(_ url: URL, lang: String, onEvent: @escaping @Sendable (CoreEvent) -> Void) async throws -> String
-  /// Recordings whose app quit or crashed before stop(); their audio is intact.
+  /// Recordings whose app quit or crashed before their transcript was saved; their audio is intact.
   func unfinished() async -> [RecordingFiles]
+  /// The transcript that names these files is on disk: they are not unfinished any more.
+  func saved(_ files: RecordingFiles)
 }
 
 /// Consecutive words of one speaker, for showing a call as a conversation.

@@ -70,7 +70,7 @@ import EarshotCore
     if case .progress(let p) = mode { shown = p; fill = 1 } else { fill = 0 }
   }
 
-  func draw(_ g: inout GraphicsContext, _ size: CGSize, _ scheme: ColorScheme, rings: Bool, open: Bool, clearing: Double) {
+  func draw(_ g: inout GraphicsContext, _ size: CGSize, _ scheme: ColorScheme, rings: Bool, open: Bool, clearing: Double, gap: Double? = nil) {
     let w = size.width, h = size.height, mid = h / 2, cx = w / 2
     width = w
     let line = Theme.string.rgb(scheme), voice = Theme.primary.rgb(scheme)
@@ -82,6 +82,9 @@ import EarshotCore
         .init(color: left.color(a), location: 0.499), .init(color: right.color(a), location: 0.501),
         .init(color: far.color(a * 0.7), location: 0.9), .init(color: far.color(0), location: 1)]), startPoint: .zero, endPoint: CGPoint(x: w, y: 0))
     }
+    let all = g
+    // the string ends at a button that sits on it, and goes on behind it
+    if let gap { g.clip(to: Path(ellipseIn: CGRect(x: cx + gap - 25, y: mid - 25, width: 50, height: 50)), options: .inverse) }
     if still {
       g.stroke(Path { $0.move(to: CGPoint(x: 0, y: mid)); $0.addLine(to: CGPoint(x: w, y: mid)) }, with: paint(0.7), lineWidth: 1.5)
       for (i, dir) in [(0, 1.0), (1, -1.0)] where env[i] > 0.01 {
@@ -108,6 +111,7 @@ import EarshotCore
         g.stroke(p, with: paint(wavy ? 0.95 - abs(side) * 0.5 : 0.8), style: StrokeStyle(lineWidth: side == 0 ? 1.75 : 1.25, lineJoin: .round))
       }
     }
+    g = all
     if fill > 0.01 {
       let from = w * 0.04, tip = from + w * 0.92 * shown
       var p = Path(), x = from
@@ -136,24 +140,25 @@ struct SoundString: NSViewRepresentable {
   let motion: StringMotion, rings: Bool
   var open = false  // on glass, the string goes on inside the ring
   var clearing: Double? = nil  // half the width of what sits on the string
-  private var canvas: StringCanvas { StringCanvas(motion: motion, rings: rings, open: open, clearing: clearing ?? (rings ? 46 : 100)) }
+  var gap: Double? = nil  // where a second button sits on it, right of the middle
+  private var canvas: StringCanvas { StringCanvas(motion: motion, rings: rings, open: open, clearing: clearing ?? (rings ? 46 : 100), gap: gap) }
   func makeNSView(context: Context) -> NSHostingView<StringCanvas> {
     let v = Quiet(rootView: canvas)
     v.sizingOptions = []; v.setAccessibilityElement(false)
     return v
   }
-  func updateNSView(_ v: NSHostingView<StringCanvas>, context: Context) { if v.rootView.rings != rings || v.rootView.open != open || v.rootView.clearing != canvas.clearing { v.rootView = canvas } }
+  func updateNSView(_ v: NSHostingView<StringCanvas>, context: Context) { if v.rootView.rings != rings || v.rootView.open != open || v.rootView.clearing != canvas.clearing || v.rootView.gap != gap { v.rootView = canvas } }
   private final class Quiet: NSHostingView<StringCanvas> { override func hitTest(_ p: NSPoint) -> NSView? { nil } }  // clicks go to the key
 }
 struct StringCanvas: View {
   @ObservedObject var motion: StringMotion
-  let rings: Bool, open: Bool, clearing: Double
+  let rings: Bool, open: Bool, clearing: Double, gap: Double?
   @Environment(\.colorScheme) private var scheme
   var body: some View {
     TimelineView(.animation(minimumInterval: motion.slow ? 1.0 / 15 : StringMotion.step, paused: !motion.awake)) { time in
       Canvas { g, size in
         motion.advance(to: time.date)
-        motion.draw(&g, size, scheme, rings: rings, open: open, clearing: clearing)
+        motion.draw(&g, size, scheme, rings: rings, open: open, clearing: clearing, gap: gap)
       }
     }
     .accessibilityHidden(true).ignoresSafeArea()

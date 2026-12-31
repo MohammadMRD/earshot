@@ -81,6 +81,7 @@ enum Panel: Hashable {
   private(set) lazy var updates = Updates(self)
   private(set) lazy var dictation = Dictation(app: self)
   let root: URL
+  private var unread = [URL]()  // transcripts that are there but cannot be read
   private var lag = 0.0  // the last .behind of this recording, exactly
   private var before: Session?  // what was open, to go back to when a recording or file yields nothing
   /// The transcript on disk while its sound is read again. It is replaced only by a complete new text.
@@ -98,7 +99,7 @@ enum Panel: Hashable {
     look = prefs.string(forKey: "look").flatMap(Look.init) ?? .system
     let source = prefs.string(forKey: "source") ?? "-"
     callApp = source == "-" ? nil : source
-    sessions = store?.load() ?? []
+    if let store { sessions = store.load { unread.append($0) } } else { unread = [root] }
     bar.checkSilence = { [weak self] in self?.checkSilence() }
   }
 
@@ -121,6 +122,9 @@ enum Panel: Hashable {
     dictation.start()
     apps = await core.audioApps()
     await offerUnfinished()
+    if let first = unread.first, notice == nil {
+      say("Some transcripts could not be read, so they are missing from the list. Nothing was deleted.", bad: true, [("Show in Finder", { NSWorkspace.shared.activateFileViewerSelecting([first]) })])
+    }
     updates.schedule()
   }
 
@@ -343,18 +347,21 @@ enum Panel: Hashable {
     guard !Task.isCancelled, page.session?.id == s.id else { return }
     prefs.removeObject(forKey: "dictationStarting")  // two new folders could not be told apart
     do {
-      let initial = muted
-      let r = try await core.record(callApp.map { .call(apps: $0.isEmpty ? [] : [$0], muted: initial) } ?? .microphone, lang: lang) { e in
+      _ = try await core.record(callApp.map { .call(apps: $0.isEmpty ? [] : [$0], muted: muted) } ?? .microphone, lang: lang) { e in
         DispatchQueue.main.async { MainActor.assumeIsolated { self.on(e, s.id) } }
       }
-      // cancelled while macOS was asking, or while the microphone opened: end it as soon as it can be ended
-      guard mode == .starting || mode == .live, page.session?.id == s.id else { return await discard(r) }
-      if call && muted != initial { r.mute(muted) }
-      recording = r; page.session?.recording = r.id
     } catch {
-      guard page.session?.id == s.id, mode == .starting else { return }
-      drop(); fail(error, recording: true)
+      // also after .started: nothing is being recorded then
+      guard page.session?.id == s.id, mode == .starting || mode == .live else { return }
+      recording = nil; drop(); fail(error, recording: true)
     }
+  }
+  /// Comes before anything is captured, so that Mute and Stop reach the recording however long its start takes.
+  private func opened(_ r: any Recording, _ id: UUID) {
+    // cancelled while macOS was asking: end it as soon as it can be ended
+    guard mode == .starting, page.session?.id == id else { Task { await discard(r) }; return }
+    recording = r; page.session?.recording = r.id
+    if canMute { r.mute(muted) }
   }
   private func discard(_ r: any Recording) async {
     _ = try? await r.stop()
@@ -379,7 +386,6 @@ enum Panel: Hashable {
       if let r { await discard(r) }
       return
     }
-    if recording == nil { await recordTask?.value }  // .started comes a moment before record() returns
     guard mode == .live, let recording else { return }
     withAnimation(Theme.key) { mode = .stopping }
     pending = [:]; withdraw { $0.priority != .failure && $0.priority != .quiet }
@@ -422,7 +428,7 @@ enum Panel: Hashable {
   private func finish() {
     page.guess.partial = [:]; page.live = false
     withAnimation(Theme.key) { mode = .idle; muted = false; done = true; startedAt = nil; behind = 0 }
-    if let s = page.session { keep(s); player.open(s) }
+    if let s = page.session { keep(s); player.open(s); done = unsaved.isEmpty && s.missing == nil }
     for sp in Speaker.allCases { string.level(sp, 0) }
     string.pluck()
     updates.schedule(); updates.offer()
@@ -437,6 +443,11 @@ enum Panel: Hashable {
   }
 
   private func on(_ e: CoreEvent, _ id: UUID, as side: Speaker? = nil, share: (Double, Double) = (0, 1)) {
+    switch e {
+    case .opened(let r): return opened(r, id)
+    case .leftOpen(let side): return leftOpen(side)  // true of this Mac, whichever recording is shown
+    default: break
+    }
     guard page.live, page.session?.id == id, (side != nil) == (mode == .file) else { return }
     switch e {
     case .started: if mode == .starting { lastSpeech = now(); remindAt = lastSpeech + 300; startedAt = Date(); withAnimation(Theme.key) { mode = .live } }
@@ -458,6 +469,7 @@ enum Panel: Hashable {
       guard let p = packs.first(where: { $0.file == file }), !p.installed else { return }
       if mode == .live, !asked.insert("missing-\(file)").inserted { return }
       say("This sounds like \(langName(l)), which is not downloaded yet.", priority: mode == .live ? .missing : .quiet, file: file, [("Download \(megabytes(p.bytes))", { [weak self] in if self?.mode != .live { self?.open(.languages) }; self?.install(file) })])
+    case .opened, .leftOpen: break
     case .progress(let p): progress = share.0 + p * (share.1 - share.0)
     case .behind(let s): lag = s; if abs(s - behind) >= 1 || s == 0 { behind = s }
     case .otherLanguage(let sp, let l, let file): suggest(sp, l, file)
@@ -469,6 +481,9 @@ enum Panel: Hashable {
       let quit = mode == .live && text.hasSuffix(" quit. Recording goes on.")
       say(text, priority: urgent || quit ? .urgent : .quiet, quit ? [stopAction] : [])
     }
+  }
+  func leftOpen(_ side: Speaker) {
+    say(side == .me ? "The microphone did not close. Nothing it hears is kept, but only quitting Earshot is sure to turn it off." : "macOS did not close the sound of the other apps. Nothing of it is kept, but only quitting Earshot is sure to end it.", bad: true, priority: .urgent)
   }
   private func edit(_ sp: Speaker, _ change: (inout [Word]) -> Void) {
     guard var s = page.session else { return }
@@ -514,12 +529,14 @@ enum Panel: Hashable {
 
   // ---- a recording cut short by a crash ----
   private func offerUnfinished() async {
+    let found = await core.unfinished()
+    // looked at only now: some may have been saved or erased meanwhile
     let known = Set(sessions.compactMap { $0.files?.me.standardizedFileURL.path })
-    let left = await core.unfinished().filter { !known.contains($0.me.standardizedFileURL.path) && !declined.contains($0.me.path) && !dictation.owns($0.me) }
+    let left = found.filter { !known.contains($0.me.standardizedFileURL.path) && !declined.contains($0.me.path) && !dictation.owns($0.me) && FileManager.default.fileExists(atPath: $0.me.path) }
     guard let f = left.first, mode == .idle, notice == nil else { return }
     let folder = f.me.deletingLastPathComponent()
     let day = (try? f.me.resourceValues(forKeys: [.creationDateKey]))?.creationDate?.formatted(date: .abbreviated, time: .shortened)
-    say("Earshot closed during a recording\(day.map { " on \($0)" } ?? ""). Its \(clock(f.duration)) of audio is safe.", [
+    say("Earshot closed before a recording\(day.map { " on \($0)" } ?? "") was saved. Its \(clock(f.duration)) of audio is safe.", [
       ("Transcribe", { [weak self] in self?.recover(f) }),
       ("Discard", { [weak self] in throwAway(folder); self?.dismissNotice(); Task { await self?.offerUnfinished() } })])
     offered = f
@@ -559,7 +576,7 @@ enum Panel: Hashable {
     var failed = unsaved
     for id in ids.union(unsaved) {
       guard let s = sessions.first(where: { $0.id == id }) else { failed.remove(id); continue }
-      do { guard let store else { throw CocoaError(.fileWriteUnknown) }; try store.save(s); failed.remove(id) } catch { failed.insert(id) }
+      do { guard let store else { throw CocoaError(.fileWriteUnknown) }; try store.save(s); failed.remove(id); if let f = s.files { core.saved(f) } } catch { failed.insert(id) }
     }
     if failed != unsaved { withAnimation(Theme.row) { unsaved = failed } }
   }
@@ -613,6 +630,16 @@ enum Panel: Hashable {
   func exportUnsaved() { if let s = sessions.first(where: { unsaved.contains($0.id) }) { export(s) } }
   func reveal(_ s: Session) { NSWorkspace.shared.activateFileViewerSelecting([s.files?.me, s.files?.others].compactMap { $0 }) }
 
+  enum Unsaved { case again, stay, leave }
+  /// Before quitting. False: the user stays, because a transcript could not be saved.
+  func mayQuit(_ ask: (String) -> Unsaved) async -> Bool {
+    await wrapUp()
+    if !unsaved.isEmpty { retrySaving() }
+    while let s = sessions.first(where: { unsaved.contains($0.id) }) {
+      switch ask(s.name) { case .again: retrySaving(); case .stay: return false; case .leave: return true }
+    }
+    return true
+  }
   /// Before quitting: finish the recording, and let a pending deletion happen.
   func wrapUp() async {
     async let spoken: Void = dictation.wrapUp()

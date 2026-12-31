@@ -22,7 +22,7 @@ final class Box<T>: @unchecked Sendable {
     var get: T { update { $0 } }
 }
 final class Log: @unchecked Sendable {
-    let urgent = Box([String]())
+    let urgent = Box([String]()), leftOpen = Box([Speaker]()), opened = Box<(any Recording)?>(nil)
     let words = Box([Speaker: [Word]]()), starts = Box(0), resets = Box(0), warnings = Box([String]()), behind = Box(0.0)
     func emit(_ e: CoreEvent) {
         switch e {
@@ -33,6 +33,8 @@ final class Log: @unchecked Sendable {
             warnings.update { $0.append(text) }
             if act { urgent.update { $0.append(text) } }
         case .behind(let s): behind.update { $0 = s }
+        case .leftOpen(let s): leftOpen.update { $0.append(s) }
+        case .opened(let r): opened.update { $0 = r }
         case .commit(let s, let w): words.update { $0[s, default: []].append(contentsOf: w) }
         default: break
         }
@@ -174,7 +176,7 @@ func gaps(_ store: Store) throws {
             if minute < 600 { try require(try t.read(from: f + 2000, count: 16000).allSatisfy { $0 == 0 }, "Gap is not silent") }
         }
     }
-    print("PASS gaps: 10-hour timeline over 48, 44.1 and 16 kHz, silence filled in, one", Track.length(me.url) * 2 / 1_000_000, "MB file")
+    print("PASS gaps: 10-hour timeline over 48, 44.1 and 16 kHz, silence filled in, one", try Track.length(me.url) * 2 / 1_000_000, "MB file")
 }
 
 func child(_ args: [String]) throws -> Process {
@@ -325,7 +327,14 @@ func simulated(_ core: LiveCore) async throws {
     let first = try other.read(from: 0, count: 320)
     try require(first.allSatisfy { $0 == 0 } && me.state.count == other.state.count, "Two-track alignment")
     for s in Speaker.allCases { try require(log.text(s).lowercased().contains("speech"), "Live transcript for \(s): \(log.text(s))") }
-    try require(!fm.fileExists(atPath: rec.journal.marker.path), "Finished recording still marked open")
+    // The text is only in memory: until it is saved, a crash or a full disk must still leave an offer.
+    var offered = await core.unfinished()
+    try require(offered == [files.0], "Finished but not saved, and not offered: \(offered)")
+    core.saved(RecordingFiles(me: files.0.me.deletingLastPathComponent().appendingPathComponent("deeper/me.caf"), others: nil, duration: 1))
+    offered = await core.unfinished()
+    try require(offered == [files.0], "Another file took the marker away")
+    core.saved(files.0); offered = await core.unfinished()
+    try require(offered.isEmpty && !fm.fileExists(atPath: rec.journal.marker.path) && fm.fileExists(atPath: files.0.me.path), "Saved recording still offered")
     print("PASS simultaneous speakers, injected 48→32 kHz device change, disk backlog drained,", files.0.duration, "seconds")
 }
 
@@ -365,7 +374,7 @@ func dictation(_ core: LiveCore) async throws {
     let files = try await call.stop()
     // The call's own files must hold exactly what was played, without a gap.
     for t in call.journal.tracks.values {
-        let y = try t.read(from: 0, count: Track.length(t.url))
+        let y = try t.read(from: 0, count: try Track.length(t.url))
         var best = Double.infinity, shift = 0
         for s in 0..<4000 where s + voiceLoop.count - 400 <= y.count {
             var e = 0.0
@@ -468,14 +477,14 @@ final class Partly: SoundSource, @unchecked Sendable {
             for k in 0... { if stopped.get { return }; t.writer.async { t.append(tone(300, 16000, from: 0, count: 160), rate: 16000, at: begin + Double(k) / 100) }; usleep(10000) }
         } }
     }
-    func mute(_ on: Bool) {}
-    func stop() { stopped.update { $0 = true } }
+    func mute(_ on: Bool) -> Bool { true }
+    func stop(_ side: Speaker) -> Bool { stopped.update { $0 = true }; return true }
 }
 /// The last device block is still in flight when the user presses mute.
 final class CallInput: SoundSource, @unchecked Sendable {
     let me: Track, other: Track
     var onStop: (@Sendable () -> Void)?
-    let changes = Box([Bool]()), pending = Box<(@Sendable () -> Void)?>(nil)
+    let closed = Box(Set<Speaker>()), changes = Box([Bool]()), pending = Box<(@Sendable () -> Void)?>(nil)
     init(_ journal: Journal) { me = journal.tracks[.me]!; other = journal.tracks[.others]! }
     func start() {
         changes.update { $0.append(me.muted) }
@@ -483,11 +492,12 @@ final class CallInput: SoundSource, @unchecked Sendable {
             track.writer.sync { track.append([Float](repeating: 0.1, count: 1600), rate: 16000, at: track.origin) }
         }
     }
-    func mute(_ on: Bool) {
+    func mute(_ on: Bool) -> Bool {
         if on { pending.update { let block = $0; $0 = nil; return block }?() }
         changes.update { $0.append(on) }
+        return true
     }
-    func stop() { onStop?() }
+    func stop(_ side: Speaker) -> Bool { closed.update { _ = $0.insert(side) }; if side == .me { onStop?() }; return true }
 }
 
 private func until(_ condition: () -> Bool, _ why: String) async throws {
@@ -604,7 +614,8 @@ func boundedStop(_ core: LiveCore) async throws {
     async let a = rec.stop(), b = rec.stop()
     let (files, same) = try await (a, b)
     try require(files == same && files.duration == 1 && captureTime() - start < 5, "Hung driver blocked stop or changed length")
-    try require((levels.get.max() ?? 1) < 0.14 && !fm.fileExists(atPath: rec.journal.marker.path), "Post-stop sound or unsafe marker")
+    try require((levels.get.max() ?? 1) < 0.14, "Post-stop sound")
+    try require(log.leftOpen.get == [.me] && (rec.source as? CallInput)?.closed.get == [.me, .others], "A microphone that hangs: reported \(log.leftOpen.get)")
     try await another()
     release.signal()
     try await until({ done.get }, "Driver never closed")
@@ -628,6 +639,7 @@ func boundedStop(_ core: LiveCore) async throws {
             let saved = try await call.stop()
             try require(!blocked && Track.length(saved.me) == 3200 && Track.length(saved.others!) == 3200 && (try pcm(saved.me))[800] > 0.12, "Slow writer lost audio")
         } catch CoreError.engine where blocked {
+            core.saved(RecordingFiles(me: track.url, others: nil, duration: 0.2))
             try require(fm.fileExists(atPath: call.journal.marker.path), "Failed save dropped marker")
         }
         try require(captureTime() - before < 4, "Writer blocked stop")
@@ -660,6 +672,122 @@ func boundedStop(_ core: LiveCore) async throws {
     print("PASS bounded stop: driver, slow and stuck writers, recovery, stuck reader, concurrent stop and next recordings")
 }
 
+/// Stands in for one device. Counts how many are open.
+final class Line: Device, @unchecked Sendable {
+    let open: Box<Int>, gate: DispatchSemaphore?
+    init(_ open: Box<Int>, hangs gate: DispatchSemaphore? = nil) { self.open = open; self.gate = gate; open.update { $0 += 1 } }
+    var heard: Double { captureTime() }
+    func takeLost() -> Int { 0 }
+    func stop() -> Bool { gate?.wait(); open.update { $0 -= 1 }; return true }
+}
+/// Devices that hang while they open or close. Real ones are never touched.
+func hanging(_ core: LiveCore) async throws {
+    func folders() throws -> Int { try fm.contentsOfDirectory(atPath: core.store.recordings.path).count }
+    let voice = [Float](repeating: 0.1, count: 1600)
+    func sound(_ tracks: [Track]) { for t in tracks { t.writer.sync { t.append(voice, rate: 16000, at: t.origin) } } }
+    /// Runs start() of the real device code with these devices. `hang`: the microphone hangs while it opens.
+    func record(_ log: Log, mics: Box<Int>, taps: Box<Int>, hang: DispatchSemaphore? = nil, closing: DispatchSemaphore? = nil, heard: Bool = false, asks: Box<Bool>? = nil, startTime: Double = 10) -> Task<DiskRecording, Error> {
+        Task.detached {
+            try DiskRecording(pool: core.pool, sides: Speaker.allCases, lang: "en", drainTime: 1, startTime: startTime, wait: 1, emit: { log.emit($0) }) { journal, emit in
+                Hardware(journal, selected: [], allowed: { asks?.get == true ? nil : true }, openMic: { _, _, _, _ in
+                    if heard { sound([journal.tracks[.me]!]) }
+                    hang?.wait()
+                    if !heard { sound([journal.tracks[.me]!]) }
+                    return Line(mics, hangs: closing)
+                }, openTap: { _, _, _, _ in
+                    let line = Line(taps)
+                    while asks?.get == true { usleep(10000) }
+                    sound([journal.tracks[.others]!]); return line
+                }, emit: emit)
+            }
+        }
+    }
+    // The microphone hangs while it opens, before any sound: the start ends by itself, closes the tap and says what is left.
+    var log = Log(), mics = Box(0), taps = Box(0), gate = DispatchSemaphore(value: 0), t0 = captureTime()
+    do { _ = try await record(log, mics: mics, taps: taps, hang: gate, startTime: 0.5).value; throw Failure("A start that hangs returned") } catch CoreError.engine {}
+    try require(captureTime() - t0 < 3 && taps.get == 0 && log.leftOpen.get == [.me] && log.starts.get == 0, "Hanging start: \(captureTime() - t0) s, taps \(taps.get), \(log.leftOpen.get)")
+    try require(try folders() == 0, "A start that hung left its folder")
+    gate.signal(); try await until({ mics.get == 0 }, "The late microphone stayed open")
+    // It hangs, but sound arrives. The handle is there from the first moment: mute and stop work while start() has not returned.
+    log = Log(); gate = DispatchSemaphore(value: 0)
+    let heard = record(log, mics: mics, taps: taps, hang: gate, heard: true)
+    try await until({ log.starts.get == 1 }, "No sound")
+    guard let early = log.opened.get as? DiskRecording else { throw Failure(".started came without a recording to stop") }
+    early.mute(true)
+    try require(early.journal.tracks[.me]!.muted, "Mute did nothing")
+    try await until({ log.leftOpen.get == [.me] }, "A microphone that is still open after mute was not reported")
+    t0 = captureTime()
+    let files = try await early.stop()
+    try require(captureTime() - t0 < 8 && files.duration > 1 && taps.get == 0 && log.leftOpen.get == [.me, .me], "Stop during a start that hangs: \(captureTime() - t0) s, taps \(taps.get), \(log.leftOpen.get)")
+    let same = try await heard.value
+    try require(same === early, "Another recording came back")
+    gate.signal(); try await until({ mics.get == 0 }, "The late microphone stayed open after stop")
+    try fm.removeItem(at: files.me.deletingLastPathComponent())
+    // Muted before the microphone has opened: it does not open, and nobody waits for it or warns.
+    log = Log(); let asks = Box(true)
+    let muting = record(log, mics: mics, taps: taps, asks: asks)
+    try await until({ log.opened.get != nil }, "No handle while macOS asks")
+    log.opened.get!.mute(true); asks.update { $0 = false }
+    let quiet = try await muting.value
+    try require(mics.get == 0 && taps.get == 1 && log.starts.get == 1 && log.warnings.get.isEmpty && log.leftOpen.get.isEmpty, "Mute before the microphone: \(mics.get) open, \(log.warnings.get), \(log.leftOpen.get)")
+    try fm.removeItem(at: try await quiet.stop().me.deletingLastPathComponent())
+    // macOS asks the user: that may take longer than the limit, and stopping meanwhile ends the start and reports nothing.
+    log = Log(); asks.update { $0 = true }
+    let asked = record(log, mics: mics, taps: taps, asks: asks, startTime: 0.3)
+    try await Task.sleep(nanoseconds: 1_000_000_000)
+    try require(log.opened.get != nil && (try folders()) == 1, "The question to the user counted as hanging")
+    _ = try? await log.opened.get!.stop()
+    do { _ = try await asked.value; throw Failure("A stopped start returned a recording") } catch is CancellationError {}
+    asks.update { $0 = false }
+    try await until({ taps.get == 0 }, "The tap opened after the answer stayed open")
+    try require(mics.get == 0 && log.leftOpen.get.isEmpty && (try folders()) == 0, "After the answer: \(mics.get) open, \(log.leftOpen.get), \(try folders()) folders")
+    // The microphone hangs while it closes: the tap closes at once, and stop() says so but keeps the sound.
+    log = Log(); gate = DispatchSemaphore(value: 0)
+    let rec = try await record(log, mics: mics, taps: taps, closing: gate).value
+    async let stopped = rec.stop()
+    try await Task.sleep(nanoseconds: 300_000_000)
+    try require(taps.get == 0, "The tap waited for the microphone")
+    let kept = try await stopped
+    try require(kept.duration > 0.05 && log.leftOpen.get == [.me], "Reported \(log.leftOpen.get), kept \(kept.duration) s")
+    gate.signal(); gate.signal()
+    try fm.removeItem(at: kept.me.deletingLastPathComponent())
+    print("PASS hanging devices: a start ends by itself, mute and stop work before it returns, one device never keeps the other open, and what stays open is said")
+}
+/// The last frame is read but the last words never come: that is not the whole text.
+func unfinishedText(_ core: LiveCore) async throws {
+    let log = Log(), x = try pcm(english), tries = Box(0)
+    let rec = try DiskRecording(pool: core.pool, sides: Speaker.allCases, lang: "en", end: { d in
+        if tries.update({ $0 += 1; return $0 }) > 0, d.side == .others { throw CoreError.engine("test") }
+        try d.finish()
+    }, clock: { 0 }) { log.emit($0) }
+    for t in rec.journal.tracks.values { t.writer.sync { t.append(x, rate: 16000, at: 0) } }
+    _ = try await rec.stop()
+    try require(log.behind.get > 0 && log.urgent.get.last?.contains("incomplete") == true, "Finishing failed, behind \(log.behind.get): \(log.urgent.get)")
+    try require(log.text(.me).lowercased().contains("today"), "The other side: " + log.text(.me))
+    print("PASS unfinished text: a side whose recognition cannot finish leaves the text marked incomplete")
+}
+/// Recovery meets a file whose length the folder does not tell: a link.
+func unequal(_ core: LiveCore) async throws {
+    func make(_ me: Int, _ others: Int) throws -> URL {
+        let dir = core.store.recordings.appendingPathComponent(UUID().uuidString)
+        try fm.createDirectory(at: dir, withIntermediateDirectories: true)
+        for (name, n) in [("me", me), ("others", others)] { try (Track.header + Data(count: n * 2)).write(to: dir.appendingPathComponent(name + ".caf")) }
+        try Data().write(to: dir.appendingPathComponent("open"))
+        return dir
+    }
+    let link = try make(32000, 16000), long = core.store.root.appendingPathComponent("long.caf"), me = link.appendingPathComponent("me.caf")
+    try fm.moveItem(at: me, to: long); try fm.createSymbolicLink(at: me, withDestinationURL: long)
+    var found = await core.unfinished()
+    try require(try Track.length(long) == 32000 && Track.length(link.appendingPathComponent("others.caf")) == 32000 && found.first?.duration == 2, "Recovery cut the longer track to \(try Track.length(long)) frames")
+    // Not readable at all: left alone, and the other side is still offered.
+    try fm.removeItem(at: link)
+    let closed = try make(32000, 16000), shut = closed.appendingPathComponent("me.caf")
+    try fm.setAttributes([.posixPermissions: 0o200], ofItemAtPath: shut.path)
+    found = await core.unfinished()
+    try fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: shut.path)
+    try require(try Track.length(shut) == 32000 && found.count == 1, "A track that cannot be read was cut to \(try Track.length(shut)) frames")
+    print("PASS unequal tracks: recovery only ever makes a track longer, and leaves one alone that it cannot read")
+}
 func missingSide(_ core: LiveCore) async throws {
     for works in Speaker.allCases {
         let log = Log(), t0 = captureTime()
@@ -930,6 +1058,9 @@ func benchmark(_ core: LiveCore) async throws {
                 try await fileTest(core, lang: "auto", url: clip)
             case "tapped": try await fileTest(core, lang: "fa", url: URL(fileURLWithPath: args[3]))
             case "boundedStop": try await boundedStop(core)
+            case "hanging": try await hanging(core)
+            case "unfinished": try await unfinishedText(core)
+            case "unequal": try await unequal(core)
             case "callMute": try await callMute(core)
             case "call": try await simulated(core)
             case "dictation": try await dictation(core)

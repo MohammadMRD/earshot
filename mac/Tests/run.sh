@@ -21,7 +21,7 @@ one() {
   printf '%s\n   (%s, %d s)\n' "$out" "$1" $((SECONDS - t)); return $code
 }
 export -f one
-tests=("$@"); [[ $# -gt 0 ]] || tests=(turns gaps full downloads drift files call callMute boundedStop crashed renewals long late muted failing idle missing ring owners patience removed race write chosen languages)
+tests=("$@"); [[ $# -gt 0 ]] || tests=(turns gaps full downloads drift files call callMute boundedStop hanging unfinished unequal crashed renewals long late muted failing idle missing ring owners patience removed race write chosen languages)
 status=0
 printf '%s\n' "${tests[@]}" | xargs -P 4 -I{} bash -c 'one {}' || status=1
 if [[ $# -eq 0 ]]; then

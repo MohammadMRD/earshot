@@ -43,9 +43,12 @@ struct Store: Sendable {
     try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
   }
   private func file(_ id: UUID) -> URL { folder.appending(path: "\(id.uuidString).json") }
-  func load() -> [Session] {
-    let files = (try? FileManager.default.contentsOfDirectory(at: folder, includingPropertiesForKeys: nil)) ?? []
-    return files.filter { $0.pathExtension == "json" }.compactMap { try? JSONDecoder().decode(Session.self, from: Data(contentsOf: $0)) }.sorted { $0.at > $1.at }
+  /// `failed` gets what is there but cannot be read: that must not look like an empty history.
+  func load(_ failed: (URL) -> Void = { _ in }) -> [Session] {
+    guard let files = try? FileManager.default.contentsOfDirectory(at: folder, includingPropertiesForKeys: nil) else { failed(folder); return [] }
+    return files.filter { $0.pathExtension == "json" }.compactMap { f in
+      do { return try JSONDecoder().decode(Session.self, from: Data(contentsOf: f)) } catch { failed(f); return nil }
+    }.sorted { $0.at > $1.at }
   }
   /// For the checks: what is really on disk.
   static func read(_ root: URL) -> [Session] { (try? Store(root: root))?.load() ?? [] }

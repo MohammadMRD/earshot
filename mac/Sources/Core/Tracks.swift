@@ -161,7 +161,7 @@ final class Track: @unchecked Sendable {
             do {
                 try output.synchronize()
                 try output.close()
-                guard Self.length(url) == count else { throw CoreError.decode }
+                guard try Self.length(url) == count else { throw CoreError.decode }
             } catch { lock.withLock { fault = fault ?? mapError(error) } }
             lock.withLock { ended = true }
         }
@@ -179,13 +179,15 @@ final class Track: @unchecked Sendable {
         }
         return x.map { Float(Int16(littleEndian: $0)) / 32768 }
     }
-    static func length(_ url: URL) -> Int {
-        let bytes = ((try? fm.attributesOfItem(atPath: url.path))?[.size] as? Int) ?? 0
-        return max(0, bytes - header.count) / 2
+    static func length(_ url: URL) throws -> Int {
+        let file = try FileHandle(forReadingFrom: url)
+        defer { try? file.close() }
+        return try length(file)
     }
+    static func length(_ file: FileHandle) throws -> Int { max(0, Int(try file.seekToEnd()) - header.count) / 2 }
 }
 
-/// A recording's folder. The file "open" is there until stop() has finished, and locked while its app lives.
+/// A recording's folder. The file "open" is there until the transcript is saved, and locked while its sound is being written.
 final class Journal: @unchecked Sendable {
     let id = UUID(), dir: URL, marker: URL, tracks: [Speaker: Track]
     private let lockFile: FileHandle
@@ -203,11 +205,11 @@ final class Journal: @unchecked Sendable {
             tracks = made
         } catch { try? fm.removeItem(at: dir); throw error }
     }
-    /// Release only once writers are finished. A failed stop leaves the marker for recovery.
+    /// Release only once writers are finished.
     func release() { try? lockFile.close() }
     static func files(_ dir: URL) -> RecordingFiles? {
         let me = dir.appendingPathComponent("me.caf"), other = dir.appendingPathComponent("others.caf")
-        let count = max(Track.length(me), Track.length(other))
+        let count = max((try? Track.length(me)) ?? 0, (try? Track.length(other)) ?? 0)
         guard fm.fileExists(atPath: me.path), count > 0 else { return nil }
         return RecordingFiles(me: me, others: fm.fileExists(atPath: other.path) ? other : nil, duration: Double(count) / 16000)
     }
@@ -219,14 +221,21 @@ final class Journal: @unchecked Sendable {
             guard flock(h.fileDescriptor, LOCK_EX | LOCK_NB) == 0, let saved = files(dir) else { return nil }
             // A crash can beat the next silence padding tick, even before the first
             // microphone sample. Complete the silent tail while holding the journal lock.
-            if let other = saved.others {
-                let frames = Track.length(other)
-                if Track.length(saved.me) < frames, let file = try? FileHandle(forWritingTo: saved.me) {
-                    try? file.truncate(atOffset: UInt64(Track.header.count + frames * 2))
-                    try? file.close()
-                }
+            // A file whose length cannot be read is left alone: setting it could cut its sound.
+            let frames = Int((saved.duration * 16000).rounded())
+            for url in [saved.me, saved.others].compactMap({ $0 }) {
+                guard let file = try? FileHandle(forWritingTo: url) else { continue }
+                if let count = try? Track.length(file), count < frames { try? file.truncate(atOffset: UInt64(Track.header.count + frames * 2)) }
+                try? file.close()
             }
             return saved
         }
+    }
+    /// Leaves the marker while the sound is still being written.
+    static func saved(_ dir: URL) {
+        let marker = dir.appendingPathComponent("open")
+        guard let h = try? FileHandle(forReadingFrom: marker) else { return }
+        defer { try? h.close() }
+        if flock(h.fileDescriptor, LOCK_EX | LOCK_NB) == 0 { try? fm.removeItem(at: marker) }
     }
 }

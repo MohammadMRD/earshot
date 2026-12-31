@@ -55,7 +55,16 @@ final class Delegate: NSObject, NSApplicationDelegate {
       q.addButton(withTitle: "Stop and Quit"); q.addButton(withTitle: "Keep Recording")
       if q.runModal() != .alertFirstButtonReturn { return .terminateCancel }
     }
-    Task { await app.wrapUp(); a.reply(toApplicationShouldTerminate: true) }
+    Task {
+      let quit = await app.mayQuit { name in
+        let q = NSAlert()
+        q.messageText = "“\(name)” is not saved"
+        q.informativeText = "There may be no space on this Mac. Free some, then try again. What is not saved is lost when Earshot quits; recorded sound stays on this Mac."
+        for b in ["Try Again", "Don’t Quit", "Quit Anyway"] { q.addButton(withTitle: b) }
+        return switch q.runModal() { case .alertFirstButtonReturn: .again; case .alertThirdButtonReturn: .leave; default: .stay }
+      }
+      a.reply(toApplicationShouldTerminate: quit)
+    }
     return .terminateLater
   }
 }
@@ -217,6 +226,7 @@ struct BarMenu: View {
     func expect(_ ok: Bool, _ what: String) { print(ok ? "ok  " : "FAIL", what); if !ok { bad += 1 } }
     await checkUpdates(expect)
     await checkRecording(expect)
+    await checkStops(expect)
     final class Field: Spot, @unchecked Sendable {
       private let lock = NSLock()
       private var contents: String, available = true
@@ -237,6 +247,7 @@ struct BarMenu: View {
         let s = text as NSString, n = min(count, from)
         return Around(cursor: from, before: s.substring(with: NSRange(location: from - n, length: n)), selected: s.substring(with: NSRange(location: from, length: to - from)), after: s.substring(from: to).first)
       }
+      func same(_ other: Spot) -> Bool { other === self }
       func write(_ delete: Int, _ value: String, seen: Around) -> Bool {
         beforeWrite?()
         guard around(seen.before.utf16.count)?.matches(seen) == true else { return false }
@@ -272,6 +283,8 @@ struct BarMenu: View {
     f = Field("keep this", 0, 4); l = live(f); l.show(w("one")); f.write(0, "x"); time += 2; l.show(w("one two")); time += 2; l.show(w("one two"))
     expect(l.undo() == "keep", "also when typing has moved the words on")
     f = Field("keep this", 0, 4); l = live(f); l.show(w("one")); expect(l.undo() == nil && f.text == "keep this", "and nothing is handed over when it is back")
+    f = Field("keep this", 0, 4); l = live(f); l.show(w("one")); f.takes = false
+    expect(l.undo() == "keep" && f.text == "one this", "an editor that accepts the undo and changes nothing does not count as put back")
     f = Field(); l = live(f); l.show(w("a😀")); l.show(w("a😁")); expect(f.text == "a😁" && f.deleted == 2, "keeps surrogate pairs together")
     l.show(w("👩‍💻")); f.deleted = 0; l.show(w("👩‍🔬")); expect(f.deleted == 5, "keeps joined emoji together")
     l.show(w("كَ")); f.deleted = 0; l.show(w("كُ")); expect(f.text == "كُ" && f.deleted == 2, "keeps accents with letters")
@@ -463,7 +476,39 @@ struct BarMenu: View {
     let gone = Field("replace", 0, 7); d.spot = { _ in gone }
     d.press(); await wait(1.6); gone.readable = false; d.cancel(); await d.wrapUp()
     if case .said(let m, _) = d.phase { expect(typed == ["replace"] && m.contains("copied"), "a selection Escape cannot put back is copied, and the panel says so") } else { expect(false, "a selection Escape cannot put back is copied, and the panel says so") }
-    d.close(); typed = []; d.spot = { $0 == front ? held : otherField }
+    d.close(); typed = []
+    // quitting with the key held, while recognition takes long to stop
+    let slow = Field("replace", 0, 7); d.spot = { _ in slow }
+    d.stopping = { r in try? await Task.sleep(for: .seconds(5)); return try await r.stop() }
+    d.press(); await wait(1.6); let quit = Date(), spoken = slow.text; await d.wrapUp()
+    expect(spoken != "replace" && slow.text == "replace" && typed.isEmpty && Date().timeIntervalSince(quit) < 4.5, "quitting with the key held puts the selection back before it leaves, whatever recognition does")
+    d.stopping = { try await $0.stop() }; while FakeCore.running > 0 { await wait(0.1) }; await wait(0.8)
+    // the key is pressed in one app, and another comes to the front before the first word
+    let mine = Field("mine", 0, 4), theirs = Field("theirs", 0, 6); var ahead = front
+    d.spot = { $0 == front ? mine : theirs }; d.front = { ahead }
+    d.press(); await wait(0.15); ahead = 43; await wait(1.8)
+    expect(theirs.text == "theirs" && mine.text == "mine", "words never go to an app that came to the front after the press")
+    d.release(); await d.wrapUp()
+    expect(theirs.text == "theirs" && mine.text == "mine" && typed.count == 1 && only != nil, "its selection stays, and the text is only copied")
+    d.close(); typed = []
+    d.spot = { _ in nil }; d.press(); await wait(1); core.latest?.send(.leftOpen(.me)); await wait(0.2)
+    expect(app.notice?.text.contains("microphone did not close") == true, "a microphone that a dictation could not close is said in the window")
+    d.cancel(); await d.wrapUp(); app.closeNotice()
+    // hands-free: the shortcut first, then a click into the field that is meant
+    let origin = Field("one"), clicked = Field(); ahead = front; d.spot = { $0 == front ? origin : clicked }
+    d.toggle(); await wait(0.15); ahead = 43; await wait(1.8)
+    expect(!clicked.text.isEmpty && origin.text == "one", "hands-free: the words go to the field that has the keyboard when they come")
+    d.toggle(); await d.wrapUp(); expect(clicked.text.hasSuffix(" ") && origin.text == "one" && typed.isEmpty, "hands-free: and stay there to the end")
+    let chosen = Field("theirs", 0, 6); ahead = front; d.spot = { $0 == front ? origin : chosen }
+    d.toggle(); await wait(0.15); ahead = 43; await wait(1.8); d.toggle(); await d.wrapUp()
+    expect(chosen.text == "theirs" && origin.text == "one" && typed.count == 1 && only != nil, "hands-free: but never over something selected there, then the text is only copied")
+    d.close(); typed = []
+    // no field has the keyboard at the press: the first one without a selection is right
+    final class Flag: @unchecked Sendable { var on = false }
+    let arriving = Field(), there = Flag(); ahead = front; d.spot = { _ in there.on ? arriving : nil }
+    d.press(); await wait(0.15); there.on = true; ahead = 43; await wait(1.8); d.release(); await d.wrapUp()
+    expect(arriving.text.hasSuffix(" ") && typed.isEmpty, "no field at the press: the first one without a selection takes the words")
+    d.close(); typed = []; d.front = { front }; d.spot = { $0 == front ? held : otherField }
     d.toggle(); await wait(1.6); expect(!held.text.isEmpty && held.text != "replace", "hands-free writes while listening")
     d.front = { 43 }; d.toggle(); await d.wrapUp()
     expect(held.text.hasSuffix(" ") && otherField.text.isEmpty && typed.isEmpty, "finishes in the original field after switching apps")

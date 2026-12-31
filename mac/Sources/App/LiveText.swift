@@ -12,6 +12,8 @@ struct Around: Hashable {
 protocol Spot: AnyObject {
   var timedOut: Bool { get }
   func around(_ count: Int) -> Around?
+  /// The same field of the same app.
+  func same(_ other: Spot) -> Bool
   func write(_ delete: Int, _ text: String, seen: Around) -> Bool
 }
 
@@ -27,6 +29,8 @@ final class LiveText {
   private let check = 32
   private(set) var active = false
   var readable: Bool { begun != nil }
+  /// Something was selected when this field was first read.
+  var selects: Bool { !original.isEmpty }
   var stopped: Bool { slow || spot.timedOut || lost }
   var pending: Bool { !stopped && !written.isEmpty && !sure }
 
@@ -96,12 +100,19 @@ final class LiveText {
     return true
   }
 
-  /// Takes the words out again. Returns the selection they replaced if it cannot be put back for certain:
-  /// the field is slow or gone, or somebody typed there since.
+  /// Takes the words out again. Returns the selection they replaced if it is not back: see `missing`.
   @discardableResult func undo() -> String? {
     let n = written.utf16.count
-    if n > 0, let a = read(n), holds(a, n), replace(original, a), !spot.timedOut, original == taken { return nil }
-    return n == 0 && original == taken || taken.isEmpty ? nil : taken
+    if n > 0, let a = read(n), holds(a, n) { _ = replace(original, a) }
+    return missing()
+  }
+  /// The selection the first words replaced, unless the field shows it in its place again. That a write was accepted
+  /// proves nothing: some editors accept it and change nothing. Also when the field is slow or gone, or somebody typed there.
+  func missing() -> String? {
+    if taken.isEmpty { return nil }
+    let n = taken.utf16.count
+    guard original == taken, written == taken, let a = read(max(check, n)), holds(a, n) else { return taken }
+    return nil
   }
   // Compare whole letters, including combining marks and joiners. AX counts UTF-16 units.
   private func common(_ next: String) -> Int {
@@ -129,19 +140,36 @@ final class LiveText {
 /// One per dictation. Accessibility messages can block, so keep them off the main thread.
 actor LiveWriter {
   typealias Find = @Sendable (pid_t) throws -> Spot?
-  private var live: LiveText?, stopped = false
+  private var live: LiveText?, field: Spot?, stopped = false, free = false
+  /// Words are in the field.
+  var began: Bool { live?.active == true }
+  /// The field the words would have gone to had a selection that is not ours to replace.
+  private(set) var foreign = false
 
+  /// At the press: the field that has the keyboard, and what is selected in it. Only that selection may be replaced.
+  /// `free`: hands-free, where people press first and then click into the field they mean.
+  func bind(_ pid: pid_t?, find: Find, free: Bool) {
+    self.free = free
+    guard let pid, !stopped, let found = try? find(pid) else { return }
+    let bound = LiveText(found)
+    stopped = bound.stopped
+    if bound.readable { live = bound; field = found }
+  }
+  /// `pid`: the app in front. Until the first word is in, it decides where the words go; after that the field stays.
   func show(_ words: [Word], in pid: pid_t?, find: Find, last: Bool = false) async -> Bool {
     guard !stopped, !words.isEmpty else { return false }
-    if live == nil {
-      guard let pid else { return false }
-      do {
-        guard let field = try find(pid) else { return false }
-        let bound = LiveText(field)
-        stopped = bound.stopped
-        guard bound.readable else { return false }
-        live = bound
-      } catch { stopped = true; return false }
+    if live?.active != true {
+      guard let pid, let now = try? find(pid) else { return false }
+      if field.map(now.same) != true {
+        // Another field than at the press. Held, the words belong to the field of the press and nowhere else.
+        // Hands-free, or when no field had the keyboard then, they go where the keyboard is, but never over a selection.
+        guard free || field == nil else { return false }
+        let other = LiveText(now)
+        guard other.readable else { return false }
+        foreign = other.selects
+        if foreign { return false }
+        live = other; field = now
+      }
     }
     guard let live else { return false }
     if last { await waitForWrite() }
@@ -157,10 +185,19 @@ actor LiveWriter {
       try? await Task.sleep(for: .milliseconds(50))
     }
   }
-  func undo() async -> String? { await waitForWrite(); defer { live = nil }; return live?.undo() }
+  func undo() async -> String? {
+    await waitForWrite()
+    defer { live = nil }
+    guard let live else { return nil }
+    var lost = live.undo()
+    // some editors show the change a moment later
+    let until = ContinuousClock.now + .milliseconds(300)
+    while lost != nil, !live.stopped, ContinuousClock.now < until { try? await Task.sleep(for: .milliseconds(50)); lost = live.missing() }
+    return lost
+  }
   enum Result { case placed, copy, paste }
   func settle(_ shown: Bool) async -> Result {
-    guard let live else { return .paste }
+    guard let live else { return foreign ? .copy : .paste }
     await waitForWrite()
     if shown && live.settled() { return .placed }
     return .copy
@@ -232,6 +269,7 @@ final class AXSpot: Spot {
     size = s.length
     return s.substring(with: NSRange(location: r.location, length: min(r.length, s.length - r.location))) as NSString
   }
+  func same(_ other: Spot) -> Bool { (other as? AXSpot).map { CFEqual(element, $0.element) } ?? false }
   func around(_ count: Int) -> Around? {
     deadline = .now + .milliseconds(500)
     return snapshot(count)

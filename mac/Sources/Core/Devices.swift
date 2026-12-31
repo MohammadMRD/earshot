@@ -141,13 +141,18 @@ final class Reader: @unchecked Sendable {
         if now > 0 { rate = now }
         while let block = ring.pop() { receive(block.audio, rate, captureTime(block.host)) }
     }
-    private func close() {
+    @discardableResult private func close() -> Bool {
         timer.cancel()
-        guard let proc else { return }
-        AudioDeviceStop(device, proc); AudioDeviceDestroyIOProcID(device, proc); self.proc = nil
+        guard let proc else { return true }
+        let ends = [AudioDeviceStop(device, proc), AudioDeviceDestroyIOProcID(device, proc)]; self.proc = nil
+        return ends.contains(noErr) || property(device, kAudioDevicePropertyDeviceIsAlive, UInt32(0)) == 0
     }
-    /// Everything the device delivered has been received when this returns. Not to be called on `queue`.
-    func stop() { guard proc != nil else { return }; close(); queue.sync { drain() } }
+    /// The last sound arrives on `queue`. This does not wait for it: a slow disk must not keep a device open. False: macOS refused.
+    @discardableResult func stop() -> Bool {
+        guard proc != nil else { return true }
+        defer { queue.async { self.drain() } }
+        return close()
+    }
     deinit { close() }
 }
 
@@ -191,10 +196,12 @@ final class Tap {
         var a = addr(kAudioTapPropertyDescription), d = Unmanaged.passUnretained(description)
         try DeviceError.check(AudioObjectSetPropertyData(tap, &a, 0, nil, UInt32(MemoryLayout.size(ofValue: d)), &d), "follow the app's processes")
     }
-    func stop() {
+    @discardableResult func stop() -> Bool {
         reader?.stop(); reader = nil
         if aggregate != 0 { AudioHardwareDestroyAggregateDevice(aggregate); aggregate = 0 }
-        if tap != 0 { AudioHardwareDestroyProcessTap(tap); tap = 0 }
+        guard tap != 0 else { return true }
+        defer { tap = 0 }
+        return [noErr, kAudioHardwareBadObjectError].contains(AudioHardwareDestroyProcessTap(tap))
     }
     deinit { stop() }
 }
