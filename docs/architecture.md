@@ -23,6 +23,7 @@ In all three apps, Pause closes the sound inputs, lets the recognizer finish the
 - **Interface.** `API.swift` is the line between the core and the SwiftUI app. `--fake` starts the app with a scripted core for development.
 - **Recording status.** `Bar.swift` samples sound levels for both the menu bar and the Dock. `Model.swift` chooses one notice and its actions for the window, menu and non-activating card. `Transcript.swift` follows incoming words or holds the reader’s place by speaker and time.
 - **Dictation.** `Dictation.swift` handles shortcuts and the floating panel. `LiveText.swift` updates the same field through Accessibility as you speak. If live editing is unavailable, `Dictation.swift` pastes the finished text or copies it for you.
+- **AI apps.** `MCP.swift` is a read-only server of the Model Context Protocol. An AI app starts the app's own binary with `--mcp` and talks to it over standard input and output; there is no port, and the process never becomes an app. It reads the saved transcripts, so it works without the app running. What the files do not say, it takes from `status`, which counts only while the running app holds its lock on it. Transcript text stands between two lines with a random code and in lines of its own, so that nothing said in a call can pass for a line of Earshot's.
 - **Look.** On macOS 26 the header and controls are glass over the transcript; older systems, and Reduce Transparency or Increase Contrast, get a solid look (`Theme.swift`).
 
 ## Android

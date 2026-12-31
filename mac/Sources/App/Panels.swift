@@ -235,6 +235,7 @@ struct TranscriptActions: View {
       Button { app.copy(s) } label: { Icon.copy.label("Copy Text") }.disabled(s.isEmpty || live)
       Button { app.export(s) } label: { Icon.download.label("Save Text…") }.disabled(s.isEmpty || live)
       if s.files != nil { Button { app.reveal(s) } label: { Icon.folderOpen.label("Show Audio in Finder") }.disabled(live) }
+      Toggle(isOn: Binding(get: { s.isPrivate == true }, set: { app.setPrivate(s.id, $0) })) { Icon.lock.label("Private, Hidden from AI Apps") }
       Divider()
       Button(role: .destructive) { app.deleting = s } label: { Icon.trash.label("Delete…") }.disabled(live)
     }
@@ -328,6 +329,7 @@ struct HistoryList: View {
           }
           .font(.ui(15, 600))
           HStack(spacing: 10) {
+            if s.isPrivate == true { Private() }
             if live { Text("Recording").fontWeight(.semibold).foregroundStyle(Theme.danger.color) }
             else {
               if s.duration > 0 { Text(Self.length(s.duration)) }
@@ -357,7 +359,7 @@ struct HistoryList: View {
       // `here` is also true while the name field inside the row has the keyboard: then every key is the name's
       .onKeyPress(keys: [.return, .space]) { _ in guard here, renaming != s.id else { return .ignored }; app.show(s); return .handled }
       .onKeyPress(keys: [.delete]) { k in guard here, renaming != s.id, !live, k.modifiers.isEmpty else { return .ignored }; app.deleting = s; return .handled }
-      .accessibilityElement(children: .contain).accessibilityLabel(s.name).accessibilityAddTraits(.isButton)
+      .accessibilityElement(children: .contain).accessibilityLabel(s.name + (s.isPrivate == true ? ", private" : "")).accessibilityAddTraits(.isButton)
       .accessibilityAction { app.show(s) }.accessibilityAction(named: "Rename") { renaming = s.id }.accessibilityAction(named: "Delete") { if !live { app.deleting = s } }
       .contextMenu { TranscriptActions(s: s) { renaming = s.id } }
     }
@@ -444,7 +446,9 @@ struct Primer: View {
 struct General: View {
   @EnvironmentObject var app: AppModel
   @ObservedObject var updates: Updates
-  var body: some View {
+  // Scrolls only when it must, see NoEdgeEffect.
+  var body: some View { ViewThatFits(in: .vertical) { content; ScrollView { content }.modifier(NoEdgeEffect()) } }
+  private var content: some View {
     VStack(alignment: .leading, spacing: 22) {
       HStack(spacing: 12) {
         Text("Appearance").font(.ui(15.5, 600)); Spacer(minLength: 0)
@@ -459,8 +463,48 @@ struct General: View {
         Spacer(minLength: 0)
         Toggle("Check for updates once a day", isOn: $updates.daily).labelsHidden().toggleStyle(Lever())
       }
+      AIApps()
     }
-    .padding(.horizontal, 22).padding(.top, 14)
+    .padding(.horizontal, 22).padding(.top, 14).padding(.bottom, 24)
+  }
+}
+
+/// The switch for the MCP server, and what other apps need to start it.
+struct AIApps: View {
+  @EnvironmentObject var app: AppModel
+  @State private var copied: String?
+  var fleeting = Setup.fleeting()
+  var body: some View {
+    let title = "Let AI apps read transcripts"
+    VStack(alignment: .leading, spacing: 14) {
+      HStack(spacing: 12) {
+        VStack(alignment: .leading, spacing: 2) {
+          Text(title).font(.ui(15.5, 600)).accessibilityHidden(true)
+          small("Earshot stays offline, but an AI app may send the text it reads to its company. AI apps can change nothing here, and they do not get transcripts you mark as private.")
+        }
+        Spacer(minLength: 0)
+        Toggle(title, isOn: $app.shared).labelsHidden().toggleStyle(Lever())
+      }
+      if app.shared {
+        if fleeting {
+          small("To connect AI apps, first move Earshot to Applications and open it from there. The place it runs from now does not last.")
+        } else {
+          setup("Claude Code", "Copy the command for Terminal.", Setup.claude())
+          setup("Codex", "Copy the command for Terminal.", Setup.codex())
+          setup("Claude Desktop, Cursor and others", "Copy the JSON for its MCP settings.", Setup.json())
+        }
+      }
+    }
+    .animation(Theme.row, value: app.shared)
+  }
+  private func small(_ t: String) -> some View { Text(t).font(.ui(14)).lineSpacing(3).foregroundStyle(Theme.muted.color).fixedSize(horizontal: false, vertical: true) }
+  private func setup(_ name: String, _ text: String, _ what: String) -> some View {
+    HStack(spacing: 12) {
+      VStack(alignment: .leading, spacing: 2) { Text(name).font(.ui(14.5, 600)); small(text) }
+      Spacer(minLength: 0)
+      Button { app.copy(what); copied = name; Task { try? await Task.sleep(for: .seconds(1.6)); if copied == name { copied = nil } } } label: { (copied == name ? Icon.check : .copy).label(copied == name ? "Copied" : "Copy") }
+        .buttonStyle(Pill(kind: .soft)).fixedSize().accessibilityLabel(copied == name ? "Copied" : "Copy the setup for \(name)")
+    }
   }
 }
 

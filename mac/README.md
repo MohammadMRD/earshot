@@ -39,6 +39,29 @@ writes into the field that has the keyboard when you press. Hands-free (Control-
 that has the keyboard when the first word comes, so you can press first and click afterwards. After the first word the field
 stays. Where Earshot cannot write safely, it copies the text and says why.
 
+## AI apps
+
+Under Settings, General, you can let AI apps on this Mac read your transcripts, for example Claude Desktop, Claude Code, Codex or
+Cursor. It is off at first. Earshot itself stays offline, but an AI app may send the text it reads to its company.
+
+Settings has a button for each app that copies the setup:
+
+    claude mcp add --scope user earshot -- '/Applications/Earshot.app/Contents/MacOS/Earshot' --mcp
+    codex mcp add earshot -- '/Applications/Earshot.app/Contents/MacOS/Earshot' --mcp
+
+Other apps take the same as JSON; for Claude Desktop it belongs into `claude_desktop_config.json` (Settings, Developer, Edit
+Config). Keep Earshot in Applications: the setup names the place of the app.
+
+Then ask, for example, “What did I miss in the last 5 minutes?” or “Where did we talk about the budget?”. The AI app has three
+tools: list, search and read. They work whether or not Earshot is open. A recording that is running can be read as well; a
+sentence is there about a second after it ends. The tools can change nothing, and they never give out audio or file paths.
+
+Mark a transcript as private in its menu, also while it is being recorded, and these tools treat it as if it did not exist.
+This binds only Earshot's own tools: an AI app that may read all files of your account can open the transcript files itself.
+
+Transcripts are other people's words, and somebody could say or write something meant for the AI. Earshot marks the text as
+untrusted, but look at what an AI app wants to do before you allow it.
+
 ## Look
 
 Settings has System, Light and Dark. Glass needs macOS 26; older systems, Reduce Transparency and Increase Contrast get a solid
@@ -90,6 +113,11 @@ is rebuilt, and asks again, only when `Devices.swift` or `TapTest.swift` changed
 - `stop()` waits up to 30 seconds for the text to catch up. If that is not enough, the last `.behind` stays above 0; transcribe the
   returned files to complete the text.
 - Models stay loaded for ten minutes after their last use, so the next recording has text sooner.
+
+- `MCP.swift` serves AI apps. `Earshot --mcp`, started by the AI app, speaks the Model Context Protocol over standard input and
+  output, for the versions 2024-11-05 to 2026-07-28. It reads the saved transcripts and never becomes an app. The switch is read
+  for each request. A file named `status`, locked by the running app, tells it which recording is going on and which deleted
+  transcripts still wait for their Undo.
 
 ## Limits
 

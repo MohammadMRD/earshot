@@ -18,6 +18,12 @@ Dictated text is not kept in the history, and its audio is deleted once the text
 
 Dictation replaces selected text. Earshot holds that text until you finish, so Cancel can put it back; if it cannot see it back in place, it copies it. Your words are copied for you to paste if the field disappears, another app came to the front, or text is selected where they would go.
 
+### AI apps
+
+Off until you turn it on in Settings. Then AI apps that you connect can list, search and read your transcripts through Earshot, also the one being recorded. Earshot opens no network port and sends nothing itself, but **an AI app may send the text it reads to its company**. It gets no audio and no file paths and can change nothing. Switching it off takes effect at once, also for an app that is connected.
+
+A transcript you mark as private is left out as if it did not exist. This binds Earshot only: an AI app that may read all files of your account could open the transcript files itself.
+
 ## Android
 
 Language packs, transcripts and recordings lie in the app's private storage. Deleting a transcript deletes its audio, and uninstalling the app removes everything.

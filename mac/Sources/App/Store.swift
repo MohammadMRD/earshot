@@ -20,6 +20,8 @@ struct Session: Identifiable, Codable, Equatable {
   var missing: Double? = nil
   /// Recorded seconds at which the recording was paused. Not words: only the transcript on screen shows them.
   var pauses: [Double]? = nil
+  /// AI apps connected to Earshot do not get this one.
+  var isPrivate: Bool? = nil
 
   var isEmpty: Bool { me.isEmpty && others.isEmpty }
   var name: String { title ?? (kind == .call ? (app.flatMap { $0 == "all apps" ? nil : "Call in \($0)" } ?? "Call") : kind == .file ? "File" : "Dictation") }
@@ -56,9 +58,10 @@ extension Speaker { var label: String { self == .me ? "Me" : "Others" } }
 struct Store: Sendable {
   let folder: URL
   init(root: URL) throws {
-    folder = root.appending(path: "Transcripts")
+    folder = Self.folder(root)
     try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
   }
+  static func folder(_ root: URL) -> URL { root.appending(path: "Transcripts") }
   private func file(_ id: UUID) -> URL { folder.appending(path: "\(id.uuidString).json") }
   /// `failed` gets what is there but cannot be read: that must not look like an empty history.
   func load(_ failed: (URL) -> Void = { _ in }) -> [Session] {
@@ -76,6 +79,41 @@ struct Store: Sendable {
     if s.kind != .file, let dir = s.files?.me.deletingLastPathComponent(), dir.deletingLastPathComponent().lastPathComponent == "Recordings" { throwAway(dir) }
   }
 }
+/// What only the running app knows, for the MCP server, which is another process: the recording that is going on, and
+/// deleted transcripts whose files wait for their Undo to go. It counts only while the app holds its lock on the file,
+/// so after a crash nothing of it is believed.
+struct Status: Codable {
+  struct Now: Codable {
+    var id: UUID, state: String, at: Double, since: Date?, behind = 0.0  // while it records, `since` is when it would have begun without pauses
+    var elapsed: Double { since.map { max(0, Date().timeIntervalSince($0)) } ?? at }
+  }
+  var recording: Now?, deleted = [UUID]()
+
+  private static func file(_ root: URL) -> String { root.appending(path: "status").path }
+  /// In place, not replaced: the lock belongs to the file. `fd` stays open as long as the app runs.
+  func write(_ root: URL, _ fd: inout Int32) {
+    guard let data = try? JSONEncoder().encode(self) else { return }
+    if fd < 0 {
+      fd = open(Self.file(root), O_RDWR | O_CREAT | O_CLOEXEC, 0o600)
+      var lock = flock(l_start: 0, l_len: 0, l_pid: 0, l_type: Int16(F_WRLCK), l_whence: Int16(SEEK_SET))
+      guard fd >= 0, fcntl(fd, F_SETLK, &lock) == 0 else { return }
+    }
+    if data.withUnsafeBytes({ pwrite(fd, $0.baseAddress, $0.count, 0) }) == data.count { ftruncate(fd, off_t(data.count)) }
+  }
+  static func read(_ root: URL) -> Status? {
+    guard let h = FileHandle(forReadingAtPath: file(root)) else { return nil }
+    defer { try? h.close() }
+    for _ in 0..<20 {
+      var lock = flock(l_start: 0, l_len: 0, l_pid: 0, l_type: Int16(F_RDLCK), l_whence: Int16(SEEK_SET))
+      guard fcntl(h.fileDescriptor, F_GETLK, &lock) == 0, lock.l_type != Int16(F_UNLCK) else { return nil }  // only asks who holds it
+      try? h.seek(toOffset: 0)
+      if let d = try? h.readToEnd(), let s = try? JSONDecoder().decode(Status.self, from: d) { return s }
+      usleep(5000)  // just being written
+    }
+    return nil
+  }
+}
+
 /// To the Trash; test data under /tmp or the temporary folder is simply removed.
 func throwAway(_ url: URL) {
   let p = url.path

@@ -266,6 +266,7 @@ struct SessionView: View {
     return Calendar.current.isDateInToday(d) ? "Today, \(time)" : "\(d.formatted(.dateTime.month(.abbreviated).day().year())), \(time)"
   }
   @ViewBuilder private func about(_ s: Session) -> some View {
+    if s.isPrivate == true { Private() }
     if let l = s.lang { Text(langName(l)).fontWeight(.medium) }
     Text(when(s.at)); if !page.live, s.duration > 0 { Text(clock(s.duration)) }
   }
@@ -302,6 +303,12 @@ struct SessionView: View {
       More(s: s) { app.renaming = s.id }
     }
     .buttonStyle(quiet)
+  }
+}
+/// The sign of a transcript that AI apps do not get.
+struct Private: View {
+  var body: some View {
+    HStack(spacing: 4) { Icon.lock.view(12); Text("Private") }.fixedSize().help("Hidden from AI apps connected to Earshot").accessibilityElement(children: .combine)
   }
 }
 struct PlayButton: View {

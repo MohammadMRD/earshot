@@ -3,6 +3,7 @@ import EarshotCore
 
 /// Development arguments: --fake [--persian] [--first-run] [--left] [--deny-mic] [--deny-audio] [--speed=n], --shots=<folder>, --measure, --check.
 /// Without --fake: --check-live=<file>,<file> transcribes them with the real core. Only in a home folder under /tmp (CFFIXED_USER_HOME).
+/// `--mcp`, first, is for AI apps: see MCP.swift.
 /// One word each: AppKit takes a separate path for a document to open.
 enum Launch {
   static let args = CommandLine.arguments
@@ -10,9 +11,11 @@ enum Launch {
   static func value(_ a: String) -> String? { args.first { $0.hasPrefix(a + "=") }.map { String($0.dropFirst(a.count + 1)) } }
   static let fake = has("--fake"), shots = fake ? value("--shots") : nil
 
+  static let root = URL.applicationSupportDirectory.appending(path: "Earshot")
+
   @MainActor static func model() -> AppModel {
     guard fake else {
-      return AppModel(core: LiveCore(), root: URL.applicationSupportDirectory.appending(path: "Earshot"), prefs: .standard, isFake: false)
+      return AppModel(core: LiveCore(), root: root, prefs: .standard, isFake: false)
     }
     let root = URL.temporaryDirectory.appending(path: "earshot-fake-\(ProcessInfo.processInfo.processIdentifier)"), suite = "local.earshot.fake"
     UserDefaults().removePersistentDomain(forName: suite)
@@ -22,7 +25,14 @@ enum Launch {
   }
 }
 
-@main struct EarshotApp: App {
+@main enum Main {
+  static func main() {
+    if Launch.args.dropFirst().first == MCP.argument { MCP.run() }  // before anything makes this process an app
+    EarshotApp.main()
+  }
+}
+
+struct EarshotApp: App {
   @NSApplicationDelegateAdaptor(Delegate.self) private var delegate
   @StateObject private var app = Delegate.model
 
@@ -231,6 +241,7 @@ struct BarMenu: View {
     await checkRecording(expect)
     await checkStops(expect)
     await checkPause(expect)
+    await checkMCP(expect)
     final class Field: Spot, @unchecked Sendable {
       private let lock = NSLock()
       private var contents: String, available = true

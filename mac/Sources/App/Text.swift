@@ -42,7 +42,24 @@ extension Pack {
   }
 }
 
-func fold(_ s: String) -> String { s.trimmingCharacters(in: .whitespaces).folding(options: [.caseInsensitive, .diacriticInsensitive], locale: nil) }
+/// For searching: without case and accents, and with one spelling for what Persian and Arabic keyboards write differently.
+func fold(_ s: String) -> String {
+  let t = s.trimmingCharacters(in: .whitespaces).folding(options: [.caseInsensitive, .diacriticInsensitive], locale: nil)
+  guard t.unicodeScalars.contains(where: { $0.value >= 0x600 }) else { return t }
+  var out = String.UnicodeScalarView()
+  for c in t.unicodeScalars {
+    switch c.value {
+    case 0x64A, 0x649: out.append("ی")
+    case 0x643: out.append("ک")
+    case 0x629, 0x6C0, 0x6D5: out.append("ه")
+    case 0x660...0x669: out.append(Unicode.Scalar(UInt8(c.value - 0x660 + 48)))
+    case 0x6F0...0x6F9: out.append(Unicode.Scalar(UInt8(c.value - 0x6F0 + 48)))
+    case 0x640, 0x200C, 0x200D, 0x64B...0x65F, 0x670: break  // joiners, and marks that are often left out
+    default: out.append(c)
+    }
+  }
+  return String(out)
+}
 func megabytes(_ n: Int) -> String { String(format: n < 100_000_000 ? "%.1f MB" : "%.0f MB", Double(n) / 1e6) }
 func clock(_ s: Double) -> String {
   let t = max(0, Int(s))

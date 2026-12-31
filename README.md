@@ -65,6 +65,8 @@ Earshot tells you, on top of other apps, if somebody speaks another language, a 
   </picture>
 </p>
 
+**AI apps.** If you turn it on under Settings, AI apps on your Mac, such as Claude or Codex, can list, search and read your transcripts, also the call that is running: “What did I miss in the last 5 minutes?” They can change nothing, and transcripts you mark as private stay hidden. Earshot stays offline, but an AI app may send the text it reads to its company. [How to connect one](mac/README.md#ai-apps).
+
 ### Install
 
 1. Download the disk image from [releases](https://github.com/MohammadMRD/earshot/releases), open it and drag Earshot to Applications.

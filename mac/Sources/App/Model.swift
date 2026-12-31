@@ -26,10 +26,10 @@ enum Panel: Hashable {
   @Published private(set) var packs = [Pack]()
   @Published private(set) var installs = [String: Install]()
   @Published private(set) var suggested = ""
-  @Published private(set) var mode = Mode.idle { didSet { animateString(); bar.show(mode, progress: progress) } }
+  @Published private(set) var mode = Mode.idle { didSet { animateString(); bar.show(mode, progress: progress); tell() } }
   @Published private(set) var done = false
   @Published private(set) var progress = 0.0 { didSet { animateString(); bar.show(mode, progress: progress) } }
-  @Published private(set) var behind = 0.0
+  @Published private(set) var behind = 0.0 { didSet { tell() } }
   @Published private(set) var startedAt: Date?  // now minus this is the recorded time: a pause moves it on
   @Published private(set) var pausedAt: Double?  // the recorded time at which a paused recording stands
   @Published private(set) var sessions = [Session]()  // the history; the open one lives in `page`
@@ -57,6 +57,8 @@ enum Panel: Hashable {
   @Published var importing = false
   @Published private(set) var exporting = false
   @Published var lang: String { didSet { prefs.set(lang, forKey: "lang") } }
+  /// AI apps may read transcripts, see MCP.swift.
+  @Published var shared: Bool { didSet { prefs.set(shared, forKey: MCP.switchKey) } }
   @Published var startMuted: Bool { didSet { prefs.set(startMuted, forKey: "startMuted") } }
   @Published private(set) var muted = false { didSet { bar.muted = muted; string.muted = muted } }
   var canMute: Bool { (mode == .starting || recorded) && page.session?.kind == .call }
@@ -98,6 +100,8 @@ enum Panel: Hashable {
   private var offered: RecordingFiles?, declined = Set<String>()
   private var recording: (any Recording)?, fileTask: Task<Void, Never>?, saveTask: Task<Void, Never>?, toastTask: Task<Void, Never>?
   private var toastGone: (() -> Void)?
+  private var leaving = Set<UUID>() { didSet { tell() } }  // deleted, but their files wait until the undo is gone
+  private var statusFile: Int32 = -1
   private var discarding = 0  // cancelled starts whose devices are still closing
 
   init(core: any SpeechCore, root: URL, prefs: UserDefaults, isFake: Bool) {
@@ -105,6 +109,7 @@ enum Panel: Hashable {
     store = try? Store(root: root)
     lang = prefs.string(forKey: "lang") ?? "auto"
     startMuted = prefs.bool(forKey: "startMuted")
+    shared = prefs.bool(forKey: MCP.switchKey)
     look = prefs.string(forKey: "look").flatMap(Look.init) ?? .system
     let source = prefs.string(forKey: "source") ?? "-"
     callApp = source == "-" ? nil : source
@@ -325,6 +330,16 @@ enum Panel: Hashable {
     }
   }
 
+  /// For the MCP server: what the files do not say. A private recording is not mentioned.
+  private func tell() {
+    var s = Status(deleted: Array(leaving))
+    if recorded || mode == .stopping, let p = page.session, p.isPrivate != true {
+      s.recording = .init(id: p.id, state: mode == .live ? "running" : mode == .paused ? "paused" : "being finished",
+                          at: pausedAt ?? startedAt.map { Date().timeIntervalSince($0) } ?? 0, since: mode == .live ? startedAt : nil, behind: behind)
+    }
+    s.write(root, &statusFile)
+  }
+
   // ---- the string shows what the app is doing ----
   private func animateString() {
     string.mode = switch mode {
@@ -535,7 +550,7 @@ enum Panel: Hashable {
     }
     guard page.live, page.session?.id == id, (side != nil) == (mode == .file) else { return }
     switch e {
-    case .started: if mode == .starting { lastSpeech = now(); remindAt = lastSpeech + 300; startedAt = Date(); withAnimation(Theme.key) { mode = .live } }
+    case .started: if mode == .starting { lastSpeech = now(); remindAt = lastSpeech + 300; startedAt = Date(); withAnimation(Theme.key) { mode = .live }; if let s = page.session, s.isPrivate == true { keep(s) } }
     case .level(let sp, let v): if mode == .live, !muted || sp == .others { string.level(sp, v); bar.level(sp, v) }
     case .partial(let sp, let open, let tail):
       if open.contains(where: spoken) || tail.contains(where: spoken) { speech(sp) }
@@ -687,10 +702,15 @@ enum Panel: Hashable {
   }
   func rename(_ id: UUID, _ name: String) {
     let t = name.trimmingCharacters(in: .whitespacesAndNewlines)
-    let title = t.isEmpty ? nil : t
-    if page.session?.id == id { page.session?.title = title }
-    if old?.id == id { old?.title = title }
-    if let i = sessions.firstIndex(where: { $0.id == id }) { if sessions[i].title != title { sessions[i].title = title; save([id]) } }
+    change(id) { $0.title = t.isEmpty ? nil : t }
+  }
+  func setPrivate(_ id: UUID, _ on: Bool) { change(id) { $0.isPrivate = on ? true : nil } }
+  /// Of the open transcript, the text waiting behind a new reading, and the one in the list, whichever there are.
+  private func change(_ id: UUID, _ edit: (inout Session) -> Void) {
+    if page.session?.id == id { edit(&page.session!) }
+    if old?.id == id { edit(&old!) }
+    tell()
+    if let i = sessions.firstIndex(where: { $0.id == id }) { var s = sessions[i]; edit(&s); if s != sessions[i] { sessions[i] = s; save([id]) } }
     else if let s = page.session, s.id == id, page.live, mode != .starting { keep(s) }
   }
   func confirmDeletion(_ id: UUID) {
@@ -705,14 +725,17 @@ enum Panel: Hashable {
     if let f = s.files { declined.insert(f.me.path) }  // its sound goes to the Trash with it: never offer that as a recording cut short
     if open { player.open(nil); withAnimation(Theme.sink) { page.session = nil; page.guess.partial = [:] } }
     withAnimation(Theme.row) { sessions.removeAll { $0.id == s.id } }
+    leaving.insert(s.id)
     toast("“\(s.name)” deleted.", undo: { [weak self] in
       withAnimation(Theme.row) { self?.keep(s) }
+      self?.leaving.remove(s.id)
       if open { self?.show(s) }
-    }, gone: { [store] in store?.trash(s) })  // to the Trash only once the undo is gone
+    }, gone: { [weak self, store] in store?.trash(s); self?.leaving.remove(s.id) })  // to the Trash only once the undo is gone
   }
 
   // ---- what to do with the text ----
-  func copy(_ s: Session) { NSPasteboard.general.clearContents(); NSPasteboard.general.setString(s.text, forType: .string) }
+  func copy(_ s: Session) { copy(s.text) }
+  func copy(_ text: String) { NSPasteboard.general.clearContents(); NSPasteboard.general.setString(text, forType: .string) }
   func export(_ s: Session) {
     guard !exporting else { return }
     let p = NSSavePanel()
