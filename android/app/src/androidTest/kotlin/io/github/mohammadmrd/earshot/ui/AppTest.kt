@@ -311,6 +311,58 @@ class AppTest {
         restart(); restart(); assertNull(model.notice); assertEquals(1, model.sessions.size)
         assertTrue(copy.exists()); assertEquals("{\"id\":", File(bad.path + ".bad").readText())
     }
+    @Test fun recordingWhileTheListIsReadIsThereOnce() {
+        val gate = kotlinx.coroutines.Job()
+        launch { this.gate = gate }
+        assertFalse(model.loaded)
+        act { record() }; until("live") { model.mode == Mode.Live }; act { stop() }
+        until("saved") { model.mode == Mode.Idle && disk().size == 1 }
+        gate.complete(); until("loaded") { model.loaded }
+        assertEquals(1, model.sessions.size); assertNull(model.notice)
+    }
+    @Test fun unreadableFolderIsNotAnEmptyOne() {
+        launch()
+        val (file, sound) = List(2) { UUID.randomUUID() }
+        core.wav(File(root, "Files/$file/audio"), 1.0); core.wav(File(root, "Recordings/$sound/audio.wav"), 1.0)
+        Transcripts(root).run {
+            save(Session(id = file, kind = Kind.File, title = "Shared", audio = "Files/$file/audio"))
+            save(Session(kind = Kind.Dictation, title = "Spoken", audio = "Recordings/$sound/audio.wav"))
+        }
+        val folder = File(root, "Transcripts").apply { setReadable(false) }
+        try { restart(); assertTrue(model.sessions.isEmpty()); see("could not be read") } finally { folder.setReadable(true) }
+        assertTrue(File(root, "Files/$file/audio").exists()); assertEquals(2, disk().size)
+        // The same for a single file.
+        val one = File(folder, "$file.json").apply { setReadable(false) }
+        try { restart(); assertEquals(listOf("Spoken"), model.sessions.map { it.title }) } finally { one.setReadable(true) }
+        restart(); assertEquals(setOf("Shared", "Spoken"), model.sessions.map { it.title }.toSet()); assertNull(model.notice)
+        assertTrue(File(root, "Files/$file/audio").exists())
+    }
+    @Test fun restoredWinsOverAnOldDeletion() {
+        val id = UUID.randomUUID()
+        val s = Session(id = id, kind = Kind.Dictation, title = "Back", audio = "Recordings/$id/audio.wav")
+        launch(); core.wav(File(root, s.audio!!), 1.0)
+        // The undo could not move the file, and the text was written again later.
+        Transcripts(root).run { save(s); trash(s); save(s) }
+        restart(); restart()
+        assertEquals("Back", model.sessions.single().title); assertTrue(File(root, s.audio).exists())
+        assertFalse(File(root, "Transcripts/$id.deleted").exists())
+    }
+    @Test fun soundOfTwoTranscriptsGoesWithTheLast() {
+        launch()
+        val sound = "Recordings/${UUID.randomUUID()}/audio.wav"; core.wav(File(root, sound), 1.0)
+        Transcripts(root).run { for (t in listOf("One", "Two")) save(Session(kind = Kind.Dictation, title = t, audio = sound)) }
+        restart()
+        act { delete(sessions.first { it.title == "One" }) }; see("deleted."); act { dismissToast() }
+        until("gone") { File(root, "Transcripts").list()!!.size == 1 }; assertTrue(File(root, sound).exists())
+        act { delete(sessions.single()) }; see("deleted.") // Ended before the undo was over.
+        restart(); until("no sound") { !File(root, sound).exists() }
+    }
+    @Test fun failedStopWithoutWordsKeepsTheSound() {
+        launch { stopFails = true }
+        act { record() }; until("live") { model.mode == Mode.Live }; core.blind = true; act { stop() }
+        until("stopped") { model.mode == Mode.Idle }; Thread.sleep(500)
+        assertEquals(1, File(root, "Recordings").list()!!.size); assertEquals(1, model.sessions.size)
+    }
     @Test fun twoQuickDeletionsComeBackTogether() {
         launch(); store("Shopping", "milk"); store("Meeting", "the release"); reload()
         act { open(lent("file")) }; until("transcribing") { model.mode == Mode.File }

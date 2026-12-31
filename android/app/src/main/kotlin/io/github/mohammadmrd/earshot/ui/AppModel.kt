@@ -157,13 +157,15 @@ class AppModel internal constructor(val context: Context, val core: SpeechCore, 
             }
         }
         scope.launch {
-            val (saved, bad) = withContext(disk) { store.load() }
-            val found = withContext(Dispatchers.IO) { adopt(saved, core.unfinished()) }
+            val saved = withContext(disk) { store.load() }
+            // While some transcripts cannot be read, their recordings would seem to have none.
+            val found = withContext(Dispatchers.IO) { adopt(saved.all, if (saved.whole) core.unfinished().filter(store::isOld) else emptyList()) }
             sessions = (sessions + found).distinctBy { it.id }.sortedByDescending { it.at }
             loaded = true
-            if (bad > 0) say("${if (bad == 1) "One transcript" else "$bad transcripts"} could not be read. Recordings that belong to them are listed again.", true)
+            if (!saved.whole) say("Some transcripts could not be read from this device. Nothing was changed. Close Earshot and open it again.", true)
+            else if (saved.damaged > 0) say("${if (saved.damaged == 1) "One transcript" else "${saved.damaged} transcripts"} could not be read. Recordings that belong to them are listed again.", true)
             // What had no transcript gets one now.
-            found.filter { it.cut && it !in saved }.forEach { save(it) }
+            found.filter { it.cut && it !in saved.all }.forEach { save(it) }
             next()
         }
     }
@@ -340,7 +342,8 @@ class AppModel internal constructor(val context: Context, val core: SpeechCore, 
                 var failed: Exception? = null
                 val file = try { r.stop() } catch (e: Exception) {
                     failed = e
-                    core.unfinished().firstOrNull { it.parentFile?.name == r.id.toString() } // Its sound is often there all the same.
+                    // Its sound is often there all the same.
+                    core.unfinished().firstOrNull { it.parentFile?.name == r.id.toString() } ?: File(store.root, "Recordings/${r.id}/audio.wav").takeIf { it.exists() }
                 }
                 work?.join() // The last events.
                 recording = null
@@ -546,12 +549,13 @@ class AppModel internal constructor(val context: Context, val core: SpeechCore, 
     }
     /** From the disk, with its sound. What fails now is done at the next start. */
     private fun discard(s: Session) {
+        val needed = s.audio != null && sessions.any { it.audio == s.audio } // By another transcript.
         scope.launch(disk) {
             try { store.trash(s) } catch (_: IOException) {}
-            try { store.purge(s) } catch (_: IOException) {}
-            imports.drop(s.id)
+            try { store.purge(s, sound = !needed) } catch (_: IOException) {}
+            if (!needed) imports.drop(s.id)
         }
-        if (s.audio?.startsWith("content:") == true && sessions.none { it.audio == s.audio }) imports.release(Uri.parse(s.audio))
+        if (s.audio?.startsWith("content:") == true && !needed) imports.release(Uri.parse(s.audio))
     }
 
     // ---- what to do with the text ----

@@ -285,6 +285,8 @@ class DictationTest {
                 }
                 if (gestures) {
                     focus(0)
+                    // The first keyboard after a start takes seconds, and then connects to the field again.
+                    waitFor("keyboard") { ui.windows.any { it.type == android.view.accessibility.AccessibilityWindowInfo.TYPE_INPUT_METHOD } }
                     val dots = "Dictation options"
                     fun gesture(label: String, dx: Int, slow: Boolean = false, hold: Boolean = false) {
                         waitFor(label) { locate(label) != null }
@@ -349,6 +351,18 @@ class DictationTest {
                     Thread.sleep(1500)
                     scene.onActivity { fields[1].alpha = 1f }
                     waitFor("button again") { locate("Dictate") != null }
+
+                    // Many changes on the screen must not keep the microphone on when the field is gone.
+                    start()
+                    waitFor("stop button") { locate("Stop dictation") != null }
+                    val stops = script.stops
+                    waitFor("end without a field") {
+                        scene.onActivity {
+                            fields[1].alpha = 0f
+                            it.window.decorView.sendAccessibilityEvent(android.view.accessibility.AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED)
+                        }
+                        script.stops > stops
+                    }
                     return@use
                 }
                 if (floating && options) {
@@ -437,6 +451,17 @@ class DictationTest {
                         assertEquals("ab", value(0))
                         assertTrue(replaceText(field(), "x"))
                         waitFor("legacy insertion") { value(0) == "axb" }
+                        // A field that does not tell its text is not an empty one.
+                        scene.onActivity {
+                            fields[0].accessibilityDelegate = object : android.view.View.AccessibilityDelegate() {
+                                override fun onInitializeAccessibilityNodeInfo(host: android.view.View, info: AccessibilityNodeInfo) {
+                                    super.onInitializeAccessibilityNodeInfo(host, info)
+                                    info.text = null; info.isShowingHintText = false
+                                }
+                            }
+                        }
+                        assertFalse(replaceText(field(), "y"))
+                        assertEquals("axb", value(0))
                     }
                     val compose = mutableStateOf("")
                     scene.onActivity { activity ->

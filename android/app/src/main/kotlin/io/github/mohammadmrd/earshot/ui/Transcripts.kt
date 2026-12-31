@@ -75,27 +75,36 @@ class Transcripts(val root: File) {
     private fun file(id: UUID, end: String = "json") = File(folder, "$id.$end")
     private fun File.moveTo(to: File) { if (!renameTo(to)) throw IOException("Cannot rename $name.") }
     private fun read(f: File) = session(JSONObject(f.readText()))
-    /** Copies of shared files from before this start. Later ones may belong to a transcript that is not written yet. */
-    private val copies = File(root, "Files").listFiles().orEmpty()
+    /** Null when it is there but cannot be listed, which is not the same as empty. */
+    private fun list(name: String) = File(root, name).let { it.listFiles()?.toList() ?: if (it.exists()) null else emptyList() }
+    // What an earlier process has left. Only that is read, recovered or cleaned up: anything newer is still in use.
+    private val files = list("Transcripts")
+    private val copies = list("Files").orEmpty()
+    private val recordings = list("Recordings").orEmpty().map { it.name }.toSet()
+    fun isOld(recording: File) = recording.parentFile?.name in recordings
 
-    /** Finishes what an earlier process began, and returns the transcripts with the number of those that cannot be read. */
-    fun load(): Pair<List<Session>, Int> {
-        val files = folder.listFiles().orEmpty()
+    /** [damaged]: how many were put aside. [whole]: false when the disk did not give all of them, so that nothing may be concluded from what is missing. */
+    class Loaded(val all: List<Session>, val damaged: Int, val whole: Boolean)
+    /** Finishes what an earlier process began. */
+    fun load(): Loaded {
+        if (files == null) return Loaded(emptyList(), 0, false)
+        val damaged = mutableListOf<File>()
+        var whole = true
+        val living = files.filter { it.extension == "json" }
+        val all = living.mapNotNull { f -> try { read(f) } catch (_: IOException) { whole = false; null } catch (_: Exception) { damaged += f; null } }
+        if (!whole) return Loaded(all, damaged.size, false)
+        // Kept, but not complained about at every start.
+        for (f in damaged) f.renameTo(File(f.path + ".bad"))
+        val used = all.mapNotNull { it.audio }.toSet()
         for (f in files) when (f.extension) {
             "part" -> f.delete()
-            "deleted" -> try { purge(read(f)) } catch (_: Exception) {}
+            // One that was written again after the deletion lives.
+            "deleted" -> if (living.any { it.nameWithoutExtension == f.nameWithoutExtension }) f.delete()
+                else try { read(f).let { purge(it, sound = it.audio !in used) } } catch (_: Exception) {}
         }
-        var bad = 0
-        val all = files.filter { it.extension == "json" }.mapNotNull { f -> try { read(f) } catch (e: Exception) {
-            bad++
-            // Put aside, so that it is kept but not complained about at every start.
-            if (e !is IOException) f.renameTo(File(f.path + ".bad"))
-            null
-        } }
         // Copies of shared files that no transcript came to need.
-        val used = all.mapNotNull { it.audio }.toSet()
-        if (bad == 0 && files.none { it.extension == "bad" }) for (dir in copies) if (used.none { it.startsWith("Files/${dir.name}/") }) dir.deleteRecursively()
-        return all to bad
+        if (damaged.isEmpty() && files.none { it.extension == "bad" }) for (dir in copies) if (used.none { it.startsWith("Files/${dir.name}/") }) dir.deleteRecursively()
+        return Loaded(all, damaged.size, true)
     }
     /** Returns when it is safely on the disk; else the version before is still there. */
     fun save(s: Session) {
@@ -110,8 +119,8 @@ class Transcripts(val root: File) {
     fun trash(s: Session) { if (file(s.id).exists()) file(s.id).moveTo(file(s.id, "deleted")) }
     fun restore(s: Session) { file(s.id, "deleted").let { if (it.exists()) it.moveTo(file(s.id)) else save(s) } }
     /** The sound first: a name without sound would be a broken transcript, and sound without a name comes back at the next start. */
-    fun purge(s: Session) {
-        s.audio?.let { own.matchEntire(it) }?.let { m ->
+    fun purge(s: Session, sound: Boolean = true) {
+        if (sound) s.audio?.let { own.matchEntire(it) }?.let { m ->
             val dir = File(root, "${m.groupValues[1]}/${m.groupValues[2]}")
             if (!dir.deleteRecursively() && dir.exists()) throw IOException("Cannot delete the audio.")
         }

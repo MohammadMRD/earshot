@@ -101,9 +101,10 @@ class VoiceKeyboard : InputMethodService() {
                 val c = connection ?: return null
                 if (Build.VERSION.SDK_INT >= 31) return c.getSurroundingText(count, 1, 0)?.let(::around)
                 val before = c.getTextBeforeCursor(count, 0) ?: return null
-                val at = c.getExtractedText(ExtractedTextRequest().apply { hintMaxChars = 1 }, 0)
-                    ?.let { it.startOffset + minOf(it.selectionStart, it.selectionEnd) } ?: -1
-                return Around(before.toString(), c.getSelectedText(0)?.toString().orEmpty(), c.getTextAfterCursor(1, 0)?.firstOrNull(), at)
+                val all = c.getExtractedText(ExtractedTextRequest().apply { hintMaxChars = 1 }, 0)
+                val at = all?.let { it.startOffset + minOf(it.selectionStart, it.selectionEnd) } ?: -1
+                val selected = c.getSelectedText(0)?.toString() ?: if (all == null || all.selectionStart == all.selectionEnd) "" else return null
+                return Around(before.toString(), selected, c.getTextAfterCursor(1, 0)?.firstOrNull(), at)
             }
             override fun write(delete: Int, text: String, seen: Around): Boolean {
                 val c = connection ?: return false

@@ -46,6 +46,13 @@ internal class LiveText(private val spot: Spot, private val now: () -> Long, val
 
     private fun holds(a: Around, n: Int) = a.selected.isEmpty() && a.before.endsWith(written.takeLast(n)) &&
         (a.at < 0 || start < 0 || a.at == start + written.length)
+    /** Null also after a slow answer: it would hold up the Stop button, and the user may have typed since. */
+    private fun read(count: Int): Around? {
+        val asked = now()
+        val a = spot.around(count)
+        if (now() - asked > SLOW) { slow = true; return null }
+        return a
+    }
     /** Still the same place: our words, or what was there before them, are right before the cursor. */
     fun here(): Boolean {
         val n = maxOf(CHECK, last + 8)
@@ -62,10 +69,7 @@ internal class LiveText(private val spot: Spot, private val now: () -> Long, val
         var text = format(rest)
         if (!final && (text.isEmpty() || sure && seen == null && written.trimEnd() == lead + text)) return true
         val need = maxOf(CHECK, last + 8, written.length - common(written, lead + text) + 8)
-        val asked = now()
-        val a = spot.around(need) ?: return false
-        // A field that answers this slowly would hold up the Stop button, and the user may have typed since.
-        if (!final && now() - asked > SLOW) { slow = true; return false }
+        val a = read(need) ?: return false
         if (!tried) {
             // Replaces what was selected when the dictation began, never something selected since.
             if (a.selected.isNotEmpty() && (a.selected != begun!!.selected || a.at != begun!!.at)) return false
@@ -76,7 +80,7 @@ internal class LiveText(private val spot: Spot, private val now: () -> Long, val
             if (!final && now() - since < PAUSE) return true
             if (a.selected.isNotEmpty()) return false
             if (written.isNotEmpty()) {
-                if (!sure && spot.around(4 * need)?.before?.contains(written.takeLast(maxOf(CHECK, last))) != true) lost = true
+                if (!sure && !(read(4 * need) ?: return false).before.contains(written.takeLast(maxOf(CHECK, last)))) lost = true
                 left = end
             }
             written = ""; original = ""; start = a.at; last = 0
@@ -93,7 +97,7 @@ internal class LiveText(private val spot: Spot, private val now: () -> Long, val
     /** Takes back what it wrote and restores the selection. */
     fun undo() {
         if (written.isEmpty()) return
-        val a = spot.around(written.length) ?: return
+        val a = read(written.length) ?: return
         if (holds(a, written.length)) replace(original, a)
     }
 

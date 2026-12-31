@@ -50,7 +50,7 @@ internal fun around(s: SurroundingText): Around? {
 
 /** Android 8–12, where the service has no input connection. A failed action may still arrive late. */
 internal fun replaceText(node: AccessibilityNodeInfo, text: String, delete: Int = 0): Boolean {
-    val old = if (node.isShowingHintText) "" else node.text ?: ""
+    val old = if (node.isShowingHintText) "" else node.text ?: return false // Not told is not empty.
     // An empty field may not say where its cursor is.
     val start = if (old.isEmpty()) 0 else minOf(node.textSelectionStart, node.textSelectionEnd) - delete
     val end = if (old.isEmpty()) 0 else maxOf(node.textSelectionStart, node.textSelectionEnd)
@@ -191,8 +191,8 @@ class FloatingButton : AccessibilityService() {
 
     private val check = Runnable { refresh() }
     private var missed = 0
-    /** Something has changed. */
-    private fun look() { missed = 0; refresh() }
+    /** Something has changed. While dictating that is no reason for more patience: the microphone is on. */
+    private fun look() { if (!key.active) missed = 0; refresh() }
     private fun refresh() {
         main.removeCallbacks(check)
         val now = focused()?.identity()
@@ -272,15 +272,18 @@ class FloatingButton : AccessibilityService() {
                 return Around(text.substring(maxOf(0, from - count), from), text.substring(from, to), text.getOrNull(to), from)
             }
             override fun write(delete: Int, text: String, seen: Around): Boolean {
+                // An app that answers slowly may have got more typing since [seen].
+                val asked = SystemClock.uptimeMillis()
+                fun slow() = SystemClock.uptimeMillis() - asked > LiveText.SLOW
                 if (Build.VERSION.SDK_INT >= 33 && !legacy) {
-                    here() ?: return false
+                    if (here() == null || slow()) return false
                     val connection = inputMethod?.currentInputConnection ?: return false
                     if (delete > 0) connection.deleteSurroundingText(delete, 0)
                     connection.commitText(text, 1, null)
                     return true
                 }
                 // This sets the whole text, so nothing may have changed since it was read.
-                return fresh()?.takeIf { around(it, seen.before.length) == seen }?.let { replaceText(it, text, delete) } == true
+                return fresh()?.takeIf { !slow() && around(it, seen.before.length) == seen }?.let { replaceText(it, text, delete) } == true
             }
             override fun insert(text: String): Boolean {
                 val node = (if (legacy) fresh() else here()) ?: return false

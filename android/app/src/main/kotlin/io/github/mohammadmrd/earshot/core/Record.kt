@@ -220,7 +220,7 @@ internal class DiskRecording(
             if (!marker.delete() && marker.exists()) throw IOException("Cannot finalize the recording.")
             return track.file
         } catch (e: Throwable) {
-            if (cancelled || !keep || track.file.length() <= Track.HEADER) dir.deleteRecursively()
+            if (cancelled || !keep || track.published == 0 && track.file.length() <= Track.HEADER) dir.deleteRecursively()
             throw problem(e)
         } finally {
             channel.close()

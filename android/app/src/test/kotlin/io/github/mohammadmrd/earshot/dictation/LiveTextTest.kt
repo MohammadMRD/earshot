@@ -73,6 +73,17 @@ class LiveTextTest {
         val g = Field(""); val m = live(g)
         m.show(w("ton")); g.late = { time += 600; g.type("x") }
         m.show(w("tan")); assertEquals("tonx", g.text)
+        // The same for the last look, and for taking everything back.
+        for (last in listOf<(LiveText) -> Unit>({ assertFalse(it.show(w("tan"), true)) }, { it.undo() })) {
+            val h = Field(""); val n = live(h)
+            n.show(w("ton")); h.late = { time += 600; h.type("x") }
+            last(n); assertEquals("tonx", h.text)
+        }
+        // The second look, when the first was quick.
+        val h = Field("ab"); val n = live(h)
+        n.show(w("ton")); h.type("x")
+        var looks = 0; h.late = { if (++looks == 2) { time += 600; h.from = 0 } }
+        assertFalse(n.show(w("ton tan"), true)); assertEquals("abtonx", h.text)
     }
     @Test fun endsWhileTyping() {
         val f = Field(""); val l = live(f)

@@ -41,6 +41,10 @@ class FakeCore(private val root: File, private val persian: Boolean = false, ins
     @Volatile var limit = Double.MAX_VALUE
     /** What was really read for a transcription. */
     @Volatile var read: Uri? = null
+    /** The recovery waits for this. */
+    @Volatile var gate: Job? = null
+    /** The folder of recordings cannot be listed. */
+    @Volatile var blind = false
     private val active = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
 
     override val packs = MutableStateFlow(list.map { it.copy(installed = installed && it.file in setOf("en-ru-uk.tzf", "fa.tzf")) })
@@ -131,7 +135,8 @@ class FakeCore(private val root: File, private val persian: Boolean = false, ins
             emit(SpeechEvent.Commit(line)); emit(SpeechEvent.Progress((i + 1f) / all.size))
         }
     }
-    override suspend fun unfinished() = File(root, "Recordings").listFiles().orEmpty().filter { it.name !in active }.map { File(it, "audio.wav") }.filter { it.length() > 44 }
+    override suspend fun unfinished(): List<File> = if (blind) emptyList() else { gate?.join(); sounds() }
+    private fun sounds() = File(root, "Recordings").listFiles().orEmpty().filter { it.name !in active }.map { File(it, "audio.wav") }.filter { it.length() > 44 }
 
     private companion object {
         val list = listOf(
