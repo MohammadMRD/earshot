@@ -43,9 +43,11 @@ internal class Track(val file: File) {
         write { disk.setLength(HEADER + frame * 2L) }
     }
     private fun write(body: () -> Unit) = try { body(); published = cursor; error = null } catch (e: IOException) { error = problem(e) }
+    /** All of it, safely on the disk. */
+    fun save() = write { if (disk.length() < HEADER + cursor * 2L) disk.setLength(HEADER + cursor * 2L); writeHeader(disk, cursor); disk.fd.sync(); synced = cursor }
     fun close() {
         if (ended) return
-        write { if (disk.length() < HEADER + cursor * 2L) disk.setLength(HEADER + cursor * 2L); writeHeader(disk, cursor); disk.fd.sync() }
+        save()
         ended = true
     }
     /** After the last read. */

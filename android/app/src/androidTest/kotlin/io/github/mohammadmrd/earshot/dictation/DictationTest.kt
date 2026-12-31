@@ -65,6 +65,8 @@ class DictationTest {
             starts++
             if (busy) throw SpeechException(Problem.MicBusy)
             return object : Recording {
+                override suspend fun pause() = error("Dictation is never paused.")
+                override suspend fun resume() = error("Dictation is never paused.")
                 override val id = UUID.randomUUID()
                 private val queue = Channel<SpeechEvent>(Channel.UNLIMITED)
                 override val events = queue.receiveAsFlow()

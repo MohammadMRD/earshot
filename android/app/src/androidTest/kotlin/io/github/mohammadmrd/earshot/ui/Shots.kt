@@ -11,6 +11,7 @@ import androidx.test.platform.app.InstrumentationRegistry
 import io.github.mohammadmrd.earshot.App
 import io.github.mohammadmrd.earshot.MainActivity
 import io.github.mohammadmrd.earshot.core.Problem
+import io.github.mohammadmrd.earshot.core.Word
 import java.io.File
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -51,8 +52,45 @@ class Shots {
         error("Nothing to press: $label among $seen")
     }
     private fun act(f: AppModel.() -> Unit) = test.runOnMainSync { app.model.f() }
-    private fun idle() { while (app.model.mode != Mode.Idle) Thread.sleep(30) }
+    private fun until(m: Mode) { while (app.model.mode != m) Thread.sleep(30) }
+    private fun idle() = until(Mode.Idle)
 
+    /** A recording with a pause. With -e theme dark for the night colours. */
+    @Test fun pause() {
+        if (args.getString("name") == null) return
+        for (p in listOf(Manifest.permission.RECORD_AUDIO, Manifest.permission.POST_NOTIFICATIONS)) test.uiAutomation.grantRuntimePermission(app.packageName, p)
+        app.getSharedPreferences("app", 0).edit().clear().commit()
+        test.runOnMainSync { app.model = AppModel(app, FakeCore(root, args.getString("persian") == "true"), root).apply { appearance(args.getString("theme") ?: "light") } }
+        ActivityScenario.launch(MainActivity::class.java).use {
+            Thread.sleep(1000)
+            act { record() }; until(Mode.Live); shot("1-recording", 6500)
+            act { pause() }; until(Mode.Paused); shot("2-paused", 1500)
+            act { resume() }; until(Mode.Live); shot("3-resumed", 4500)
+            act { stop() }; idle(); shot("4-finished", 2200)
+        }
+        act { appearance("system") }
+    }
+    /** The list of transcripts over some days. */
+    @Test fun list() {
+        if (args.getString("name") == null) return
+        app.getSharedPreferences("app", 0).edit().clear().commit()
+        val noon = java.time.LocalDate.now().atTime(12, 0).atZone(java.time.ZoneId.systemDefault()).toInstant().toEpochMilli()
+        fun add(hours: Double, kind: Kind, title: String?, seconds: Double, text: String) = Transcripts(root).save(Session(
+            at = noon + (hours * 3_600_000).toLong(), kind = kind, title = title, lang = "en", seconds = seconds,
+            words = Words(text.split(' ').mapIndexed { i, w -> Word(w, i * 0.4, i * 0.4 + 0.3) })))
+        add(-2.4, Kind.Dictation, null, 48.0, "Remember to water the plants on the balcony and call the bike shop about the new wheel.")
+        add(-3.7, Kind.Dictation, "Ideas for the garden", 312.0, "Two raised beds along the wall, tomatoes on the left, herbs close to the kitchen door.")
+        add(-20.5, Kind.File, "interview.m4a", 1845.0, "Thank you for taking the time today. Could you tell us how the project began?")
+        add(-26.0, Kind.Dictation, "Trip to the lake", 126.0, "We meet at the station at nine and take the slow train, so everybody can bring a bike.")
+        add(-51.3, Kind.Dictation, null, 35.0, "The library closes earlier on Thursday, so bring the books back in the morning.")
+        add(-73.0, Kind.File, "lecture-04.mp3", 3120.0, "Last week we looked at how rivers shape a valley. Today we follow the water to the sea.")
+        test.runOnMainSync { app.model = AppModel(app, FakeCore(root), root).apply { appearance(args.getString("theme") ?: "light") } }
+        ActivityScenario.launch(MainActivity::class.java).use {
+            while (!app.model.loaded) Thread.sleep(30)
+            act { go(Screen.History) }; shot("list", 2000)
+        }
+        act { appearance("system") }
+    }
     @Test fun all() {
         if (args.getString("name") == null) return
         val persian = args.getString("persian") == "true"

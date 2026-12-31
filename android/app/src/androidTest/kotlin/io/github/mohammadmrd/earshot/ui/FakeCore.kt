@@ -35,6 +35,15 @@ class FakeCore(private val root: File, private val persian: Boolean = false, ins
     /** The time of one step of a download. */
     @Volatile var pace = 15L
     var cancelled = 0
+    /** How long closing the microphone takes, and how often it was opened again. */
+    @Volatile var closing = 50L
+    @Volatile var reopened = 0
+    /** How long going on takes. */
+    @Volatile var slow = 150L
+    /** The microphone is open. */
+    @Volatile var listening = false
+    /** The last words before a pause wait for this. */
+    @Volatile var hold: Job? = null
     /** stop() fails, although the sound is on the disk. */
     @Volatile var stopFails = false
     /** The recording ends by itself after so many seconds. */
@@ -84,8 +93,10 @@ class FakeCore(private val root: File, private val persian: Boolean = false, ins
             override val id: UUID = UUID.randomUUID().also { active += it.toString() }
             private val channel = Channel<SpeechEvent>(Channel.UNLIMITED)
             override val events: Flow<SpeechEvent> = channel.receiveAsFlow()
-            private val from = System.nanoTime()
-            private val spoken get() = (System.nanoTime() - from) / 1e9
+            private var before = 0.0
+            private var from = System.nanoTime()
+            private val spoken get() = synchronized(this) { before + if (listening) (System.nanoTime() - from) / 1e9 else 0.0 }
+            init { listening = true }
             private val said = ArrayList<Word>()
             private val job: Job = CoroutineScope(Dispatchers.Default).launch {
                 channel.trySend(SpeechEvent.Started)
@@ -93,7 +104,13 @@ class FakeCore(private val root: File, private val persian: Boolean = false, ins
                 for (line in words(200)) {
                     var sent = 0
                     var beat = 0
+                    var told = false
                     while (isActive) {
+                        if (!listening) {
+                            if (!told) { hold?.join(); line.filter { it.start < spoken }.drop(sent).let { if (it.isNotEmpty()) say(it); sent += it.size }; channel.trySend(SpeechEvent.Paused(spoken)); told = true }
+                            delay(20); continue
+                        }
+                        told = false
                         val t = spoken
                         if (t > limit) { channel.close(); return@launch }
                         val heard = line.filter { it.start < t }
@@ -109,8 +126,22 @@ class FakeCore(private val root: File, private val persian: Boolean = false, ins
                 }
             }
             private fun say(w: List<Word>) { said += w; channel.trySend(SpeechEvent.Commit(w)) }
+            override suspend fun pause(): Double {
+                delay(closing)
+                synchronized(this) { before = spoken; listening = false }
+                wav(File(root, "Recordings/$id/audio.wav"), before)
+                return before
+            }
+            override suspend fun resume() {
+                delay(slow)
+                fail?.let { throw SpeechException(it) }
+                if (!job.isActive) throw SpeechException(Problem.Engine, "The recording has ended.")
+                synchronized(this) { from = System.nanoTime(); listening = true; reopened++ }
+                channel.trySend(SpeechEvent.Started)
+            }
             override suspend fun stop(): File {
                 val end = spoken
+                listening = false
                 job.cancel(); job.join()
                 delay(300)
                 if (missing > 0) channel.trySend(SpeechEvent.Behind(missing))
@@ -120,7 +151,7 @@ class FakeCore(private val root: File, private val persian: Boolean = false, ins
                 if (stopFails) throw SpeechException(Problem.Engine, "The end could not be written.")
                 return file
             }
-            override fun cancel() { active -= id.toString(); cancelled++; job.cancel(); channel.close() }
+            override fun cancel() { listening = false; active -= id.toString(); cancelled++; job.cancel(); channel.close() }
         }
     }
     override fun transcribe(source: Uri, lang: String): Flow<SpeechEvent> = flow {

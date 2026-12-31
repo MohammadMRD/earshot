@@ -8,7 +8,9 @@ import android.net.Uri
 import androidx.compose.ui.semantics.getOrNull
 import androidx.compose.ui.test.SemanticsMatcher
 import androidx.compose.ui.test.assertHasClickAction
+import androidx.compose.ui.test.assertHeightIsAtLeast
 import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.assertWidthIsAtLeast
 import androidx.compose.ui.test.click
 import androidx.compose.ui.test.hasContentDescription
 import androidx.compose.ui.test.hasText
@@ -20,6 +22,7 @@ import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performTextInput
 import androidx.compose.ui.test.performTextReplacement
 import androidx.compose.ui.test.performTouchInput
+import androidx.compose.ui.unit.dp
 import androidx.test.core.app.ActivityScenario
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
@@ -77,6 +80,8 @@ class AppTest {
         val audio: String? = json.optString("audio").ifEmpty { null }
         val missing: Double? = if (json.has("missing")) json.getDouble("missing") else null
         val cut = json.getBoolean("cut")
+        val seconds = json.getDouble("seconds")
+        val pauses = json.optJSONArray("pauses")?.let { a -> List(a.length(), a::getDouble) }.orEmpty()
     }
     private fun disk() = File(root, "Transcripts").listFiles().orEmpty().filter { it.extension == "json" }
         .mapNotNull { try { Saved(JSONObject(it.readText())) } catch (_: java.io.FileNotFoundException) { null } } // Deleted since it was listed.
@@ -201,6 +206,238 @@ class AppTest {
         window!!.recreate()
         ui.onNodeWithContentDescription("Stop recording").assertIsDisplayed()
         assertEquals(1, model.run)
+    }
+
+    // ---- pause ----
+    private fun words(more: Int) { val n = model.session!!.words.size; until("more words") { model.session!!.words.size >= n + more } }
+    private fun pause() { tap("Pause recording"); until("paused") { model.mode == Mode.Paused } }
+    private fun resume() { tap("Resume recording"); until("live") { model.mode == Mode.Live } }
+    @Test fun pausesKeepOneRecording() {
+        launch()
+        tap("Record"); until("live") { model.mode == Mode.Live }; words(8)
+        val at = List(2) {
+            pause()
+            assertFalse(core.listening)
+            val time = model.pausedAt!!
+            ui.onNodeWithContentDescription("Resume recording").assertHasClickAction()
+            ui.onNodeWithContentDescription("Finish recording").assertHasClickAction()
+            see("Paused at ${clock(time)}")
+            until("saved as a whole transcript") { disk().singleOrNull()?.let { !it.cut && it.seconds == time && it.missing == null } == true }
+            val said = model.session!!.words
+            Thread.sleep(1600)
+            assertEquals(time, model.pausedAt!!, 0.0); assertEquals(said, model.session!!.words); assertEquals(Guess(), model.guess)
+            ui.onNodeWithContentDescription("Recorded ${clock(time)}").assertIsDisplayed()
+            resume()
+            assertEquals(time, (android.os.SystemClock.elapsedRealtime() - model.startedAt!!) / 1000.0, 0.8) // On from where it stood.
+            words(8)
+            time
+        }
+        tap("Stop recording")
+        until("saved") { model.mode == Mode.Idle && disk().singleOrNull()?.let { !it.cut && it.words > 20 } == true }
+        assertEquals(at, disk().single().pauses)
+        ui.onNodeWithContentDescription("Record").assertHasClickAction() // Never "New recording".
+        for (t in at) see("Paused at ${clock(t)}")
+        val s = model.session!!
+        assertFalse("Paused" in s.text); assertTrue(s.seconds > at[1])
+        assertTrue(s.words.zipWithNext().all { (a, b) -> a.start < b.start })
+        restart(); act { show(sessions.single()) }; see("Paused at ${clock(at[0])}")
+        assertEquals(at, model.session!!.pauses); assertNull(model.notice)
+        act { go(Screen.History) }; see("The new build")
+        ui.onNodeWithContentDescription("Search transcripts").performTextInput("Paused"); see("Nothing matches.")
+    }
+    @Test fun finishedWhilePaused() {
+        launch()
+        tap("Record"); until("live") { model.mode == Mode.Live }; words(8); pause()
+        val time = model.pausedAt!!
+        Thread.sleep(600); tap("Finish recording")
+        until("saved") { model.mode == Mode.Idle && disk().singleOrNull()?.let { !it.cut && it.audio != null } == true }
+        assertEquals(time, model.session!!.seconds, 0.001)
+        assertTrue(disk().single().pauses.isEmpty()) // Nothing comes after it.
+        val first = model.session!!.id
+        tap("Record"); until("another") { model.mode == Mode.Live }; assertTrue(model.session!!.id != first)
+    }
+    @Test fun pausedInTheNotification() {
+        launch()
+        val shown = app.getSystemService(NotificationManager::class.java)
+        fun action(name: String) = shown.activeNotifications.firstNotNullOfOrNull { n -> n.notification.actions?.firstOrNull { it.title == name } }?.actionIntent
+        fun press(name: String) { until(name) { action(name) != null }; Thread.sleep(600); action(name)!!.send() }
+        tap("Record"); until("live") { model.mode == Mode.Live && model.guarded }
+        test.uiAutomation.performGlobalAction(android.accessibilityservice.AccessibilityService.GLOBAL_ACTION_HOME)
+        until("out of sight") { !model.visible }
+        words(4)
+        press("Pause"); until("paused") { model.mode == Mode.Paused }
+        val old = action("Resume")
+        until("said") { shown.activeNotifications.any { it.notification.extras.getString("android.title") == "Paused" && it.notification.actions.map { a -> a.title } == listOf("Resume", "Finish") } }
+        Thread.sleep(1000); assertTrue(model.guarded); assertEquals(Mode.Paused, model.mode)
+        press("Resume"); until("live") { model.mode == Mode.Live }; words(4)
+        press("Pause"); until("paused") { model.mode == Mode.Paused }
+        press("Finish"); until("stopped") { model.mode == Mode.Idle && disk().singleOrNull()?.let { !it.cut && it.pauses.size == 1 } == true }
+        until("no notification") { shown.activeNotifications.isEmpty() }
+        old?.send(); Thread.sleep(500); assertEquals(Mode.Idle, model.mode)
+    }
+    @Test fun endedWhilePausedIsAWholeTranscript() {
+        launch()
+        tap("Record"); until("live") { model.mode == Mode.Live }; words(8); pause()
+        until("saved") { disk().singleOrNull()?.let { !it.cut && it.words > 0 } == true }
+        val before = model
+        val said = model.session!!.words
+        core = FakeCore(root); restart()
+        assertNull(model.notice)
+        model.sessions.single().let { assertFalse(it.cut); assertNull(it.missing); assertEquals(said, it.words); assertTrue(it.pauses.isEmpty()); assertTrue(it.seconds > 0) }
+        // Ended after going on: there is sound without text.
+        test.runOnMainSync { before.resume() }; until("cut", 20_000) { disk().singleOrNull()?.cut == true }
+        core = FakeCore(root); restart(); see("A recording was cut short")
+        test.runOnMainSync { before.stop() }; until("over") { before.mode == Mode.Idle }
+    }
+    @Test fun speechAfterAPauseIsNoticedWithoutItsText() {
+        launch()
+        val id = UUID.randomUUID()
+        // Ended after going on, and only the pause had been written down.
+        core.wav(File(root, "Recordings/$id/audio.wav"), 9.0)
+        Transcripts(root).save(Session(kind = Kind.Dictation, audio = "Recordings/$id/audio.wav", seconds = 5.0, words = Words(listOf(Word("Before", 0.0, 1.0)))))
+        restart(); see("A recording was cut short")
+        model.sessions.single().let { assertTrue(it.cut); assertEquals(9.0, it.seconds, 0.01); assertEquals(listOf(5.0), it.pauses) }
+    }
+    @Test fun pausingLastsUntilAllIsSaved() {
+        launch()
+        tap("Record"); until("live") { model.mode == Mode.Live }; words(4)
+        val gate = kotlinx.coroutines.Job(); core.hold = gate
+        tap("Pause recording"); until("closed") { !core.listening }
+        see("Pausing"); Thread.sleep(500); assertEquals(Mode.Pausing, model.mode); assertTrue(disk().single().cut)
+        gate.complete()
+        var cut: Boolean? = null // On the disk by the time it says so.
+        until("at rest") { test.runOnMainSync { if (model.mode == Mode.Paused) cut = disk().single().cut }; cut != null }
+        assertEquals(false, cut)
+        ui.onNodeWithText("Paused").assertIsDisplayed()
+        resume(); words(4)
+        val folder = File(root, "Transcripts").apply { setWritable(false) }
+        try { pause(); see("could not be saved"); assertTrue(model.trouble!!.contains("could not be saved")) } finally { folder.setWritable(true) }
+        ui.onNodeWithText("Try again").performClick(); until("saved") { model.unsaved.isEmpty() && disk().singleOrNull()?.cut == false }
+    }
+    @Test fun explicitPressesAreNeverLost() {
+        launch()
+        act { record() }; until("live") { model.mode == Mode.Live }; words(2)
+        val what = "run/${model.run}"
+        act { pause(what) }; until("paused") { model.mode == Mode.Paused }
+        act { resume(what) }
+        // In the same moment in which the recording goes on.
+        until("live") { var live = false; test.runOnMainSync { live = model.mode == Mode.Live; if (live) model.pause(what) }; live }
+        until("paused") { model.mode == Mode.Paused }
+        act { resume(what); pause(what) } // And while it is about to.
+        until("paused again") { model.mode == Mode.Paused && model.session!!.pauses.size == 3 }
+        Thread.sleep(500); assertFalse(core.listening)
+        act { resume("run/0"); pause("run/0") }; assertEquals(Mode.Paused, model.mode)
+    }
+    @Test fun theLastPressWins() {
+        launch { closing = 1000 }
+        act { record() }; until("live") { model.mode == Mode.Live }; words(2)
+        act { pause(); resume(); pause() } // While the microphone closes.
+        until("paused") { model.mode == Mode.Paused }
+        Thread.sleep(500); assertEquals(Mode.Paused, model.mode); assertEquals(0, core.reopened)
+        act { resume(); pause(); resume() }; until("live") { model.mode == Mode.Live }
+        Thread.sleep(1500); assertEquals(Mode.Live, model.mode); assertEquals(1, core.reopened)
+        // Going on waits until the last words are there, and Finish does not.
+        val gate = kotlinx.coroutines.Job(); core.hold = gate; words(2)
+        act { pause(); resume() }; until("closed") { !core.listening }
+        Thread.sleep(500); assertEquals(Mode.Pausing, model.mode); assertEquals(1, core.reopened)
+        gate.complete(); until("live") { model.mode == Mode.Live }; assertEquals(2, core.reopened)
+        core.hold = kotlinx.coroutines.Job()
+        act { pause(); resume() }; until("closed") { !core.listening }
+        act { stop() }; until("finished") { model.mode == Mode.Idle }; assertEquals(2, core.reopened)
+        until("saved") { disk().singleOrNull()?.let { !it.cut && it.pauses.size == 2 } == true }
+    }
+    /** Ended while a call still holds the microphone: nothing was said, so there is nothing to recover. */
+    @Test fun endedBeforeThereIsNewSound() {
+        launch()
+        act { record() }; until("live") { model.mode == Mode.Live }; words(4); pause()
+        core.slow = 60_000
+        val before = model
+        act { resume() }; assertEquals(Mode.Resuming, model.mode); Thread.sleep(500)
+        core = FakeCore(root); restart()
+        assertNull(model.notice); assertFalse(model.sessions.single().cut)
+        test.runOnMainSync { before.stop() }; until("over") { before.mode == Mode.Idle }
+    }
+    @Test fun failedResumeIsSaidInTheNotification() {
+        launch()
+        val shown = app.getSystemService(NotificationManager::class.java)
+        fun note() = shown.activeNotifications.firstOrNull()?.notification
+        fun title() = note()?.extras?.getString("android.title")
+        act { record() }; until("live") { model.mode == Mode.Live && model.guarded }; words(2); pause()
+        test.uiAutomation.performGlobalAction(android.accessibilityservice.AccessibilityService.GLOBAL_ACTION_HOME)
+        until("out of sight") { !model.visible }; until("said") { title() == "Paused" }
+        core.fail = Problem.MicBusy; core.slow = 1500
+        note()!!.actions.first { it.title == "Resume" }.actionIntent.send()
+        until("resuming") { title() == "Resuming" }
+        until("reason") { title() == "Paused" && note()!!.extras.getCharSequence("android.text")!!.contains("still paused") }
+        assertEquals(listOf("Resume", "Finish"), note()!!.actions.map { it.title })
+    }
+    /** Held on Pause while the notification pauses: letting go must not finish. */
+    @Test fun aPressBelongsToTheKeyItBeganOn() {
+        launch()
+        act { record() }; until("live") { model.mode == Mode.Live }; words(2)
+        ui.onNodeWithContentDescription("Pause recording").performTouchInput { down(center) }
+        act { pause("run/$run") }; until("paused") { model.mode == Mode.Paused }
+        Thread.sleep(700)
+        ui.onNodeWithContentDescription("Finish recording").performTouchInput { up() }
+        ui.waitForIdle(); assertEquals(Mode.Paused, model.mode)
+        tap("Finish recording"); until("finished") { model.mode == Mode.Idle }
+    }
+    @Test fun failedResumeStaysPaused() {
+        launch()
+        tap("Record"); until("live") { model.mode == Mode.Live }; words(8); pause()
+        val time = model.pausedAt!!
+        core.fail = Problem.MicBusy
+        repeat(2) {
+            tap("Resume recording"); see("The recording is still paused.")
+            until("paused") { model.mode == Mode.Paused }; assertEquals(time, model.pausedAt!!, 0.0)
+            until("saved") { disk().singleOrNull()?.cut == false }
+        }
+        core.fail = null
+        resume(); assertNull(model.notice); words(4)
+        assertEquals(listOf(time), model.session!!.pauses)
+        pause(); core.fail = Problem.MicBusy; tap("Resume recording"); see("still paused"); Thread.sleep(600)
+        tap("Finish recording"); until("saved") { model.mode == Mode.Idle && disk().singleOrNull()?.let { !it.cut && it.pauses == listOf(time) } == true }
+    }
+    @Test fun fastPresses() {
+        launch()
+        act { record(); pause(); pressFinish() }; assertEquals(Mode.Starting, model.mode) // Nothing to pause yet, and no end by accident.
+        until("live") { model.mode == Mode.Live }; words(4)
+        act { pressPause(); pause(); pressPause(); pressFinish() } // A double tap on Pause does not finish.
+        until("paused") { model.mode == Mode.Paused }
+        act { press(); press(); press() }; assertEquals(Mode.Resuming, model.mode)
+        until("live") { model.mode == Mode.Live }
+        act { press() }; assertEquals(Mode.Live, model.mode) // Nor does one on Resume.
+        assertEquals(1, model.session!!.pauses.size)
+        words(4)
+        act { pause(); stop() } // Finished while pausing.
+        until("saved") { model.mode == Mode.Idle && disk().singleOrNull()?.let { !it.cut && it.pauses.size == 1 } == true }
+        act { record() }; until("live") { model.mode == Mode.Live }; words(2)
+        act { pause() }; until("paused") { model.mode == Mode.Paused }
+        act { resume(); stop() } // Finished while going on.
+        until("saved") { model.mode == Mode.Idle && disk().size == 2 && disk().none { it.cut } }
+        Thread.sleep(500); assertEquals(Mode.Idle, model.mode); assertFalse(core.listening)
+        // Finish counts at once when something else was pressed after Pause.
+        core.closing = 1000; val opened = core.reopened
+        act { record() }; until("live") { model.mode == Mode.Live }; words(2)
+        act { pressPause(); resume(); pressFinish() }; assertEquals(Mode.Stopping, model.mode)
+        until("finished") { model.mode == Mode.Idle }; Thread.sleep(500); assertEquals(opened, core.reopened)
+    }
+    @Test fun pausedIsBusy() {
+        launch(); store("Shopping", "milk"); reload()
+        act { record() }; until("live") { model.mode == Mode.Live }; words(2); pause()
+        val s = model.session!!.id
+        act { open(lent("file")) }; see("Finish the current transcription first")
+        act { show(sessions.first { it.title == "Shopping" }); record(); delete(session!!); updates.checkNow() }
+        assertEquals(s, model.session!!.id); assertEquals(2, model.sessions.size); assertTrue(model.recordingNow); assertFalse(model.updates.available)
+        window!!.recreate()
+        ui.onNodeWithContentDescription("Resume recording").assertIsDisplayed(); see("Paused at")
+        ui.onNodeWithContentDescription("Finish recording").assertIsDisplayed().assertWidthIsAtLeast(48.dp).assertHeightIsAtLeast(48.dp)
+        // Without the service nothing is lost either: the microphone is off.
+        app.stopService(Intent(app, RecordingService::class.java)); until("unguarded") { !model.guarded }
+        window!!.moveToState(androidx.lifecycle.Lifecycle.State.CREATED); until("out of sight") { !model.visible }
+        Thread.sleep(300); assertEquals(Mode.Paused, model.mode)
+        window!!.moveToState(androidx.lifecycle.Lifecycle.State.RESUMED)
+        resume(); until("guarded again") { model.guarded }
     }
     @Test fun cancelWhileStarting() {
         launch()

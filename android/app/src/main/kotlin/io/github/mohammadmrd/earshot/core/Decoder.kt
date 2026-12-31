@@ -74,6 +74,8 @@ internal class LanguageChoice(pool: ModelPool, requested: String, private val em
     }
     /** The audio heard so far will come again. */
     fun rewind() { found.clear(); searched = 0 }
+    /** After a pause: until the language is sure, what comes next is listened to as from the start. */
+    fun again() { rewind(); if (!confirmed) step = 0 }
     /** Back to what is loaded, when the detected language's pack has been removed meanwhile. */
     fun keep(pack: Entry, lang: String) { this.pack = pack; this.lang = lang; step = steps.size; emit(SpeechEvent.Language(lang, 0f)) }
     fun file(speech: Samples) {
@@ -191,9 +193,11 @@ internal class LiveDecoder(private val pool: ModelPool, lang: String, private va
     private fun feed(x: FloatArray, n: Int) {
         for (i in 0 until n step 4096) { check(); handle(Native.sessionPush(session, x, i, minOf(4096, n - i))) }
     }
+    /** The words of this session are not true any more. */
+    private fun forget() = emit(if (settled.isEmpty()) SpeechEvent.Reset else SpeechEvent.Replace(settled.toList()))
     private fun switchLanguage() {
         check()
-        emit(SpeechEvent.Reset)
+        forget()
         offset = frames - kept.size
         begin()
         feed(kept.data, kept.size)
@@ -267,7 +271,14 @@ internal class LiveDecoder(private val pool: ModelPool, lang: String, private va
     /** After an error: back to the last renewal. The audio from [offset] on has to be pushed again. */
     fun restart() {
         frames = offset; kept.clear(); recent.clear(); heard = false; choice.rewind()
-        emit(if (settled.isEmpty()) SpeechEvent.Reset else SpeechEvent.Replace(settled.toList()))
+        forget()
+        begin()
+    }
+    /** The recording was paused here: all words so far are final, and what comes next is heard for itself. */
+    fun settle() {
+        finish()
+        settled += words; offset = frames
+        kept.clear(); recent.clear(); heard = false; choice.again()
         begin()
     }
     fun finish() {

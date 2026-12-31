@@ -20,6 +20,7 @@ import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExecutorCoroutineDispatcher
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.asCoroutineDispatcher
 import kotlinx.coroutines.async
@@ -31,6 +32,9 @@ import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.onEach
 import kotlinx.coroutines.flow.receiveAsFlow
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 
 private fun priority(value: Int) { try { Process.setThreadPriority(value) } catch (_: RuntimeException) {} }
@@ -42,7 +46,7 @@ internal fun decodingThread(): ExecutorCoroutineDispatcher = Executors.newSingle
 
 /** Where a recording's sound comes from. The tests have their own. */
 internal interface Sound {
-    /** Calls [Listener] from one thread, until [stop] has returned. */
+    /** Calls [Listener] from one thread, until [stop] has returned. May start again after that. */
     fun start(to: Listener)
     fun stop()
     interface Listener {
@@ -84,7 +88,16 @@ internal class DiskRecording(
     private var energy = 0.0
     private var faulty = false
     private var lag = 0.0
-    @Volatile private var started = false
+    /** No sound has come since the recording began or went on. */
+    @Volatile private var fresh = true
+    @Volatile private var paused = false
+    /** Where the recording was paused, in frames. */
+    private class Cut(val at: Int) { var told = false }
+    @Volatile private var cuts = emptyList<Cut>()
+    /** Recognition has given up. */
+    private var gone = false
+    /** Pausing, going on and ending: one after another. */
+    private val turn = Mutex()
     private var committed = 0
     private var closed = false
     @Volatile private var cancelled = false
@@ -99,7 +112,7 @@ internal class DiskRecording(
             if (!dir.mkdirs() || !marker.createNewFile()) throw IOException("Cannot create the recording.")
             track = Track(File(dir, "audio.wav"))
         } catch (e: Exception) { dir.deleteRecursively(); forget(); thread.close(); throw problem(e) }
-        reader = scope.async(thread, CoroutineStart.LAZY) { decode() }
+        reader = scope.async(thread, CoroutineStart.LAZY) { try { decode() } finally { synchronized(this@DiskRecording) { gone = true; cuts.forEach { tell(it, false) } } } }
         stopping = scope.async(start = CoroutineStart.LAZY) { end() }
     }
     private fun forget() = synchronized(active) { active -= id.toString() }
@@ -119,19 +132,56 @@ internal class DiskRecording(
     suspend fun begin(wait: Long = 4000) {
         try {
             source.start(this)
-            withTimeoutOrNull(wait) { while (!started) delay(5) } ?: throw SpeechException(Problem.MicBusy, "No sound arrives from the microphone.")
+            withTimeoutOrNull(wait) { while (fresh) delay(5) } ?: throw SpeechException(Problem.MicBusy, "No sound arrives from the microphone.")
             reader.start()
         } catch (e: Throwable) { cancel(); throw e }
     }
+    @Synchronized private fun tell(cut: Cut, whole: Boolean) { if (!cut.told) { cut.told = true; emit(SpeechEvent.Paused(cut.at.toDouble() / RATE, whole)) } }
+    override suspend fun pause(): Double = withContext(NonCancellable + Dispatchers.IO) { turn.withLock {
+        if (!paused && !closed) try { source.stop() } finally { synchronized(this@DiskRecording) {
+            paused = true
+            faulty = false // Said again while it lasts.
+            track.save()
+            if (track.error != null) watch()
+            val cut = Cut(track.cursor)
+            cuts = cuts + cut
+            if (gone || track.error != null) tell(cut, false) // The words up to there will not come, or not before there is space.
+        } }
+        track.cursor.toDouble() / RATE
+    } }
+    override suspend fun resume() = resume(4000)
+    internal suspend fun resume(wait: Long) = withContext(NonCancellable + Dispatchers.IO) { turn.withLock {
+        if (closed) throw SpeechException(Problem.Engine, "The recording has ended.")
+        if (!paused) return@withLock
+        synchronized(this@DiskRecording) { fresh = true; paused = false; faulty = false }
+        try {
+            source.start(this@DiskRecording)
+            withTimeoutOrNull(wait) { while (fresh && !stopping.isActive) delay(5) }
+            synchronized(this@DiskRecording) { paused = fresh } // From here on it is too late.
+            if (paused) throw SpeechException(Problem.MicBusy, "No sound arrives from the microphone.")
+        } catch (e: Throwable) {
+            synchronized(this@DiskRecording) { paused = true }
+            source.stop()
+            throw problem(e)
+        }
+    } }
     private fun limit() {
         warn("Recording stopped at the WAV size limit.")
         stopping.start()
     }
     @Synchronized override fun sound(x: ShortArray, n: Int) {
-        if (closed || track.cursor == Track.LIMIT) return
-        if (!started) origin = System.nanoTime() - n * 1_000_000_000L / RATE
+        if (closed || paused || track.cursor == Track.LIMIT) return
+        // The clock of recorded time: it stands still during a pause.
+        if (fresh) origin = System.nanoTime() - (track.cursor.toLong() + n) * 1_000_000_000L / RATE
         track.append(x, minOf(n, Track.LIMIT - track.cursor))
         if (track.cursor == Track.LIMIT) limit()
+        watch()
+        if (fresh) { emit(SpeechEvent.Started); fresh = false }
+        energy = 0.0
+        for (i in 0 until n) energy += x[i].toDouble() * x[i]
+        emit(SpeechEvent.Level((sqrt(energy / n) / 32768).toFloat()))
+    }
+    private fun watch() {
         val fault = track.error
         if ((fault != null) != faulty) {
             faulty = fault != null
@@ -141,13 +191,9 @@ internal class DiskRecording(
                 else -> "The recording cannot be saved. ${fault.message}"
             })
         }
-        if (!started) { emit(SpeechEvent.Started); started = true }
-        energy = 0.0
-        for (i in 0 until n) energy += x[i].toDouble() * x[i]
-        emit(SpeechEvent.Level((sqrt(energy / n) / 32768).toFloat()))
     }
     @Synchronized override fun gap() {
-        if (!started || closed || track.cursor == Track.LIMIT) return
+        if (fresh || closed || paused || track.cursor == Track.LIMIT) return
         val frames = (System.nanoTime() - origin) / 1_000_000 * (RATE / 1000)
         track.pad(minOf(frames, Track.LIMIT.toLong()).toInt())
         if (track.cursor == Track.LIMIT) limit()
@@ -162,6 +208,7 @@ internal class DiskRecording(
         val job = currentCoroutineContext()
         var decoder: LiveDecoder? = null
         var frame = 0
+        var passed = 0
         var failedAt = -1
         var tries = 0
         try {
@@ -169,19 +216,23 @@ internal class DiskRecording(
             while (true) {
                 val ended = track.ended // Before the count: what was written until then is in it.
                 val count = track.published
+                val cut = cuts.firstOrNull { it.at > passed } // After the count: no sound beyond a pause is in it unnoticed.
                 try {
                     job.ensureActive()
                     val d = decoder ?: LiveDecoder(pool, lang, segment, { job.ensureActive() }, ::emit).also { decoder = it }
                     job.ensureActive()
-                    if (frame < count) {
-                        val n = minOf(4096, count - frame)
+                    if (frame == cut?.at) {
+                        d.settle(); passed = frame; behind(0.0)
+                        tell(cut, true)
+                    } else if (frame < count) {
+                        val n = minOf(4096, count - frame, (cut?.at ?: count) - frame)
                         val before = d.offset
                         d.push(read(track, frame, n))
                         frame += n
                         if (d.offset != before) tries = 0
                         behind((count - frame).toDouble() / RATE)
                     } else if (ended) { finish(d); behind(0.0); return frame
-                    } else delay(32)
+                    } else delay(if (paused) 200 else 32)
                 } catch (e: CancellationException) { throw e
                 } catch (e: Exception) {
                     // An error at the same place again would only repeat.
@@ -203,9 +254,9 @@ internal class DiskRecording(
     }
     private suspend fun end(): File {
         try {
-            try { source.stop() } finally {
+            turn.withLock { try { source.stop() } finally {
                 synchronized(this) { closed = true; track.close() }
-            }
+            } }
             track.error?.let { throw it }
             if (track.published == 0) throw SpeechException(Problem.MicBusy, "Nothing was recorded.")
             // Patience limits catch-up. A native call already in progress must return before we free its session.
@@ -255,7 +306,8 @@ internal class DiskRecording(
 internal class Mic(private val open: (Int) -> Input? = ::openRecord) : Sound {
     internal interface Input {
         fun read(x: ShortArray): Int
-        fun silenced(): Boolean = false
+        /** Android gives it silence, because of a call for example. Null: not known yet. */
+        fun silenced(): Boolean? = false
         fun release()
     }
     /** One recording at a time in the app, the keyboard and the floating button together. */
@@ -268,14 +320,17 @@ internal class Mic(private val open: (Int) -> Input? = ::openRecord) : Sound {
     private fun acquire() = acquire(MediaRecorder.AudioSource.VOICE_RECOGNITION) ?: acquire(MediaRecorder.AudioSource.MIC)
     private fun Input.close() { try { release() } catch (_: RuntimeException) {} }
     override fun start(to: Sound.Listener) {
+        stopped = false
         // A moment of patience for the recording before, which may be closing.
         if (!free.tryAcquire(500, TimeUnit.MILLISECONDS)) throw SpeechException(Problem.MicBusy, "Earshot is already recording.")
         mine = true
         val first = acquire() ?: throw SpeechException(Problem.MicBusy)
-        thread = Thread({ priority(Process.THREAD_PRIORITY_AUDIO); run(first, to) }, "earshot-microphone")
+        val again = thread != null
+        thread = Thread({ priority(Process.THREAD_PRIORITY_AUDIO); run(first, to, again) }, "earshot-microphone")
         try { thread!!.start() } catch (e: Throwable) { first.close(); throw e }
     }
-    private fun run(first: Input, to: Sound.Listener) {
+    /** [again]: after a pause. Silence during a call must not count as going on, or the microphone would hear by itself once the call ends. */
+    private fun run(first: Input, to: Sound.Listener, again: Boolean) {
         var record: Input? = first
         val x = ShortArray(RATE / 32)
         var last = System.nanoTime()
@@ -283,13 +338,15 @@ internal class Mic(private val open: (Int) -> Input? = ::openRecord) : Sound {
         var ever = false
         var retried = false
         var warned = false
+        var sure = !again
+        var held = ShortArray(0) // Until Android says whether it is real.
         try {
             while (!stopped) {
                 val mic = record
                 val n = try { mic?.read(x) ?: -1 } catch (_: RuntimeException) { -1 }
                 if (n == 0 && System.nanoTime() - last < 3_000_000_000L) { Thread.sleep(10); continue }
                 if (mic == null || n <= 0) {
-                    if (mic != null) { mic.close(); record = null; to.warn("The microphone went away. Waiting for it.") }
+                    if (mic != null) { mic.close(); record = null; held = ShortArray(0); to.warn("The microphone went away. Waiting for it.") }
                     if (!stopped) Thread.sleep(300)
                     if (!stopped) record = acquire()?.also { to.warn("Recording again.") }
                     to.gap()
@@ -297,14 +354,23 @@ internal class Mic(private val open: (Int) -> Input? = ::openRecord) : Sound {
                     continue
                 }
                 last = System.nanoTime()
-                to.sound(x, n)
+                if (sure) to.sound(x, n) else {
+                    held += x.copyOf(n)
+                    when (try { mic.silenced() } catch (_: RuntimeException) { null }) {
+                        false -> { sure = true; to.sound(held, held.size) }
+                        true -> held = ShortArray(0)
+                        null -> {}
+                    }
+                    if (!sure) continue
+                    held = ShortArray(0)
+                }
                 var quiet = true
                 for (i in 0 until n) if (x[i] != 0.toShort()) { quiet = false; break }
                 if (!quiet) { zeros = 0; ever = true; if (warned) { warned = false; to.warn("The microphone can be heard again.") }; continue }
                 if (warned) continue
                 zeros += n
                 if (zeros < RATE) continue
-                val muted = try { mic.silenced() } catch (_: RuntimeException) { false }
+                val muted = try { mic.silenced() == true } catch (_: RuntimeException) { false }
                 if (muted) { warned = true; to.warn("Android has muted the microphone: another app is using it, or microphone access is off in the quick settings.") }
                 // Some phones give nothing for speech recognition, but do for a plain recording.
                 else if (!ever && !retried && zeros >= 2 * RATE) {
@@ -313,7 +379,7 @@ internal class Mic(private val open: (Int) -> Input? = ::openRecord) : Sound {
                 } else if (zeros >= 5 * RATE) { warned = true; to.warn("No sound at all from the microphone. Check that it is not muted.") }
             }
             // Drain at most the four seconds the recorder buffers.
-            record?.let {
+            if (sure) record?.let {
                 repeat(4 * RATE / x.size) { _ ->
                     val n = it.read(x)
                     if (n <= 0) return@let
@@ -343,7 +409,7 @@ private fun openRecord(source: Int): Mic.Input? {
             record.startRecording()
             if (record.recordingState == AudioRecord.RECORDSTATE_RECORDING) return object : Mic.Input {
                 override fun read(x: ShortArray) = record.read(x, 0, x.size, AudioRecord.READ_NON_BLOCKING)
-                override fun silenced() = Build.VERSION.SDK_INT >= 29 && record.activeRecordingConfiguration?.isClientSilenced == true
+                override fun silenced() = if (Build.VERSION.SDK_INT < 29) false else record.activeRecordingConfiguration?.isClientSilenced
                 override fun release() = record.release()
             }
         }

@@ -4,6 +4,9 @@ import android.content.Context
 import android.net.Uri
 import android.os.SystemClock
 import android.util.Log
+import io.github.mohammadmrd.earshot.App
+import io.github.mohammadmrd.earshot.ui.AppModel
+import io.github.mohammadmrd.earshot.ui.Mode
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
 import java.io.File
@@ -14,6 +17,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.toList
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
@@ -210,6 +214,218 @@ class LiveCoreTest {
             val expected = plain(whole.filter { it.start >= start && it.start < end })
             assertTrue(expected.size >= 3)
             assertEquals(expected, plain(words.filter { it.start >= start && it.start < end }))
+        }
+    }
+    /** A new take after every pause, as fast as it is taken. */
+    private class Takes(private val takes: List<ShortArray>) : Sound {
+        @Volatile var done = false
+        @Volatile var open = false
+        var next = 0
+        var fail = false
+        var silent = false
+        lateinit var to: Sound.Listener
+        private var thread: Thread? = null
+        override fun start(to: Sound.Listener) {
+            this.to = to; done = false; open = true
+            if (fail) error("test")
+            if (!silent) thread = Thread { val x = takes[next++]; for (i in x.indices step 512) minOf(512, x.size - i).let { n -> to.sound(x.copyOfRange(i, i + n), n) }; done = true }.apply { start() }
+        }
+        override fun stop() { thread?.join(); open = false }
+        suspend fun await() { while (!done) delay(5) }
+    }
+    private fun words(events: List<SpeechEvent>): List<Word> {
+        var words = listOf<Word>()
+        for (e in events) { if (e is SpeechEvent.Commit) words = words + e.words; if (e is SpeechEvent.Replace) words = e.words; if (e == SpeechEvent.Reset) words = emptyList() }
+        return words.filter { it.text.isNotBlank() }
+    }
+    private fun samples(wav: File) = java.nio.ByteBuffer.wrap(wav.readBytes()).order(java.nio.ByteOrder.LITTLE_ENDIAN).let { b -> ShortArray((b.capacity() - 44) / 2) { b.getShort(44 + it * 2) } }
+    /** One file and one clock across several pauses, and every take has the words it has alone. */
+    @Test fun pausesAreExact() = runBlocking {
+        val english = clip.copyOfRange(13 * RATE, clip.size)
+        // The second pause comes in the middle of the sentence.
+        val takes = listOf(english + ShortArray(777), english.copyOf(english.size / 2 + 13), ShortArray(5001), english)
+        val sound = Takes(takes)
+        val rec = DiskRecording(core.pool, "en", sound, patience = 120_000)
+        rec.begin()
+        var frames = 0
+        val cuts = ArrayList<Double>()
+        for (i in takes.indices) {
+            if (i > 0) rec.resume()
+            sound.await()
+            frames += takes[i].size
+            if (i == takes.lastIndex) break
+            cuts += rec.pause()
+            assertEquals(frames.toDouble() / RATE, cuts.last(), 0.0)
+            assertFalse(sound.open)
+            // Whatever still comes from the old capture is not heard.
+            sound.to.sound(ShortArray(512) { 9999 }, 512); sound.to.gap(); delay(300); sound.to.gap()
+            assertEquals(cuts.last(), rec.pause(), 0.0) // Twice changes nothing.
+            // A crash or power loss now: a right header, and all the sound.
+            assertEquals(Track.header(frames).getInt(40), java.nio.ByteBuffer.wrap(rec.track.file.readBytes()).order(java.nio.ByteOrder.LITTLE_ENDIAN).getInt(40))
+        }
+        val wav = rec.stop()
+        org.junit.Assert.assertArrayEquals(takes.reduce { a, b -> a + b }, samples(wav))
+        val all = rec.events.toList()
+        assertEquals(cuts, all.filterIsInstance<SpeechEvent.Paused>().map { it.at })
+        assertEquals(takes.size, all.count { it == SpeechEvent.Started })
+        assertEquals(0.0, all.filterIsInstance<SpeechEvent.Behind>().lastOrNull()?.seconds ?: 0.0, 0.0)
+        val heard = words(all)
+        note("PAUSED ${heard.joinToString(" ") { it.text }}")
+        var start = 0
+        takes.forEachIndexed { i, x ->
+            val events = ArrayList<SpeechEvent>()
+            LiveDecoder(core.pool, "en") { events += it }.apply { try { for (k in x.indices step 4096) push(FloatArray(minOf(4096, x.size - k)) { x[k + it] / 32768f }); finish() } finally { release() } }
+            val from = start.toDouble() / RATE; val to = (start + x.size).toDouble() / RATE
+            val alone = words(events)
+            if (x.size > RATE) assertTrue(alone.isNotEmpty())
+            val here = heard.filter { it.start >= from && it.start < to }
+            assertEquals("Take $i", alone.map { it.text }, here.map { it.text })
+            alone.zip(here).forEach { (a, b) -> assertEquals(a.start + from, b.start, 1e-6); assertEquals(a.end + from, b.end, 1e-6) }
+            // The words before a pause are all there before it is announced.
+            if (i < cuts.size) assertEquals(heard.filter { it.start < to }.map { it.text }, words(all.subList(0, all.indexOf(SpeechEvent.Paused(cuts[i])))).map { it.text })
+            start += x.size
+        }
+    }
+    /** Nobody waits for words that do not come. */
+    @Test fun pauseWithoutAnEngine() = runBlocking {
+        for (before in listOf(true, false)) {
+            val sound = Takes(listOf(ShortArray(RATE), ShortArray(RATE)))
+            val broken = AtomicBoolean(before)
+            val rec = DiskRecording(core.pool, "en", sound, read = { t, from, n -> while (!broken.get()) Thread.sleep(5); error("test") })
+            rec.begin(); sound.await()
+            if (before) delay(3000) // It has given up.
+            val at = rec.pause(); broken.set(true)
+            val all = async(Dispatchers.Default) { rec.events.toList() }
+            delay(3000)
+            assertEquals(44L + RATE * 2, rec.stop().length())
+            assertEquals(listOf(SpeechEvent.Paused(at, whole = false)), all.await().filterIsInstance<SpeechEvent.Paused>())
+        }
+    }
+    /** Resume comes before the words are written, the engine gives up meanwhile, and no sound comes: the pause is told all the same, once. */
+    @Test fun pauseIsToldWhateverHappensNext() = runBlocking<Unit> {
+        val sound = Takes(listOf(ShortArray(RATE)))
+        val broken = AtomicBoolean()
+        val rec = DiskRecording(core.pool, "en", sound, read = { _, _, _ -> while (!broken.get()) Thread.sleep(5); error("test") })
+        rec.begin(); sound.await()
+        val at = rec.pause()
+        sound.silent = true
+        val going = async(Dispatchers.Default) { try { rec.resume(4000); fail("Resumed") } catch (_: SpeechException) {} }
+        while (!sound.open) delay(5)
+        broken.set(true); going.await()
+        assertEquals(SpeechEvent.Paused(at, whole = false), withTimeout(5000) { rec.events.first { it is SpeechEvent.Paused } })
+        rec.stop()
+    }
+    @Test fun failedResumeCanBeTriedAgain() = runBlocking {
+        val sound = Takes(listOf(clip.copyOf(RATE), clip.copyOf(RATE + 5)))
+        val rec = DiskRecording(core.pool, "fa", sound)
+        rec.begin(); sound.await()
+        assertEquals(1.0, rec.pause(), 0.0)
+        sound.fail = true
+        try { rec.resume(); fail("Resumed") } catch (_: SpeechException) {}
+        sound.fail = false; sound.silent = true
+        try { rec.resume(200); fail("Resumed in silence") } catch (e: SpeechException) { assertEquals(Problem.MicBusy, e.problem) }
+        assertFalse(sound.open)
+        sound.to.sound(clip, 512)
+        assertEquals(1.0, rec.pause(), 0.0)
+        sound.silent = false
+        rec.resume(); sound.await()
+        assertEquals(44L + (2 * RATE + 5) * 2, rec.stop().length())
+        try { rec.resume(); fail("Resumed after the end") } catch (_: SpeechException) {}
+    }
+    @Test fun finishDuringPauseAndResume() = runBlocking {
+        for (end in listOf(true, false)) repeat(5) { i ->
+            val sound = Takes(listOf(ShortArray(RATE) { 1 }, ShortArray(RATE) { 2 }))
+            val rec = DiskRecording(core.pool, "en", sound)
+            rec.begin(); sound.await()
+            val presses = listOf(
+                async(Dispatchers.Default) { rec.pause() },
+                async(Dispatchers.Default) { delay(i * 2L); try { rec.resume() } catch (_: SpeechException) {} },
+                async(Dispatchers.Default) { delay(i * 3L); if (end) rec.stop() else rec.cancel() },
+            )
+            withTimeout(40_000) { presses.forEach { it.await() } }
+            if (end) samples(rec.stop()).let { x -> assertTrue(x.size == RATE || x.size == 2 * RATE); assertTrue(x.take(RATE).all { it == 1.toShort() }) }
+            else withTimeout(5000) { try { rec.stop(); fail("Stopped a cancelled recording") } catch (_: SpeechException) {} }
+            assertFalse(sound.open)
+        }
+        // A silent microphone must not hold up Finish.
+        val sound = Takes(listOf(ShortArray(RATE) { 1 }))
+        val rec = DiskRecording(core.pool, "en", sound)
+        rec.begin(); sound.await(); rec.pause(); sound.silent = true
+        val going = async(Dispatchers.Default) { try { rec.resume(60_000); fail("Resumed") } catch (_: SpeechException) {} }
+        while (!sound.open) delay(5)
+        assertEquals(44L + RATE * 2, withTimeout(20_000) { rec.stop() }.length())
+        going.await()
+    }
+    /** Pausing gives the microphone back, and the next capture is a new one. */
+    @Test fun pauseReleasesTheMicrophone() = runBlocking {
+        var opened = 0; var released = 0; val reads = java.util.concurrent.atomic.AtomicInteger()
+        fun mic() = Mic { opened++; object : Mic.Input { override fun read(x: ShortArray): Int { Thread.sleep(30); reads.incrementAndGet(); x.fill(5); return x.size }; override fun release() { released++ } } }
+        val rec = DiskRecording(core.pool, "en", mic())
+        rec.begin(); delay(300)
+        repeat(3) { i ->
+            val at = rec.pause()
+            assertEquals(i + 1, opened); assertEquals(opened, released)
+            val n = reads.get(); val bytes = rec.track.file.length()
+            assertEquals(44 + (at * RATE * 2).toLong(), bytes)
+            // Somebody else can use it meanwhile.
+            mic().apply { start(object : Sound.Listener { override fun sound(x: ShortArray, n: Int) {}; override fun gap() {}; override fun warn(message: String) {} }); stop() }
+            opened--; released--
+            val m = reads.get(); assertTrue(m >= n)
+            delay(700)
+            assertEquals(m, reads.get()); assertEquals(bytes, rec.track.file.length())
+            rec.resume(); delay(300)
+            assertTrue("The pause is in the sound", rec.track.published - at * RATE < 0.65 * RATE)
+        }
+        rec.stop(); assertEquals(opened, released)
+    }
+    /** The language is found after the pause, and the words from before it stay. */
+    @Test fun detectionGoesOnAfterAPause() {
+        core.store.save("language", "en")
+        val events = ArrayList<SpeechEvent>()
+        val d = LiveDecoder(core.pool, "auto") { events += it }
+        fun push(x: ShortArray) { for (k in x.indices step 4096) d.push(FloatArray(minOf(4096, x.size - k)) { x[k + it] / 32768f }) }
+        val before: List<Word>
+        try {
+            push(clip.copyOfRange(13 * RATE, 14 * RATE)); d.settle() // Too little to be sure.
+            before = words(events)
+            push(clip.copyOf(12 * RATE)); d.finish()
+        } finally { d.release() }
+        val all = words(events)
+        note("DETECTED ${all.joinToString(" ") { it.text }}")
+        assertTrue(before.isNotEmpty())
+        assertEquals(before, all.take(before.size))
+        assertEquals("fa", events.filterIsInstance<SpeechEvent.Language>().last().lang)
+        assertTrue(persian(text(events)) > 20)
+    }
+    /** The real microphone: off during a pause, and really on again when the notification resumes it in the background. */
+    @Test fun resumesInTheBackground() = runBlocking {
+        val ui = InstrumentationRegistry.getInstrumentation()
+        val app = context.applicationContext as App
+        for (p in listOf(android.Manifest.permission.RECORD_AUDIO, android.Manifest.permission.POST_NOTIFICATIONS)) ui.uiAutomation.grantRuntimePermission(context.packageName, p)
+        lateinit var model: AppModel
+        ui.runOnMainSync { model = AppModel(app, core, root); app.model = model }
+        val audio = context.getSystemService(android.media.AudioManager::class.java)
+        val shown = context.getSystemService(android.app.NotificationManager::class.java)
+        suspend fun until(what: String, ok: () -> Boolean) { val end = SystemClock.elapsedRealtime() + 15_000; while (!ok()) { if (SystemClock.elapsedRealtime() > end) fail("Never: $what"); delay(50) } }
+        suspend fun press(name: String) { delay(700); until(name) { shown.activeNotifications.any { n -> n.notification.actions?.any { it.title == name } == true } }
+            shown.activeNotifications.flatMap { it.notification.actions.orEmpty().toList() }.first { it.title == name }.actionIntent.send() }
+        androidx.test.core.app.ActivityScenario.launch(io.github.mohammadmrd.earshot.MainActivity::class.java).use {
+            until("loaded") { model.loaded }
+            ui.runOnMainSync { model.record() }; until("live") { model.mode == Mode.Live && model.guarded }
+            assertEquals(1, audio.activeRecordingConfigurations.size)
+            ui.uiAutomation.performGlobalAction(android.accessibilityservice.AccessibilityService.GLOBAL_ACTION_HOME)
+            until("out of sight") { !model.visible }
+            delay(6000) // Longer than Android's grace for an app that was just in front.
+            press("Pause"); until("paused") { model.mode == Mode.Paused }
+            until("microphone off") { audio.activeRecordingConfigurations.isEmpty() }
+            delay(6000)
+            press("Resume"); until("live") { model.mode == Mode.Live }
+            val now = audio.activeRecordingConfigurations
+            assertEquals(1, now.size); assertFalse("Android gives silence", now[0].isClientSilenced)
+            press("Stop"); until("saved") { model.mode == Mode.Idle }
+            assertEquals(1, model.session!!.pauses.size)
+            assertTrue("${model.session!!.seconds}", model.session!!.seconds < 12)
+            until("microphone off") { audio.activeRecordingConfigurations.isEmpty() }
         }
     }
     @Test fun recoversFromErrors() = runBlocking {

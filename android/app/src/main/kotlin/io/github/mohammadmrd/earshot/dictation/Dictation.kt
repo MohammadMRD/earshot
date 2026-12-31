@@ -112,6 +112,7 @@ internal class Dictation(private val context: Context) {
         Feedback.message = null
         val app = context.model
         if (!context.allowed() || !app.ready) return context.settings()
+        if (app.pausedAt != null) return tell("A recording is paused. Finish it in Earshot first.")
         if (app.recordingNow) return tell("Microphone in use. Stop recording in Earshot first.")
         val paragraphs = multiline && context.options.getBoolean("paragraphs", false)
         val lang = app.lang

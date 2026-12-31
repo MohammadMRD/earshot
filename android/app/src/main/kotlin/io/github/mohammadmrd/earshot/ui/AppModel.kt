@@ -35,20 +35,23 @@ import java.io.IOException
 import java.util.UUID
 import kotlin.math.abs
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.MainScope
 import kotlinx.coroutines.async
 import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.buffer
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.produceIn
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
-enum class Mode { Idle, Starting, Live, Stopping, File }
+enum class Mode { Idle, Starting, Live, Pausing, Paused, Resuming, Stopping, File }
 enum class Screen { Main, History, Settings, Languages, About, Licences }
 class Action(val label: String, val run: () -> Unit)
 class Notice(val text: String, val bad: Boolean, val actions: List<Action>, val closed: () -> Unit)
@@ -105,6 +108,9 @@ class AppModel internal constructor(val context: Context, val core: SpeechCore, 
     /** On the clock of SystemClock.elapsedRealtime(). */
     var startedAt by mutableStateOf<Long?>(null)
         private set
+    /** The seconds recorded, during a pause. */
+    var pausedAt by mutableStateOf<Double?>(null)
+        private set
     /** The open transcript. */
     var session by mutableStateOf<Session?>(null)
         private set
@@ -144,7 +150,12 @@ class AppModel internal constructor(val context: Context, val core: SpeechCore, 
     private var toastJob: Job? = null
     private var toastGone: (() -> Unit)? = null
     private var waiting: UUID? = null // A file that came before there was a language.
-    private var begun = 0L
+    private var begun = 0L // The last start or resume, for double taps.
+    private val turns = Turns(scope) { if (it) goOn() else rest() }
+    private var written: CompletableDeferred<SpeechEvent.Paused>? = null // By the recognizer, up to the pause.
+    private var passing by mutableStateOf<Notice?>(null) // About the microphone, and over with the next pause or resume.
+    /** What the notification has to say, too. */
+    val trouble get() = if (session?.id in unsaved) "The transcript could not be saved. Open Earshot." else notice?.takeIf { it === passing }?.text
     private var writing = 0L // How long the last transcript took to write.
 
     init {
@@ -159,7 +170,7 @@ class AppModel internal constructor(val context: Context, val core: SpeechCore, 
         scope.launch {
             val saved = withContext(disk) { store.load() }
             // While some transcripts cannot be read, their recordings would seem to have none.
-            val found = withContext(Dispatchers.IO) { adopt(saved.all, if (saved.whole) core.unfinished().filter(store::isOld) else emptyList()) }
+            val found = withContext(Dispatchers.IO) { store.adopt(saved.all, if (saved.whole) core.unfinished().filter(store::isOld) else emptyList()) }
             sessions = (sessions + found).distinctBy { it.id }.sortedByDescending { it.at }
             loaded = true
             if (!saved.whole) say("Some transcripts could not be read from this device. Nothing was changed. Close Earshot and open it again.", true)
@@ -169,18 +180,6 @@ class AppModel internal constructor(val context: Context, val core: SpeechCore, 
             next()
         }
     }
-    /** Everything an earlier process did not finish: with its sound, and how much of that has no text. */
-    private fun adopt(saved: List<Session>, sound: List<File>): List<Session> {
-        val named = saved.mapNotNull { it.audio }.toSet()
-        val lost = sound.map { it to it.toRelativeString(store.root) }.filter { it.second !in named }
-            .map { (f, path) -> Session(at = f.lastModified(), kind = Kind.Dictation, audio = path, cut = true) }
-        return (saved + lost).map { s ->
-            if (!s.cut) return@map s
-            val length = if (s.ownsAudio && s.kind == Kind.Dictation) seconds(File(store.root, s.audio!!)) else 0.0
-            s.copy(seconds = length, missing = (length - (s.words.lastOrNull()?.end ?: 0.0)).coerceAtLeast(1.0))
-        }
-    }
-
     val installed get() = packs.filter { it.installed }
     val ready get() = packs.any { it.installed }
     /** The language offered while none is installed; one being downloaded takes the suggestion's place. */
@@ -189,7 +188,9 @@ class AppModel internal constructor(val context: Context, val core: SpeechCore, 
         val file = installs.entries.firstOrNull { it.value.job != null }?.key ?: suggested
         return packs.firstOrNull { it.file == file } ?: packs.firstOrNull()
     }
-    val recordingNow get() = mode == Mode.Starting || mode == Mode.Live || mode == Mode.Stopping
+    val recordingNow get() = mode != Mode.Idle && mode != Mode.File
+    /** Started and not ended yet, with a pause or without. */
+    val underway get() = mode == Mode.Live || mode == Mode.Pausing || mode == Mode.Paused || mode == Mode.Resuming
     val downloading get() = installs.entries.firstOrNull { it.value.job != null }?.let { (file, i) -> packs.first { it.file == file } to i }
     fun audioUri(s: Session): Uri? = s.audio?.let { if (s.ownsAudio) Uri.fromFile(File(store.root, it)) else Uri.parse(it) }
 
@@ -213,7 +214,7 @@ class AppModel internal constructor(val context: Context, val core: SpeechCore, 
     }
     fun say(text: String, bad: Boolean = false, actions: List<Action> = emptyList(), closed: () -> Unit = {}) { notice = Notice(text, bad, actions, closed) }
     fun closeNotice(byUser: Boolean = true) { val n = notice; notice = null; if (byUser) { n?.closed?.invoke(); next() } }
-    private fun fail(e: Throwable) = say(explain(e), true, when ((e as? SpeechException)?.problem) {
+    private fun fail(e: Throwable, more: String = "") = say(explain(e) + more, true, when ((e as? SpeechException)?.problem) {
         Problem.MicDenied -> listOf(Action("Open settings") {
             context.startActivity(Intent(android.provider.Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.fromParts("package", context.packageName, null)).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
         })
@@ -277,7 +278,8 @@ class AppModel internal constructor(val context: Context, val core: SpeechCore, 
     private fun animateString() {
         string.mode = when (mode) {
             Mode.Live -> StringMotion.Mode.Live
-            Mode.Starting, Mode.Stopping -> StringMotion.Mode.Busy
+            Mode.Starting, Mode.Resuming, Mode.Stopping -> StringMotion.Mode.Busy
+            Mode.Pausing, Mode.Paused -> StringMotion.Mode.Idle
             Mode.File -> StringMotion.Mode.Progress(progress)
             Mode.Idle -> offer?.let { installs[it.file] }?.takeIf { it.job != null }?.let { StringMotion.Mode.Progress(it.done.toFloat() / it.total) } ?: StringMotion.Mode.Idle
         }
@@ -288,12 +290,17 @@ class AppModel internal constructor(val context: Context, val core: SpeechCore, 
     fun press() {
         when (mode) {
             Mode.Idle -> record()
-            // The second tap of a double tap on Record is not a Stop.
-            Mode.Starting, Mode.Live -> if (SystemClock.elapsedRealtime() - begun > 500) stop()
+            // The second tap of a double tap on Record or Resume is not a Stop.
+            Mode.Starting, Mode.Live -> if (settled) stop()
+            Mode.Pausing, Mode.Paused, Mode.Resuming -> resume()
             Mode.File -> work?.cancel()
             Mode.Stopping -> {}
         }
     }
+    /** The small key: Pause, and then Finish. */
+    fun pressPause() { if (underway) turns.tapPause(SystemClock.elapsedRealtime()) }
+    fun pressFinish() { if (underway && mode != Mode.Live && turns.tapFinish(SystemClock.elapsedRealtime())) stop() }
+    private val settled get() = SystemClock.elapsedRealtime() - begun > 500
     private val allowed get() = context.checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
     fun record() {
         if (mode != Mode.Idle || !ready) return
@@ -307,7 +314,7 @@ class AppModel internal constructor(val context: Context, val core: SpeechCore, 
             session = session?.copy(audio = "Recordings/${r.id}/audio.wav")
             r.events.collect(::on)
             // Nobody pressed Stop: it has reached its limit.
-            if (run == number && mode == Mode.Live) stop()
+            if (run == number && underway) stop()
         }
     }
     /** From the notification: only the job it was made for. */
@@ -315,6 +322,51 @@ class AppModel internal constructor(val context: Context, val core: SpeechCore, 
         if (what == "run/$run") { if (mode == Mode.File) work?.cancel() else stop() }
         else if (what.startsWith("pack/")) cancelInstall(what.removePrefix("pack/"))
     }
+    fun pause(what: String) { if (what == "run/$run") pause() }
+    fun resume(what: String) { if (what == "run/$run") resume() }
+    fun pause() { if (underway) turns.want(false) }
+    fun resume() { if (underway) turns.want(true) }
+    /** The microphone goes at once. The pause is there when the words before it are written, and exactly those are on the disk. */
+    private suspend fun rest(): Boolean {
+        val r = recording ?: return false
+        dismissPassing()
+        val end = CompletableDeferred<SpeechEvent.Paused>().also { written = it }
+        string.level(0f)
+        enter(Mode.Pausing)
+        val at = try { r.pause() } catch (e: CancellationException) { throw e } catch (_: Exception) { null }
+        currentCoroutineContext().ensureActive()
+        if (at == null) { stop(); return false } // Which saves it, and says what is wrong.
+        pausedAt = at; startedAt = null
+        session = session?.let { it.copy(pauses = it.pauses + at) }
+        session?.let { keep(it.copy(cut = true)) }
+        val whole = end.await().whole
+        saving?.cancel(); saving = null
+        session?.let { s -> keep(if (whole) s.copy(seconds = at, pauses = s.pauses.filter { it < at }) else s.copy(cut = true)).join() }
+        enter(Mode.Paused)
+        return true
+    }
+    /** Nothing is written down before there is sound: more of it than the saved pause has says enough, see [Transcripts.adopt]. */
+    private suspend fun goOn(): Boolean {
+        val r = recording ?: return false
+        val at = pausedAt ?: return false
+        dismissPassing()
+        if (!allowed) { failResuming(SpeechException(Problem.MicDenied)); return false }
+        if (!guarded) RecordingService.start(context) // Android has ended it during the pause.
+        enter(Mode.Resuming)
+        try { r.resume() } catch (e: CancellationException) { throw e } catch (e: Exception) {
+            currentCoroutineContext().ensureActive()
+            enter(Mode.Paused); failResuming(e)
+            return false
+        }
+        currentCoroutineContext().ensureActive()
+        begun = SystemClock.elapsedRealtime()
+        startedAt = begun - (at * 1000).toLong(); pausedAt = null
+        enter(Mode.Live)
+        keepSafe()
+        return true
+    }
+    private fun failResuming(e: Exception) { fail(e, " The recording is still paused."); passing = notice }
+    private fun dismissPassing() { if (notice != null && notice === passing) closeNotice(byUser = false) }
     /** Without a window or the service, Android would let the recording go on with silence. Better to end it and say so. */
     private fun keepSafe() {
         if (visible || guarded || mode != Mode.Live && mode != Mode.Starting) return
@@ -336,7 +388,8 @@ class AppModel internal constructor(val context: Context, val core: SpeechCore, 
         val r = recording
         if (mode == Mode.Starting) { // Nothing was shown as recorded yet, so this cancels.
             work?.cancel(); r?.cancel(); recording = null; drop()
-        } else if (mode == Mode.Live && r != null) {
+        } else if (underway && r != null) {
+            turns.end()
             enter(Mode.Stopping)
             scope.launch {
                 var failed: Exception? = null
@@ -349,7 +402,7 @@ class AppModel internal constructor(val context: Context, val core: SpeechCore, 
                 recording = null
                 val length = if (file == null) 0.0 else withContext(Dispatchers.IO) { seconds(file) }
                 val spoken = session?.words?.lastOrNull()?.end ?: 0.0
-                session = session?.copy(audio = file?.toRelativeString(store.root), seconds = length,
+                session = session?.copy(audio = file?.toRelativeString(store.root), seconds = length, pauses = session?.pauses.orEmpty().filter { it < length },
                     missing = if (file == null) null else if (failed != null) (length - spoken).coerceAtLeast(1.0) else lag.takeIf { it > 0 })
                 if (file == null && spoken == 0.0) drop() else finish()
                 failed?.let(::fail)
@@ -359,7 +412,7 @@ class AppModel internal constructor(val context: Context, val core: SpeechCore, 
 
     private fun begin(s: Session, m: Mode) {
         closeNotice(byUser = false)
-        before = session?.id; guess = Guess(); session = s; live = true; done = false; run++; behind = 0.0; lag = 0.0; progress = 0f
+        before = session?.id; guess = Guess(); session = s; live = true; done = false; run++; behind = 0.0; lag = 0.0; progress = 0f; pausedAt = null
         begun = SystemClock.elapsedRealtime()
         player.open(null)
         enter(m)
@@ -368,7 +421,7 @@ class AppModel internal constructor(val context: Context, val core: SpeechCore, 
         RecordingService.start(context)
     }
     private fun finish() {
-        guess = Guess(); live = false; done = true; startedAt = null; behind = 0.0
+        guess = Guess(); live = false; done = true; startedAt = null; pausedAt = null; behind = 0.0
         saving?.cancel(); saving = null
         string.level(0f)
         enter(Mode.Idle)
@@ -385,7 +438,7 @@ class AppModel internal constructor(val context: Context, val core: SpeechCore, 
             discard(s)
         }
         again = false
-        guess = Guess(); live = false; startedAt = null
+        guess = Guess(); live = false; startedAt = null; pausedAt = null
         session = sessions.firstOrNull { it.id == before }
         saving?.cancel(); saving = null
         enter(Mode.Idle)
@@ -401,6 +454,7 @@ class AppModel internal constructor(val context: Context, val core: SpeechCore, 
             is SpeechEvent.Commit -> edit { it + e.words }
             is SpeechEvent.Replace -> edit { Words(e.words) }
             SpeechEvent.Reset -> edit { Words() }
+            is SpeechEvent.Paused -> { guess = Guess(); written?.complete(e) }
             is SpeechEvent.Language -> session = session?.copy(lang = e.lang)
             is SpeechEvent.MissingPack -> packs.firstOrNull { it.file == e.file && !it.installed }?.let { p ->
                 say("This sounds like ${isolate(langName(e.lang))}, which is not downloaded yet.", actions = listOf(Action("Download ${megabytes(p.bytes)}") { go(Screen.Languages); install(p.file) }))
@@ -408,7 +462,7 @@ class AppModel internal constructor(val context: Context, val core: SpeechCore, 
             is SpeechEvent.Progress -> { progress = e.done; animateString() }
             is SpeechEvent.Behind -> { lag = e.seconds; if (abs(e.seconds - behind) >= 1 || e.seconds == 0.0) behind = e.seconds }
             // While stopping, the transcript itself says what is missing.
-            is SpeechEvent.Warning -> if (mode != Mode.Stopping) say(e.message)
+            is SpeechEvent.Warning -> if (mode != Mode.Stopping) { say(e.message); passing = notice }
         }
     }
     private fun edit(change: (Words) -> Words) {
@@ -503,14 +557,14 @@ class AppModel internal constructor(val context: Context, val core: SpeechCore, 
     fun finishText() { val s = session; if (ready && s != null) again(s, "The text is complete.") }
 
     // ---- history ----
-    private fun keep(s: Session) {
+    private fun keep(s: Session): Job {
         sessions = (sessions.filter { it.id != s.id } + s).sortedByDescending { it.at }
-        save(s)
+        return save(s)
     }
-    private fun save(s: Session) {
+    private fun save(s: Session): Job {
         // The list of words belongs to this thread and grows.
         val copy = s.copy(words = Words(s.words))
-        scope.launch {
+        return scope.launch {
             val from = SystemClock.elapsedRealtime()
             val saved = withContext(disk) { try { store.save(copy); true } catch (_: IOException) { false } }
             writing = SystemClock.elapsedRealtime() - from

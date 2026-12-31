@@ -27,6 +27,7 @@ import androidx.compose.animation.slideInVertically
 import androidx.compose.animation.slideOutHorizontally
 import androidx.compose.animation.slideOutVertically
 import androidx.compose.animation.togetherWith
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -44,6 +45,7 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.only
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawing
@@ -51,6 +53,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.layout.windowInsetsPadding
+import androidx.compose.foundation.layout.wrapContentSize
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.TextAutoSize
@@ -62,7 +65,9 @@ import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.IconButtonDefaults
 import androidx.compose.material3.ModalBottomSheet
+import androidx.compose.material3.OutlinedIconButton
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.ButtonDefaults
@@ -153,7 +158,7 @@ private fun Window(app: AppModel) {
         androidx.compose.runtime.snapshotFlow { app.mode to app.ready }.collect { now ->
             if (now.first != was.first) when {
                 now.first == Mode.Live -> haptics.performHapticFeedback(HapticFeedbackType.ToggleOn)
-                now.first == Mode.Stopping -> haptics.performHapticFeedback(HapticFeedbackType.ToggleOff)
+                now.first == Mode.Stopping || now.first == Mode.Pausing -> haptics.performHapticFeedback(HapticFeedbackType.ToggleOff)
                 now.first == Mode.Idle && app.done -> haptics.performHapticFeedback(HapticFeedbackType.Confirm)
             } else if (now.second && !was.second) haptics.performHapticFeedback(HapticFeedbackType.Confirm)
             was = now
@@ -238,6 +243,9 @@ fun Tool(icon: ImageVector, label: String, enabled: Boolean = true, tint: Color 
 private fun Header(app: AppModel, panes: Boolean) {
     val c = LocalPalette.current
     val status = when {
+        app.mode == Mode.Pausing -> "Pausing"
+        app.mode == Mode.Paused -> "Paused"
+        app.mode == Mode.Resuming -> "Resuming"
         app.behind >= 5 -> "Writing ${clock(app.behind)} behind"
         app.mode == Mode.Starting -> "Starting"
         app.mode == Mode.Live -> "Recording"
@@ -362,18 +370,36 @@ fun Dock(app: AppModel, short: Boolean = false) {
     val offer = app.offer
     val load = offer?.let { app.installs[it.file] }
     val loading = load?.job != null
-    val face = when (app.mode) { Mode.Idle -> if (app.done) Face.Done else Face.Record; Mode.Starting -> Face.Starting; Mode.Live, Mode.File -> Face.Stop; Mode.Stopping -> Face.Finishing }
+    val face = when (app.mode) { Mode.Idle -> if (app.done) Face.Done else Face.Record; Mode.Pausing, Mode.Paused -> Face.Record; Mode.Starting, Mode.Resuming -> Face.Starting; Mode.Live, Mode.File -> Face.Stop; Mode.Stopping -> Face.Finishing }
     val capsule = offer?.let { if (loading) Capsule("Cancel", true) else Capsule(if (load?.error != null) "Try again" else "Download ${megabytes(it.bytes)}", false) }
     val label = capsule?.let { if (loading) "Cancel download" else if (load?.error != null) "Try the download again" else it.text }
-        ?: when (app.mode) { Mode.Idle -> if (app.session == null) "Record" else "New recording"; Mode.Starting -> "Cancel recording"; Mode.Live -> "Stop recording"; Mode.Stopping -> "Finishing"; Mode.File -> "Cancel transcription" }
+        ?: when (app.mode) { Mode.Idle -> "Record"; Mode.Starting -> "Cancel recording"; Mode.Pausing, Mode.Paused -> "Resume recording"; Mode.Resuming -> "Resuming"; Mode.Live -> "Stop recording"; Mode.Stopping -> "Finishing"; Mode.File -> "Cancel transcription" }
     Column(Modifier.fillMaxWidth().padding(bottom = 10.dp), horizontalAlignment = Alignment.CenterHorizontally) {
-        Box(Modifier.fillMaxWidth().height(if (short) 96.dp else 132.dp), Alignment.Center) {
+        BoxWithConstraints(Modifier.fillMaxWidth().height(if (short) 96.dp else 132.dp), Alignment.Center) {
+            val beside = minOf(100.dp, maxWidth / 2 - 30.dp)
             SoundString(app.string, rings = offer == null, Modifier.fillMaxSize())
             RecordKey(face, label, capsule = capsule, action = listOf(app.mode, app.run, offer?.file, loading)) {
                 if (offer == null) app.press() else if (loading) app.cancelInstall(offer.file) else app.install(offer.file)
             }
+            Box(Modifier.offset(x = beside)) { Fading(app.underway) { SmallKey(app) } }
         }
         Box(Modifier.heightIn(min = if (offer == null) 48.dp else 84.dp)) { if (offer != null) DownloadInfo(app, offer.name, load) else Controls(app) }
+    }
+}
+
+/** Beside the record key while a recording is underway. One button, so that it keeps the focus when Pause becomes Finish. */
+@Composable
+private fun SmallKey(app: AppModel) {
+    val c = LocalPalette.current
+    val last = remember { booleanArrayOf(false) } // What fades out stays as it was.
+    if (app.underway) last[0] = app.mode != Mode.Live
+    val paused = last[0]
+    val press = press(listOf(paused, app.run))
+    Box(Modifier.size(52.dp)) {
+        OutlinedIconButton({ if (press.valid) { if (paused) app.pressFinish() else app.pressPause() } }, Modifier.fillMaxSize().then(press.watch).semantics { contentDescription = if (paused) "Finish recording" else "Pause recording" }, border = BorderStroke(1.dp, c.string.copy(alpha = 0.5f)), colors = IconButtonDefaults.outlinedIconButtonColors(c.card, c.ink)) {
+            if (paused) Box(Modifier.size(16.dp).background(c.ink, RoundedCornerShape(4.dp))) else Icon(Icons.Pause, null, Modifier.size(22.dp))
+        }
+        Box(Modifier.align(Alignment.BottomCenter).offset(y = 3.dp).height(0.dp).wrapContentSize(Alignment.TopCenter, unbounded = true)) { Swap(if (paused) "Finish" else "Pause", type(13.5, 500)) }
     }
 }
 
@@ -387,8 +413,8 @@ private fun Controls(app: AppModel) {
         Box(Modifier.weight(1f), Alignment.CenterStart) { Fading(idle) { LanguageMenu(app, large) } }
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
             val big = type(17, 600, digits = true)
-            Swap(when (app.mode) { Mode.Idle -> if (app.session == null) "Record" else "New recording"; Mode.Live -> "Stop"; Mode.Stopping -> "Finishing"; else -> "Cancel" }, big)
-            if (app.mode == Mode.Live) Elapsed(app.startedAt)
+            Swap(when (app.mode) { Mode.Idle -> "Record"; Mode.Live -> "Stop"; Mode.Pausing, Mode.Paused, Mode.Resuming -> "Resume"; Mode.Stopping -> "Finishing"; else -> "Cancel" }, big)
+            if (app.underway) Elapsed(app.startedAt, app.pausedAt)
             if (app.mode == Mode.File) Text("${(app.progress * 100).toInt()}%", Modifier.semantics { contentDescription = "${(app.progress * 100).toInt()} percent transcribed" }, color = c.muted, style = type(17, digits = true))
         }
         Box(Modifier.weight(1f), Alignment.CenterEnd) {
@@ -405,10 +431,10 @@ private fun Controls(app: AppModel) {
 private fun Fading(on: Boolean, content: @Composable () -> Unit) = AnimatedVisibility(on, enter = fadeIn(tween(250)), exit = fadeOut(tween(150))) { content() }
 
 @Composable
-fun Elapsed(from: Long?) {
-    var now by remember { mutableLongStateOf(SystemClock.elapsedRealtime()) }
-    LaunchedEffect(from) { while (true) { now = SystemClock.elapsedRealtime(); delay(1000 - (now - (from ?: now)) % 1000) } }
-    val time = clock((now - (from ?: now)) / 1000.0)
+fun Elapsed(from: Long?, paused: Double? = null) {
+    var now by remember(from) { mutableLongStateOf(SystemClock.elapsedRealtime()) }
+    LaunchedEffect(from) { while (paused == null) { now = SystemClock.elapsedRealtime(); delay(1000 - (now - (from ?: now)) % 1000) } }
+    val time = clock(paused ?: ((now - (from ?: now)) / 1000.0))
     Text(time, Modifier.semantics { contentDescription = "Recorded $time" }, color = LocalPalette.current.muted, style = type(17, digits = true))
 }
 
@@ -503,7 +529,7 @@ private fun Notices(app: AppModel) {
         if (lost.isNotEmpty()) NoticeRow("${if (lost.size == 1) "One transcript" else "${lost.size} transcripts"} could not be saved on this device and will be lost when the app closes.", true,
             listOf(Action("Try again", app::retrySaving), Action("Copy the text") { app.copy(lost[0]) }), null)
         // Quietly: the recording is fine, only its notification cannot be seen.
-        if (app.mode == Mode.Live && !notificationsOn()) Row(Modifier.widthIn(max = 712.dp).fillMaxWidth().padding(start = 24.dp, end = 12.dp), verticalAlignment = Alignment.CenterVertically) {
+        if (app.underway && !notificationsOn()) Row(Modifier.widthIn(max = 712.dp).fillMaxWidth().padding(start = 24.dp, end = 12.dp), verticalAlignment = Alignment.CenterVertically) {
             val context = LocalContext.current
             Text("Notifications are off. To stop, come back here.", Modifier.weight(1f), c.muted, style = type(13.5))
             TextButton({ context.startActivity(Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS).putExtra(Settings.EXTRA_APP_PACKAGE, context.packageName)) }) { Text("Turn on") }
@@ -553,7 +579,7 @@ private fun Primer(app: AppModel) {
         Column(Modifier.verticalScroll(rememberScrollState()).padding(horizontal = 24.dp).padding(bottom = 20.dp), Arrangement.spacedBy(18.dp)) {
             Text("Before you record", Modifier.semantics { heading() }, style = type(24, 600, 1.2))
             point(Icons.Mic, "Your microphone", "Android will ask to let Earshot record audio. It listens only between Record and Stop.")
-            if (Build.VERSION.SDK_INT >= 33) point(Icons.Info, "A notification", "It shows the time and a Stop button while Earshot records with the screen off or behind another app.")
+            if (Build.VERSION.SDK_INT >= 33) point(Icons.Info, "A notification", "It shows the time, Pause and Stop while Earshot records with the screen off or behind another app.")
             Button({
                 asked = true
                 ask.launch(listOfNotNull(Manifest.permission.RECORD_AUDIO, if (Build.VERSION.SDK_INT >= 33) Manifest.permission.POST_NOTIFICATIONS else null).toTypedArray())

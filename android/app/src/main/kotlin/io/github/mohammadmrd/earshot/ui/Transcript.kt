@@ -13,8 +13,10 @@ import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.gestures.scrollBy
 import androidx.compose.foundation.gestures.waitForUpOrCancellation
 import androidx.compose.foundation.interaction.DragInteraction
+import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
@@ -24,7 +26,10 @@ import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.relocation.BringIntoViewRequester
 import androidx.compose.foundation.relocation.bringIntoViewRequester
 import androidx.compose.foundation.text.BasicText
+import androidx.compose.foundation.text.selection.DisableSelection
 import androidx.compose.foundation.text.selection.SelectionContainer
+import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.LaunchedEffect
@@ -40,6 +45,7 @@ import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.geometry.CornerRadius
@@ -73,36 +79,49 @@ import io.github.mohammadmrd.earshot.core.Word
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.launch
 
-/** A paragraph. [from]: the place of its first word in the transcript. */
+/** A paragraph. [from]: the place of its first word in the transcript. [pauses]: where the recording was paused just before it. */
 @Immutable
-data class Block(val from: Int, val words: List<Word>, val rtl: Boolean)
+data class Block(val from: Int, val words: List<Word>, val rtl: Boolean, val pauses: List<Double> = emptyList())
 
 private const val LONG = 80
 private const val ENDS = ".!?؟。।"
 
 /** The engine marks pauses. Where it does not, a long text is parted after a sentence, so that it stays readable and cheap to draw. */
-fun blocks(words: List<Word>, lang: String?, start: Int = 0): List<Block> {
+fun blocks(words: List<Word>, lang: String?, start: Int = 0, pauses: List<Double> = emptyList()): List<Block> {
     val out = ArrayList<Block>()
     var from = start
+    var passed = pauses.size - pausesAfter(words, start, pauses).size
+    var before = emptyList<Double>()
     fun cut(end: Int) {
-        if (end > from) out += Block(from, words.subList(from, end).toList(), rightToLeft(words.subList(from, end), lang))
+        if (end <= from) return
+        out += Block(from, words.subList(from, end).toList(), rightToLeft(words.subList(from, end), lang), before)
+        before = emptyList()
     }
     for (i in start until words.size) {
         val w = words[i]
-        if (w.isBreak) { cut(i); from = i + 1 }
-        else if (i + 1 - from >= LONG && (w.text.last() in ENDS || i + 1 - from >= 5 * LONG)) { cut(i + 1); from = i + 1 }
+        if (w.isBreak) { cut(i); from = i + 1; continue }
+        val first = passed
+        while (passed < pauses.size && pauses[passed] <= w.start) passed++
+        if (passed > first) { cut(i); from = i; before = pauses.subList(first, passed) }
+        if (i + 1 - from >= LONG && (w.text.last() in ENDS || i + 1 - from >= 5 * LONG)) { cut(i + 1); from = i + 1 }
     }
     cut(words.size)
     return out
+}
+/** The pauses that come after the first [n] words. */
+private fun pausesAfter(words: List<Word>, n: Int, pauses: List<Double>): List<Double> {
+    if (pauses.isEmpty()) return pauses
+    val last = (n - 1 downTo 0).firstOrNull { !words[it].isBreak } ?: return pauses
+    return pauses.filter { it > words[last].start }
 }
 /** The paragraphs of a text that grows. Only the last one can change, so only that is read again. */
 internal class Blocks {
     private var of = Words()
     private var lang: String? = null
     private var now = emptyList<Block>()
-    fun of(words: Words, lang: String?): List<Block> {
+    fun of(words: Words, lang: String?, pauses: List<Double> = emptyList()): List<Block> {
         val last = now.lastOrNull()
-        now = if (last != null && lang == this.lang && words.continues(of)) now.dropLast(1) + blocks(words, lang, last.from) else blocks(words, lang)
+        now = if (last != null && lang == this.lang && words.continues(of)) now.dropLast(1) + blocks(words, lang, last.from, pauses) else blocks(words, lang, pauses = pauses)
         of = words; this.lang = lang
         return now
     }
@@ -130,7 +149,13 @@ fun TranscriptText(app: AppModel, s: Session, live: Boolean, modifier: Modifier 
     val haptics = LocalHapticFeedback.current
     val list = rememberSaveable(s.id, saver = LazyListState.Saver) { LazyListState() }
     val paragraphs = remember(s.id) { Blocks() }
-    val blocks = remember(s.words, s.lang) { paragraphs.of(s.words, s.lang) }
+    val blocks = remember(s.words, s.lang, s.pauses) { paragraphs.of(s.words, s.lang, s.pauses) }
+    // Those with no words after them yet. While a file is read again, the text has not come that far.
+    val gaps = remember(s.words, s.pauses, app.mode) { if (app.mode == Mode.File) emptyList() else pausesAfter(s.words, s.words.size, s.pauses) }
+    val guessed = (app.guess.open + app.guess.tail).firstOrNull()
+    /** What is written now belongs after them. */
+    val beyond = gaps.isNotEmpty() && (guessed == null || guessed.start >= gaps.last())
+    val writing = live && app.mode != Mode.Pausing && app.mode != Mode.Paused
     val batches = remember(s.id) { mutableStateListOf<Batch>() }
     val seen = remember(s.id) { intArrayOf(s.words.size) }
     SideEffect {
@@ -173,11 +198,26 @@ fun TranscriptText(app: AppModel, s: Session, live: Boolean, modifier: Modifier 
         SelectionContainer {
             LazyColumn(Modifier.fillMaxSize(), list, PaddingValues(side, 10.dp, side, 48.dp)) {
                 itemsIndexed(blocks, key = { _, b -> b.from }) { i, b ->
-                    Paragraph(app, b, size, batches, live && i == blocks.lastIndex, lit::value, if (playable) ({ w -> haptics.performHapticFeedback(HapticFeedbackType.SegmentTick); app.player.play(words[w].start) }) else null)
+                    b.pauses.forEach { Gap(it) }
+                    Paragraph(app, b, size, batches, live && !beyond && i == blocks.lastIndex, lit::value, if (playable) ({ w -> haptics.performHapticFeedback(HapticFeedbackType.SegmentTick); app.player.play(words[w].start) }) else null)
                 }
-                if (live && blocks.isEmpty()) item(key = 0) { Paragraph(app, Block(0, emptyList(), isRTL(s.lang)), size, batches, true, { -1 }, null) }
+                fun next() = item(key = s.words.size) { Paragraph(app, Block(s.words.size, emptyList(), isRTL(s.lang)), size, batches, true, { -1 }, null) }
+                if (live && !beyond && blocks.isEmpty()) next()
+                if (gaps.isNotEmpty()) item(key = "gaps") { gaps.forEach { Gap(it) } }
+                if (writing && beyond) next()
             }
         }
+    }
+}
+
+/** Not a part of the text: it is never selected, copied, searched or saved with it. */
+@Composable
+private fun Gap(at: Double) = DisableSelection {
+    val c = LocalPalette.current
+    Row(Modifier.fillMaxWidth().padding(bottom = 16.dp), Arrangement.spacedBy(12.dp), Alignment.CenterVertically) {
+        HorizontalDivider(Modifier.weight(1f), color = c.border)
+        Text("Paused at ${clock(at)}", color = c.muted, style = type(13.5, digits = true))
+        HorizontalDivider(Modifier.weight(1f), color = c.border)
     }
 }
 
@@ -241,7 +281,7 @@ private fun Paragraph(app: AppModel, b: Block, size: Int, batches: List<Batch>, 
                 val fresh = fresh()
                 if (fresh.isNotEmpty()) settle(l, b, spans, fresh, c, if (app.session?.kind == Kind.File) c.muted else c.primary)
                 if (loose < text.length) underline(l, loose, text.length, c.muted)
-                if (open) {
+                if (open && app.mode != Mode.Pausing && app.mode != Mode.Paused) {
                     val at = l.getCursorRect(text.length)
                     val h = size.sp.toPx() * 1.25f
                     drawRoundRect(c.primary, Offset(at.left + (if (rtl) -5 else 3).dp.toPx(), at.center.y - h / 2), Size(2.dp.toPx(), h), CornerRadius(1.dp.toPx()), alpha = blink?.value ?: 1f)

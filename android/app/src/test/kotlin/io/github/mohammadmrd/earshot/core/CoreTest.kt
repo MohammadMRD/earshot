@@ -102,6 +102,78 @@ class CoreTest {
         assertFalse(Track.repair(File(dir, "b.wav").apply { writeBytes(ByteArray(44)) }))
     }
 
+    @Test fun savedTrackNeedsNoRepair() {
+        val file = File(dir, "a.wav")
+        val track = Track(file)
+        for (n in listOf(700, 1700)) {
+            track.append(ShortArray(700) { it.toShort() }, 700); track.pad(n); track.save()
+            javax.sound.sampled.AudioSystem.getAudioInputStream(file).use { assertEquals(n.toLong(), it.frameLength) }
+            assertFalse(track.ended)
+        }
+        track.close(); track.release()
+    }
+
+    private class Heard : Sound.Listener {
+        val all = java.util.concurrent.ConcurrentLinkedQueue<Short>()
+        override fun sound(x: ShortArray, n: Int) { for (i in 0 until n step 500) all += x[i] }
+        override fun gap() {}
+        override fun warn(message: String) {}
+        fun soon(ok: () -> Boolean) { val end = System.nanoTime() + 5_000_000_000L; while (!ok()) { assertTrue(System.nanoTime() < end); Thread.sleep(5) } }
+    }
+    /** A call holds the microphone: after a pause its silence is not taken for sound, as it is at the start of a recording. */
+    @Test fun silencedMicrophoneDoesNotGoOn() {
+        for (unknown in listOf<() -> Boolean?>({ null }, { throw IllegalStateException() })) {
+            val silenced = java.util.concurrent.atomic.AtomicReference<() -> Boolean?> { false }
+            val value = java.util.concurrent.atomic.AtomicInteger(1)
+            val failing = java.util.concurrent.atomic.AtomicBoolean()
+            val mic = Mic { object : Mic.Input {
+                override fun read(x: ShortArray): Int { Thread.sleep(5); if (failing.getAndSet(false)) return -1; x.fill(value.get().toShort()); return x.size }
+                override fun silenced() = silenced.get()()
+                override fun release() {}
+            } }
+            val to = Heard()
+            mic.start(to); to.soon { to.all.isNotEmpty() }; mic.stop(); to.all.clear()
+            // Never known: not accepted, however long it takes.
+            silenced.set(unknown); value.set(2); mic.start(to)
+            Thread.sleep(1500); assertTrue(to.all.isEmpty())
+            silenced.set { true }; Thread.sleep(100); mic.stop(); assertTrue(to.all.isEmpty())
+            // The first read fails, and the microphone that is opened next is silenced, too.
+            failing.set(true); mic.start(to)
+            Thread.sleep(700); assertTrue(to.all.isEmpty())
+            value.set(3); Thread.sleep(100); silenced.set { false }; to.soon { to.all.isNotEmpty() }; mic.stop()
+            assertTrue(to.all.all { it == 3.toShort() })
+        }
+    }
+    /** The route changes before Android has answered: the answer for the new input says nothing about the old one. */
+    @Test fun confirmationCountsForItsOwnInput() {
+        var opened = 0
+        val mic = Mic { val input = ++opened; var reads = 0; object : Mic.Input {
+            override fun read(x: ShortArray): Int { Thread.sleep(5); if (input == 2 && ++reads > 5) return -1; x.fill(input.toShort()); return x.size }
+            override fun silenced() = if (input == 2) null else false
+            override fun release() {}
+        } }
+        val to = Heard()
+        mic.start(to); to.soon { to.all.isNotEmpty() }; mic.stop(); to.all.clear()
+        mic.start(to); to.soon { to.all.isNotEmpty() }; mic.stop()
+        assertEquals(3, opened)
+        assertTrue(to.all.all { it == 3.toShort() })
+    }
+    /** A quiet room is not a call, and what is said before Android answers is not lost. */
+    @Test fun quietMicrophoneGoesOnWithAllItsSound() {
+        var known = false
+        var reads = 0
+        val mic = Mic { object : Mic.Input {
+            override fun read(x: ShortArray): Int { Thread.sleep(5); x.fill(reads++.toShort()); return x.size }
+            override fun silenced() = if (known && reads > 5) false else null
+            override fun release() {}
+        } }
+        val to = Heard()
+        mic.start(to); to.soon { to.all.isNotEmpty() }; mic.stop(); to.all.clear()
+        known = true; reads = 0; mic.start(to); to.soon { to.all.size > 8 }; mic.stop()
+        assertEquals(List(to.all.size) { it.toShort() }, to.all.toList())
+        assertEquals(0.toShort(), to.all.first()) // Silence, and kept.
+    }
+
     @Test fun wavLimit() {
         val n = Track.LIMIT
         val header = Track.header(n)

@@ -5,6 +5,7 @@ import io.github.mohammadmrd.earshot.core.Word
 import java.io.File
 import java.io.IOException
 import java.util.UUID
+import kotlin.math.roundToLong
 import org.json.JSONArray
 import org.json.JSONObject
 
@@ -41,6 +42,8 @@ data class Session(
     val missing: Double? = null,
     /** Saved on the way. Whoever finds this on disk knows that the app ended before the text did. */
     val cut: Boolean = false,
+    /** Where the recording was paused, in seconds of its sound. */
+    val pauses: List<Double> = emptyList(),
 ) {
     val name get() = title ?: if (kind == Kind.File) "File" else "Dictation"
     val duration get() = if (seconds > 0) seconds else words.lastOrNull()?.end ?: 0.0
@@ -51,7 +54,8 @@ data class Session(
 
 private fun Session.toJson() = JSONObject().put("id", id.toString()).put("at", at).put("kind", kind.name).putOpt("title", title).putOpt("lang", lang)
     .put("words", JSONArray().also { all -> for (w in words) all.put(JSONArray().put(w.text).put(w.start).put(w.end).put(w.join)) })
-    .putOpt("audio", audio).put("seconds", seconds).putOpt("missing", missing).put("cut", cut).toString()
+    .putOpt("audio", audio).put("seconds", seconds).putOpt("missing", missing).put("cut", cut)
+    .apply { if (pauses.isNotEmpty()) put("pauses", JSONArray(pauses)) }.toString()
 
 private fun session(json: JSONObject): Session {
     fun text(key: String) = if (json.isNull(key)) null else json.getString(key)
@@ -60,6 +64,7 @@ private fun session(json: JSONObject): Session {
         UUID.fromString(json.getString("id")), json.getLong("at"), Kind.valueOf(json.getString("kind")), text("title"), text("lang"),
         Words(List(words.length()) { i -> words.getJSONArray(i).let { Word(it.getString(0), it.getDouble(1), it.getDouble(2), it.getBoolean(3)) } }),
         text("audio"), json.getDouble("seconds"), if (json.isNull("missing")) null else json.getDouble("missing"), json.optBoolean("cut"),
+        json.optJSONArray("pauses")?.let { all -> List(all.length(), all::getDouble) }.orEmpty(),
     )
 }
 
@@ -105,6 +110,20 @@ class Transcripts(val root: File) {
         // Copies of shared files that no transcript came to need.
         if (damaged.isEmpty() && files.none { it.extension == "bad" }) for (dir in copies) if (used.none { it.startsWith("Files/${dir.name}/") }) dir.deleteRecursively()
         return Loaded(all, damaged.size, true)
+    }
+    private fun frames(seconds: Double) = (seconds * 16000).roundToLong()
+    /** Everything an earlier process did not finish: with its sound, and how much of that has no text. */
+    fun adopt(saved: List<Session>, sound: List<File>): List<Session> {
+        val named = saved.mapNotNull { it.audio }.toSet()
+        val lost = sound.map { it to it.toRelativeString(root) }.filter { it.second !in named }
+            .map { (f, path) -> Session(at = f.lastModified(), kind = Kind.Dictation, audio = path, cut = true) }
+        return (saved + lost).map { old ->
+            val length = if (old.ownsAudio && old.kind == Kind.Dictation) seconds(File(root, old.audio!!)) else 0.0
+            // It went on after a pause, and the app ended before that was written down. A single sample more tells.
+            val s = if (!old.cut && old.seconds > 0 && frames(length) > frames(old.seconds)) old.copy(cut = true, pauses = old.pauses + old.seconds) else old
+            if (!s.cut) return@map s
+            s.copy(seconds = length, pauses = s.pauses.filter { it < length }, missing = (length - (s.words.lastOrNull()?.end ?: 0.0)).coerceAtLeast(1.0))
+        }
     }
     /** Returns when it is safely on the disk; else the version before is still there. */
     fun save(s: Session) {

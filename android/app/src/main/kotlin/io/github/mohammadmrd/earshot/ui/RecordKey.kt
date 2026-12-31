@@ -10,16 +10,19 @@ import androidx.compose.animation.fadeOut
 import androidx.compose.animation.slideInVertically
 import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.interaction.collectIsFocusedAsState
 import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.State
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
@@ -53,6 +56,22 @@ enum class Face { Record, Starting, Stop, Finishing, Done }
 /** The capsule that offers a download before there is anything to record with. */
 data class Capsule(val text: String, val quiet: Boolean)
 
+/** A press belongs to the action it started on: if a file ends while Cancel is held, letting go must not record. */
+internal class Press(private val now: State<Any>) {
+    private var began: Any? = null
+    val valid get() = began.let { it == null || it == now.value }
+    val watch = Modifier.pointerInput(Unit) {
+        awaitEachGesture {
+            awaitFirstDown(false, PointerEventPass.Initial)
+            began = now.value
+            do { val e = awaitPointerEvent(PointerEventPass.Final) } while (e.changes.any { it.pressed })
+            began = null
+        }
+    }
+}
+@Composable
+internal fun press(action: Any): Press { val now = rememberUpdatedState(action); return remember { Press(now) } }
+
 /** One shape for the whole life of the app: the Download capsule becomes the record key when the language is ready. */
 @Composable
 fun RecordKey(face: Face, label: String, modifier: Modifier = Modifier, capsule: Capsule? = null, action: Any = face, onClick: () -> Unit) {
@@ -66,10 +85,9 @@ fun RecordKey(face: Face, label: String, modifier: Modifier = Modifier, capsule:
     val glow by animateFloatAsState(if (calm) 0f else 0.45f, label = "glow")
     val source = remember { MutableInteractionSource() }
     val down by source.collectIsPressedAsState()
+    val focused by source.collectIsFocusedAsState() // Only with a keyboard.
     val scale by animateFloatAsState(if (down && !still) 0.92f else 1f, Springs.key(), label = "scale")
-    val now by rememberUpdatedState(action)
-    // A press belongs to the action it started on: if a file ends while Cancel is held, letting go must not record.
-    val pressed = remember { arrayOfNulls<Any>(1) }
+    val press = press(action)
     val shape = RoundedCornerShape(50)
     Box(
         modifier
@@ -77,15 +95,9 @@ fun RecordKey(face: Face, label: String, modifier: Modifier = Modifier, capsule:
             .size(width, height)
             .dropShadow(shape, Shadow(radius = 18.dp, color = c.primary, offset = DpOffset(0.dp, 8.dp), alpha = glow))
             .background(fill, shape)
-            .pointerInput(Unit) {
-                awaitEachGesture {
-                    awaitFirstDown(false, PointerEventPass.Initial)
-                    pressed[0] = now
-                    do { val e = awaitPointerEvent(PointerEventPass.Final) } while (e.changes.any { it.pressed })
-                    pressed[0] = null
-                }
-            }
-            .clickable(source, null, enabled = face != Face.Finishing, role = Role.Button) { if (pressed[0].let { it == null || it == now }) onClick() }
+            .then(if (focused) Modifier.border(3.dp, c.ink, shape) else Modifier)
+            .then(press.watch)
+            .clickable(source, null, enabled = face != Face.Finishing, role = Role.Button) { if (press.valid) onClick() }
             .semantics { contentDescription = label },
         Alignment.Center,
     ) {

@@ -12,13 +12,15 @@ data class Word(val text: String, val start: Double, val end: Double, val join: 
 data class Pack(val file: String, val name: String, val langs: List<String>, val bytes: Long, val installed: Boolean)
 
 sealed interface SpeechEvent {
-    /** The microphone really delivers sound: show "Recording" only now. */
+    /** The microphone really delivers sound: show "Recording" only now. Again after each pause. */
     data object Started : SpeechEvent
     data class Partial(val open: List<Word>, val tail: List<Word>) : SpeechEvent
     data class Commit(val words: List<Word>) : SpeechEvent
     /** Replaces all committed words of this session. */
     data class Replace(val words: List<Word>) : SpeechEvent
     data object Reset : SpeechEvent
+    /** Once for every pause, after so many seconds of recording: no more words from before it come. [whole]: none is missing. */
+    data class Paused(val at: Double, val whole: Boolean = true) : SpeechEvent
     data class Language(val lang: String, val probability: Float?) : SpeechEvent
     data class MissingPack(val lang: String, val file: String) : SpeechEvent
     /** Plain RMS, 0..1, about 30 times a second. */
@@ -37,6 +39,10 @@ interface Recording {
     val id: UUID
     /** Every event of this recording, from the first; ends after stop() or cancel(). For one collector. */
     val events: Flow<SpeechEvent>
+    /** Lets the microphone go, with the sound so far safe on the disk. Returns the seconds recorded. */
+    suspend fun pause(): Double
+    /** Goes on in the same audio, and returns when sound arrives. If it fails, the recording is still paused. */
+    suspend fun resume()
     /** Ends capture, transcribes what is left, and returns the audio (16 kHz mono WAV). Safe to call twice. */
     suspend fun stop(): File
     /** Ends capture at once and deletes the audio. Works from the moment record() is called. */
