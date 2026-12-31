@@ -20,17 +20,18 @@ enum Panel: Hashable {
 }
 
 @MainActor final class AppModel: ObservableObject {
-  enum Mode { case idle, starting, live, stopping, file }
+  enum Mode { case idle, starting, live, paused, stopping, file }
 
   @Published private(set) var loaded = false
   @Published private(set) var packs = [Pack]()
   @Published private(set) var installs = [String: Install]()
   @Published private(set) var suggested = ""
-  @Published private(set) var mode = Mode.idle { didSet { animateString(); bar.show(mode, from: startedAt, progress: progress) } }
+  @Published private(set) var mode = Mode.idle { didSet { animateString(); bar.show(mode, progress: progress) } }
   @Published private(set) var done = false
-  @Published private(set) var progress = 0.0 { didSet { animateString(); bar.show(mode, from: startedAt, progress: progress) } }
+  @Published private(set) var progress = 0.0 { didSet { animateString(); bar.show(mode, progress: progress) } }
   @Published private(set) var behind = 0.0
-  @Published private(set) var startedAt: Date?
+  @Published private(set) var startedAt: Date?  // now minus this is the recorded time: a pause moves it on
+  @Published private(set) var pausedAt: Double?  // the recorded time at which a paused recording stands
   @Published private(set) var sessions = [Session]()  // the history; the open one lives in `page`
   @Published private(set) var unsaved = Set<UUID>()
   @Published private(set) var apps = [AudioApp]()
@@ -58,7 +59,9 @@ enum Panel: Hashable {
   @Published var lang: String { didSet { prefs.set(lang, forKey: "lang") } }
   @Published var startMuted: Bool { didSet { prefs.set(startMuted, forKey: "startMuted") } }
   @Published private(set) var muted = false { didSet { bar.muted = muted; string.muted = muted } }
-  var canMute: Bool { (mode == .starting || mode == .live) && page.session?.kind == .call }
+  var canMute: Bool { (mode == .starting || recorded) && page.session?.kind == .call }
+  /// There is a recording that can be stopped, paused or not.
+  var recorded: Bool { mode == .live || mode == .paused }
   var micCommand: String { (mode == .idle ? startMuted : muted) ? "Unmute My Microphone" : "Mute My Microphone" }
   func toggleMic() {
     if mode == .idle, callApp != nil { startMuted.toggle(); return }
@@ -87,6 +90,11 @@ enum Panel: Hashable {
   /// The transcript on disk while its sound is read again. It is replaced only by a complete new text.
   private var old: Session?
   private var recordTask: Task<Void, Never>?, stopTask: Task<Void, Never>?
+  /// Resume was pressed and the devices are opening: until they are, the window says Paused, and Pause calls it off.
+  @Published private(set) var resuming = false { didSet { bar.resuming = resuming } }
+  /// A pause is being finished: no Resume until it is whole.
+  @Published private(set) var pausing = false
+  private var era = 0, opening = 0  // which recording, and which Resume, a late answer belongs to
   private var offered: RecordingFiles?, declined = Set<String>()
   private var recording: (any Recording)?, fileTask: Task<Void, Never>?, saveTask: Task<Void, Never>?, toastTask: Task<Void, Never>?
   private var toastGone: (() -> Void)?
@@ -112,7 +120,7 @@ enum Panel: Hashable {
     let file = installs.first { $0.value.task != nil }?.key ?? suggested
     return packs.first { $0.file == file } ?? packs.first
   }
-  var recordingNow: Bool { mode == .live || mode == .starting || mode == .stopping }
+  var recordingNow: Bool { recorded || mode == .starting || mode == .stopping }
   var appName: String { callApp == "" ? "All sound" : callApp.flatMap { id in apps.first { $0.bundleID == id }?.name ?? AppIcon.name(id) } ?? "Microphone" }
 
   func start() async {
@@ -197,7 +205,7 @@ enum Panel: Hashable {
     dismissNotice()
   }
   private var stopAction: (String, @MainActor () -> Void) {
-    ("Stop Recording", { [weak self] in if self?.mode == .live { self?.press() } })
+    ("Stop Recording", { [weak self] in if self?.recorded == true { self?.stopPressed() } })
   }
   private func spoken(_ word: Word) -> Bool { word.text.contains { !$0.isWhitespace } }
   private func speech(_ side: Speaker) {
@@ -213,7 +221,7 @@ enum Panel: Hashable {
       stopAction, ("Keep Recording", { [weak self] in guard let self else { return }; self.remindAt = self.now() + 900 })])
   }
   private func suggest(_ side: Speaker, _ language: String, _ file: String) {
-    guard mode == .live, let s = page.session, let current = s.lang(side), current != language,
+    guard recorded, let s = page.session, let current = s.lang(side), current != language,
           let pack = packs.first(where: { $0.file == file }), asked.insert("\(side)-\(language)").inserted else { return }
     let english = Locale(identifier: "en")
     let name = english.localizedString(forIdentifier: language) ?? langName(language)
@@ -222,7 +230,7 @@ enum Panel: Hashable {
     let action = pack.installed ? "Switch to \(name)" : "Download \(megabytes(pack.bytes))"
     say("\(who) \(name), but \(was) is being written.", priority: .language, side: side, file: file, [
       (action, { [weak self] in
-        guard let self, self.mode == .live else { return }
+        guard let self, self.recorded else { return }
         self.pending[side] = (file, language)
         if self.installed.contains(where: { $0.file == file }) { self.switchLanguage(file) } else { self.install(file) }
       }),
@@ -230,17 +238,25 @@ enum Panel: Hashable {
   }
   private func switchLanguage(_ file: String) {
     withdraw { $0.priority == .missing && $0.file == file }
-    for (side, choice) in pending where choice.file == file && mode == .live {
+    for (side, choice) in pending where choice.file == file && recorded {
       pending[side] = nil
       recording?.write(side, in: choice.language)
     }
   }
   /// For VoiceOver: these messages appear without the focus moving to them.
   func announce(_ text: String) { if isFake { return }; AccessibilityNotification.Announcement(text).post() }
-  private func fail(_ e: Error, recording: Bool = false) {
+  private func fail(_ e: Error, recording: Bool = false, paused: Bool = false) {
     let page: String? = switch e as? CoreError { case .micDenied: "Privacy_Microphone"; case .systemAudioDenied: "Privacy_ScreenCapture"; default: nil }
-    say(Self.explain(e), bad: true, priority: recording ? .failure : .quiet, page.map { p in [("Open System Settings", { NSWorkspace.shared.open(URL(string: "x-apple.systempreferences:com.apple.preference.security?\(p)")!) })] } ?? [])
+    var text = Self.explain(e)
+    if paused {
+      withdraw { $0.text.hasPrefix(Self.stillPaused) }  // the reason may be another one now
+      if case .engine(let m) = e as? CoreError { text = m }
+      text = Self.stillPaused + text.replacingOccurrences(of: "then press Record", with: "then resume")
+      if self.page.session?.kind == .call, [.micMissing, .micDenied].contains(e as? CoreError) { text += " To record only the call, mute your microphone, then resume." }
+    }
+    say(text, bad: true, priority: recording ? .failure : .quiet, page.map { p in [("Open System Settings", { NSWorkspace.shared.open(URL(string: "x-apple.systempreferences:com.apple.preference.security?\(p)")!) })] } ?? [])
   }
+  private static let stillPaused = "Still paused. "
   /// An undo stays until used or dismissed; plain messages leave by themselves.
   func toast(_ text: String, undo: (@MainActor () -> Void)? = nil, gone: (() -> Void)? = nil) {
     // a plain message must not end an undo; a second deletion joins the first
@@ -313,6 +329,7 @@ enum Panel: Hashable {
   private func animateString() {
     string.mode = switch mode {
     case .live: .live(call: page.session?.kind == .call)
+    case .paused: .idle
     case .starting, .stopping: .busy
     case .file: .progress(progress)
     case .idle: if let o = offer, let i = installs[o.file], i.task != nil { .progress(Double(i.done) / Double(i.total)) } else { .idle }
@@ -324,11 +341,14 @@ enum Panel: Hashable {
   func press() {
     switch mode {
     case .idle: Task { await record() }
-    case .live, .starting: let mine = run; Task { if run == mine { await stop() } }
+    case .live, .starting: stopPressed()
+    case .paused: resume()
     case .file: fileTask?.cancel()
     default: break
     }
   }
+  /// Stop, Cancel or Finish from a button or a menu: for the recording there is now, not for a later one.
+  func stopPressed() { recording?.hold(); let mine = run; Task { if run == mine { await stop() } } }
   func record() async {
     guard mode == .idle, ready else { return }
     let call = callApp != nil
@@ -353,7 +373,7 @@ enum Panel: Hashable {
       }
     } catch {
       // also after .started: nothing is being recorded then
-      guard page.session?.id == s.id, mode == .starting || mode == .live else { return }
+      guard page.session?.id == s.id, mode == .starting || recorded else { return }
       recording = nil; drop(); fail(error, recording: true)
     }
   }
@@ -374,7 +394,67 @@ enum Panel: Hashable {
     open(nil)
     Task { await record() }
   }
+  /// Closes the microphone and the call's sound until Resume. The cut is made here, before anything says "Paused"; then
+  /// the pause always runs whole: the last words, the line in the transcript, the save. Resume waits for that.
+  /// Pressed while Resume is still opening the devices, it calls that opening off.
+  func pause() {
+    guard let r = recording, mode == .live || resuming else { return }
+    r.hold()
+    opening += 1; resuming = false; pausing = true
+    if mode == .live {
+      pausedAt = startedAt.map { Date().timeIntervalSince($0) } ?? 0
+      withAnimation(Theme.key) { mode = .paused }
+      withdraw { $0.priority == .silence }
+      for sp in Speaker.allCases { string.level(sp, 0); bar.level(sp, 0) }
+      announce("Recording paused.")
+    }
+    let mine = era
+    Task {
+      let files = try? await r.pause()
+      await events()
+      guard era == mine else { return }
+      pausing = false
+      guard mode == .paused, var s = page.session, let files else { return }
+      page.guess.partial = [:]
+      pausedAt = files.duration
+      s.files = files; s.missing = lag > 0 ? lag : nil
+      if s.pauses?.last != files.duration { s.pauses = (s.pauses ?? []) + [files.duration] }
+      page.session = s
+      keep(s)
+    }
+  }
+  /// Goes on in the same transcript. If the devices cannot be opened, it stays paused and says why.
+  func resume() {
+    guard mode == .paused, !pausing, !resuming, let r = recording else { return }
+    resuming = true; opening += 1
+    // The opening belongs to the cut there is at this press: after a later one it opens nothing.
+    let mine = era, this = opening, cut = r.cut
+    Task {
+      do { try await r.resume(cut) } catch {
+        guard era == mine, opening == this else { return }  // a later Pause called it off, and is in charge
+        resuming = false
+        if mode == .paused, !(error is CancellationError) { fail(error, recording: true, paused: true) }
+        return
+      }
+      guard era == mine, opening == this, mode == .paused else { return }
+      // It records from now: say so before anything that takes time.
+      startedAt = Date(timeIntervalSinceNow: -(pausedAt ?? 0)); pausedAt = nil
+      lastSpeech = now(); remindAt = lastSpeech + 300
+      withAnimation(Theme.key) { mode = .live }
+      resuming = false
+      withdraw { $0.text.hasPrefix(Self.stillPaused) }
+      // its sound is unfinished again: after a crash it is offered
+      if var s = page.session { s.files = nil; s.missing = nil; page.session = s; keep(s) }
+      announce("Recording again.")
+    }
+  }
+  /// Before the question whether to quit: a Resume that is still opening the devices is called off, so that "paused" is true.
+  func askedToQuit() { if resuming { pause() } }
+  /// No step of an earlier recording, or of this one once it ends, may do anything more.
+  private func endTurns() { era += 1; opening += 1; pausing = false; resuming = false }
+  /// The end is cut at the press, here: what is said while the rest gets its turn is not recorded.
   func stop() async {
+    recording?.hold()
     // Still starting: nothing was shown as recorded, so this cancels. It must work even if the call's sound never comes.
     // The next recording may begin while this one is still closing.
     if mode == .starting {
@@ -389,7 +469,8 @@ enum Panel: Hashable {
   }
   private func end() async {
     defer { stopTask = nil }  // together with the mode: a later recording must never find this one's stop
-    guard mode == .live, let recording else { return }
+    guard recorded, let recording else { return }
+    endTurns()
     withAnimation(Theme.key) { mode = .stopping }
     pending = [:]; withdraw { $0.priority != .failure && $0.priority != .quiet }
     // Give the core its device and recognition deadlines first. Never wait indefinitely
@@ -404,7 +485,7 @@ enum Panel: Hashable {
       let dir = root.appending(path: "Recordings/\(recording.id.uuidString)")
       let me = dir.appending(path: "me.caf"), other = dir.appending(path: "others.caf")
       if FileManager.default.fileExists(atPath: me.path) {
-        let duration = max(1, Date().timeIntervalSince(startedAt ?? Date()))
+        let duration = max(1, pausedAt ?? Date().timeIntervalSince(startedAt ?? Date()))
         let both = FileManager.default.fileExists(atPath: other.path)
         page.session?.files = RecordingFiles(me: me, others: both ? other : nil, duration: duration)
         incomplete = true
@@ -422,15 +503,15 @@ enum Panel: Hashable {
   /// Lets the events sent so far arrive.
   private func events() async { await withCheckedContinuation { c in DispatchQueue.main.async { c.resume() } } }
   private func begin(_ s: Session, _ m: Mode) {
-    deleting = nil; updates.interrupt()
+    deleting = nil; updates.interrupt(); endTurns()
     waiting = []; asked = []; pending = [:]; offered = nil; present(nil)
     before = page.session; page.guess.partial = [:]
-    withAnimation(Theme.sink) { page.session = s; page.live = true; mode = m; done = false; run += 1; behind = 0; lag = 0; progress = 0 }
+    withAnimation(Theme.sink) { page.session = s; page.live = true; pausedAt = nil; mode = m; done = false; run += 1; behind = 0; lag = 0; progress = 0 }
     player.open(nil)
   }
   private func finish() {
     page.guess.partial = [:]; page.live = false
-    withAnimation(Theme.key) { mode = .idle; muted = false; done = true; startedAt = nil; behind = 0 }
+    withAnimation(Theme.key) { mode = .idle; muted = false; done = true; startedAt = nil; pausedAt = nil; behind = 0 }
     if let s = page.session { keep(s); player.open(s); done = unsaved.isEmpty && s.missing == nil }
     for sp in Speaker.allCases { string.level(sp, 0) }
     string.pluck()
@@ -438,8 +519,9 @@ enum Panel: Hashable {
     Task { try? await Task.sleep(for: .seconds(1.5)); withAnimation(Theme.key) { done = false }; await offerUnfinished() }
   }
   private func drop() {
+    endTurns()
     page.live = false; page.guess.partial = [:]
-    withAnimation(Theme.sink) { page.session = before; mode = .idle; muted = false; startedAt = nil }
+    withAnimation(Theme.sink) { page.session = before; mode = .idle; muted = false; startedAt = nil; pausedAt = nil }
     updates.schedule(); updates.offer()
     player.open(before)
     Task { await offerUnfinished() }
@@ -464,17 +546,20 @@ enum Panel: Hashable {
     case .replace(let sp, let words): edit(side ?? sp) { $0 = words }
     case .reset(let sp): edit(side ?? sp) { $0 = [] }
     case .language(let sp, let l, _):
-      if mode == .live, let current = page.session?.lang(sp), current != l {
+      if recorded, let current = page.session?.lang(sp), current != l {
         pending[sp] = nil; withdraw { $0.side == sp }
       }
       if (side ?? sp) == .me { page.session?.lang = l } else { page.session?.langOthers = l }
     case .missingPack(let l, let file):
       guard let p = packs.first(where: { $0.file == file }), !p.installed else { return }
-      if mode == .live, !asked.insert("missing-\(file)").inserted { return }
-      say("This sounds like \(langName(l)), which is not downloaded yet.", priority: mode == .live ? .missing : .quiet, file: file, [("Download \(megabytes(p.bytes))", { [weak self] in if self?.mode != .live { self?.open(.languages) }; self?.install(file) })])
+      if recorded, !asked.insert("missing-\(file)").inserted { return }
+      say("This sounds like \(langName(l)), which is not downloaded yet.", priority: recorded ? .missing : .quiet, file: file, [("Download \(megabytes(p.bytes))", { [weak self] in if self?.recorded != true { self?.open(.languages) }; self?.install(file) })])
     case .opened, .leftOpen: break
     case .progress(let p): progress = share.0 + p * (share.1 - share.0)
-    case .behind(let s): lag = s; if abs(s - behind) >= 1 || s == 0 { behind = s }
+    case .behind(let s):
+      lag = s; if abs(s - behind) >= 1 || s == 0 { behind = s }
+      // the text of a pause was saved as incomplete, and now the rest has come
+      if mode == .paused, !pausing, var p = page.session, p.files != nil, (p.missing != nil) != (s > 0) { p.missing = s > 0 ? s : nil; page.session = p; keep(p) }
     case .otherLanguage(let sp, let l, let file): suggest(sp, l, file)
     case .warning(let text, let urgent):
       if canMute, text.hasPrefix("Microphone access denied.") {
@@ -531,10 +616,15 @@ enum Panel: Hashable {
   }
 
   // ---- a recording cut short by a crash ----
-  private func offerUnfinished() async {
+  func offerUnfinished() async {
     let found = await core.unfinished()
     // looked at only now: some may have been saved or erased meanwhile
-    let known = Set(sessions.compactMap { $0.files?.me.standardizedFileURL.path })
+    // A transcript saved in a pause names its sound up to there. If the recording went on and the app died before that
+    // was saved again, the sound is longer than the transcript knows: then it is unfinished, whatever was saved.
+    func whole(_ s: Session, _ f: RecordingFiles) -> Bool { s.files.map { $0.me.standardizedFileURL.path == f.me.standardizedFileURL.path && $0.duration >= f.duration - 0.5 } ?? false }
+    let known = Set(found.filter { f in sessions.contains { whole($0, f) } }.map(\.me.standardizedFileURL.path))
+    // a crash in a pause: its transcript was saved with all the sound there is, so nothing is unfinished
+    for f in found where sessions.contains(where: { whole($0, f) && !unsaved.contains($0.id) }) { core.saved(f) }
     let left = found.filter { !known.contains($0.me.standardizedFileURL.path) && !declined.contains($0.me.path) && !dictation.owns($0.me) && FileManager.default.fileExists(atPath: $0.me.path) }
     guard let f = left.first, mode == .idle, notice == nil else { return }
     let folder = f.me.deletingLastPathComponent()

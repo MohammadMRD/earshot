@@ -148,9 +148,10 @@ func hasArabic(_ s: String) -> Bool { s.unicodeScalars.contains { (0x600...0x6ff
 struct Pill: ButtonStyle {
   enum Kind { case ghost, soft, filled, danger }
   var kind = Kind.ghost, tint: Color? = nil, icon = false
-  func makeBody(configuration c: Configuration) -> some View { Face(c: c, kind: kind, tint: tint, icon: icon) }
+  var pressing: ((Bool) -> Void)? = nil  // for a button whose meaning can change while it is held
+  func makeBody(configuration c: Configuration) -> some View { Face(c: c, kind: kind, tint: tint, icon: icon, pressing: pressing) }
   private struct Face: View {
-    let c: Configuration, kind: Kind, tint: Color?, icon: Bool
+    let c: Configuration, kind: Kind, tint: Color?, icon: Bool, pressing: ((Bool) -> Void)?
     @State private var over = false
     @Environment(\.isEnabled) private var enabled
     @Environment(\.onGlass) private var onGlass
@@ -165,6 +166,7 @@ struct Pill: ButtonStyle {
         .scaleEffect(c.isPressed && !still ? 0.96 : 1)
         .animation(.easeOut(duration: 0.15), value: over).animation(Theme.key, value: c.isPressed)
         .onHover { over = $0 && enabled }
+        .onChange(of: c.isPressed) { pressing?(c.isPressed) }
     }
     private var fill: Color {
       switch kind {
@@ -176,6 +178,11 @@ struct Pill: ButtonStyle {
       }
     }
   }
+}
+extension View {
+  /// For what a menu shows. With the window's tint SwiftUI gives macOS the icons as plain pictures, black whatever the
+  /// menu's colour; without it they are templates and take the colour of their text.
+  func menuIcons() -> some View { tint(nil) }
 }
 struct TightLabel: LabelStyle {
   func makeBody(configuration c: Configuration) -> some View { HStack(spacing: 6) { c.icon; c.title.lineLimit(1) } }

@@ -202,11 +202,17 @@ func crash(_ core: LiveCore) async throws {
     try require(!silent.isEmpty && silent.allSatisfy { $0 == 0 }, "Recovered microphone was not silent")
     print("PASS crash: killed with SIGKILL while recording,", files.duration, "s found, playable and transcribed")
 }
-func crashing(_ root: URL, _ mark: URL) async throws {
+func crashing(_ root: URL, _ mark: URL, paused: Bool = false) async throws {
     let core = LiveCore(root: root, resources: local("build/Earshot.app/Contents/Resources")), now = Box(100.0)
-    let rec = try DiskRecording(pool: core.pool, sides: Speaker.allCases, lang: "en", muted: true, clock: { now.get }) { _ in }
+    let rec = try DiskRecording(pool: core.pool, sides: Speaker.allCases, lang: "en", muted: !paused, clock: { now.get }) { _ in }
     let x = try pcm(english)
     for side in Speaker.allCases { let t = rec.journal.tracks[side]!; t.writer.sync { t.append(x, rate: 16000, at: 100) } }
+    if paused {
+        now.update { $0 = 100 + Double(x.count) / 16000 }
+        _ = try await rec.pause()
+        now.update { $0 = 900 }
+        for t in rec.journal.tracks.values { t.writer.sync { t.append(x, rate: 16000, at: 800); t.pad(to: 800 * 16000) } }
+    }
     try rec.id.uuidString.write(to: mark, atomically: true, encoding: .utf8)
     defer { withExtendedLifetime(rec) {} }
     try await Task.sleep(nanoseconds: 60_000_000_000)
@@ -575,6 +581,349 @@ func callMute(_ core: LiveCore) async throws {
     now.update { $0 += 0.1 }
     _ = try await single.stop()
     print("PASS call mute: permission, delayed blocks, final words, meter, toggles, resume and alignment")
+}
+
+/// Stands in for the devices of a recording that pauses: says whether they are open, and can refuse or hang when asked to open again.
+final class Stage: SoundSource, @unchecked Sendable {
+    let tracks: [Track], open = Box(false), rests = Box(0), proceeds = Box(0), mutes = Box(0)
+    let fails = Box<Error?>(nil), gate = Box<DispatchSemaphore?>(nil), closing = Box<DispatchSemaphore?>(nil), muting = Box<DispatchSemaphore?>(nil), entered = Box(false)
+    init(_ journal: Journal) { tracks = Array(journal.tracks.values) }
+    func start() {
+        open.update { $0 = true }
+        for t in tracks where !t.muted { t.writer.sync { t.append([Float](repeating: 0.1, count: 1600), rate: 16000, at: t.origin) } }
+    }
+    func mute(_ on: Bool) -> Bool { mutes.update { $0 += 1 }; muting.get?.wait(); return true }
+    func stop(_ side: Speaker) -> Bool { open.update { $0 = false }; return true }
+    func rest(by limit: DispatchTime) -> [Speaker] {
+        rests.update { $0 += 1 }
+        if let closing = closing.get, closing.wait(timeout: limit) == .timedOut { return [.me] }
+        open.update { $0 = false }
+        return []
+    }
+    func proceed() throws {
+        proceeds.update { $0 += 1 }
+        entered.update { $0 = true }
+        gate.get?.wait()
+        if let error = fails.get { throw error }
+        open.update { $0 = true }
+    }
+}
+
+extension DiskRecording {
+    /// Resume as pressed now.
+    func resume() async throws { try await resume(cut) }
+}
+/// A recording pauses and goes on: one file, recorded time only, and nothing of the pause in it.
+func paused(_ core: LiveCore) async throws {
+    let voice = try pcm(english), n = voice.count, seconds = Double(n) / 16000
+    func speech(_ log: Log, _ side: Speaker) -> [Double] { log.words.get[side, default: []].filter { $0.text.lowercased().hasPrefix("speech") }.map(\.start) }
+    func put(_ x: [Float], _ tracks: [Track], at time: Double) { for t in tracks { t.writer.sync { t.append(x, rate: 16000, at: time) } } }
+    let loud = [Float](repeating: 1, count: 16000)
+
+    // Three stretches of speech and two long pauses. The microphone is muted for the middle one.
+    let now = Box(100.0), words = Log(), asks = Box(0), granted = Box(true)
+    var stage: Stage!
+    let whole = try DiskRecording(pool: core.pool, sides: Speaker.allCases, lang: "en", permission: { answer in asks.update { $0 += 1 }; answer(granted.get) },
+                                  clock: { now.get }, emit: { words.emit($0) }) { journal, _ in stage = Stage(journal); return stage }
+    var rec = whole, log = words
+    let me = rec.journal.tracks[.me]!, other = rec.journal.tracks[.others]!, both = [me, other]
+    put(voice, both, at: 101)
+    now.update { $0 = 101 + seconds }
+    async let twice = whole.pause()
+    var files = try await rec.pause(), same = try await twice
+    let first = 16000 + n
+    try require(files == same && files.duration == Double(first) / 16000 && me.state.count == first && other.state.count == first, "First pause at \(files.duration) s, \(me.state.count) and \(other.state.count) frames")
+    try require(!stage.open.get && stage.rests.get >= 1, "The devices stayed open in a pause")
+    for s in Speaker.allCases { try require(log.text(s).lowercased().contains("today"), "The last words before the pause were not written when it began: \(log.text(s))") }
+    let offered = await core.unfinished()
+    try require(offered.isEmpty, "A paused recording was offered as unfinished")
+    // What a device still delivers, a timer that adds silence, a mute: nothing of a pause reaches the file.
+    put(loud, both, at: 101 + seconds - 0.5); put(loud, both, at: 101 + seconds + 0.5)
+    now.update { $0 = 480 }
+    put(loud, both, at: 479); for t in both { t.writer.sync { t.pad(to: Int((480 - t.origin) * 16000)) } }
+    rec.mute(true)
+    try require(me.state.count == first && other.state.count == first && stage.mutes.get == 0 && (try pcm(files.me)).count == first, "Something was recorded in a pause")
+    try require((try me.read(from: first - 8000, count: 8000)).allSatisfy { abs($0) < 0.9 }, "A late block changed the sound before the pause")
+    now.update { $0 = 500 }
+    try await rec.resume()
+    try require(stage.open.get && stage.proceeds.get == 1 && me.muted && !other.muted && asks.get == 0, "Resume with the microphone muted: asked \(asks.get) times")
+    put(Array(loud.prefix(1600)), both, at: 499.9)  // from before the resume, arriving after it
+    put(voice, both, at: 500)
+    now.update { $0 = 500 + seconds }
+    files = try await rec.pause()
+    let second = first + n
+    try require(files.duration == Double(second) / 16000 && me.state.count == second && other.state.count == second, "Second pause at \(files.duration) s")
+    rec.mute(false)
+    now.update { $0 = 9000 }
+    try await rec.resume()
+    try require(asks.get == 1 && !me.muted && stage.mutes.get == 0, "Unmuted in a pause: asked \(asks.get) times")
+    put(voice, both, at: 9000)
+    now.update { $0 = 9000 + seconds }
+    files = try await rec.stop()
+    let end = second + n
+    try require(files.duration == Double(end) / 16000 && Track.length(files.me) == end && Track.length(files.others!) == end, "Three stretches make \(files.duration) s")
+    let mine = try pcm(files.me), theirs = try pcm(files.others!)
+    try require(theirs[16000..<first] == theirs[first..<second] && theirs[16000..<first] == theirs[second..<end] && theirs[16000..<first].contains { abs($0) > 0.05 }, "The call is not the same sound three times")
+    try require(mine[16000..<first] == mine[second..<end] && mine[16000..<first] == theirs[16000..<first] && mine[first..<second].allSatisfy { $0 == 0 }, "The muted stretch, or the time after it, is wrong")
+    let said = speech(log, .others), own = speech(log, .me)
+    try require(said.count == 3 && own.count == 2, "Words lost or doubled at a pause: \(log.text(.others)) | \(log.text(.me))")
+    try require(abs(said[1] - said[0] - seconds) < 0.3 && abs(said[2] - said[0] - 2 * seconds) < 0.3 && abs(own[1] - own[0] - 2 * seconds) < 0.3, "Word times are not recorded time: \(said) \(own)")
+    for s in Speaker.allCases { let w = log.words.get[s]!; try require(zip(w, w.dropFirst()).allSatisfy { $0.start <= $1.start } && w.last!.end <= files.duration + 0.5, "Word order on \(s)") }
+    try fm.removeItem(at: files.me.deletingLastPathComponent())
+
+    // A resume that cannot open anything leaves the pause as it was, as often as it is tried.
+    now.update { $0 = 100 }; asks.update { $0 = 0 }
+    let quiet = Log()
+    log = quiet
+    rec = try DiskRecording(pool: core.pool, sides: [.me], lang: "en", startTime: 0.4, permission: { answer in asks.update { $0 += 1 }; answer(granted.get) },
+                            clock: { now.get }, emit: { quiet.emit($0) }) { journal, _ in stage = Stage(journal); return stage }
+    let mic = rec.journal.tracks[.me]!
+    put([Float](repeating: 0.125, count: 16000), [mic], at: 101)
+    now.update { $0 = 102 }
+    _ = try await rec.pause()
+    stage.fails.update { $0 = CoreError.micMissing }
+    now.update { $0 = 200 }
+    do { try await rec.resume(); throw Failure("Resumed without a microphone") } catch CoreError.micMissing {}
+    put(loud, [mic], at: 200.5)
+    try require(!stage.open.get && stage.rests.get == 2 && mic.state.count == 32000, "After a failed resume: \(mic.state.count) frames")
+    granted.update { $0 = false }; now.update { $0 = 300 }
+    do { try await rec.resume(); throw Failure("Resumed without permission") } catch CoreError.micDenied {}
+    try require(stage.proceeds.get == 1 && mic.state.count == 32000, "A refused permission opened something")
+    granted.update { $0 = true }; stage.fails.update { $0 = nil }
+    let hung = DispatchSemaphore(value: 0)
+    stage.gate.update { $0 = hung }; now.update { $0 = 350 }
+    var t0 = captureTime()
+    do { try await rec.resume(); throw Failure("Resumed with a device that hangs") } catch CoreError.engine {}
+    try require(captureTime() - t0 < 3 && mic.state.count == 32000, "A device that hangs while opening: \(captureTime() - t0) s")
+    put(loud, [mic], at: 350.5)
+    hung.signal(); stage.gate.update { $0 = nil }
+    same = try await rec.pause()
+    try require(same.duration == 2 && mic.state.count == 32000, "Still paused, at \(same.duration) s")
+    now.update { $0 = 400 }
+    try await rec.resume(); try await rec.resume()
+    put([Float](repeating: 0.25, count: 16000), [mic], at: 400)
+    now.update { $0 = 401 }
+    files = try await rec.stop()
+    var x = try pcm(files.me)
+    try require(files.duration == 3 && x.count == 48000 && abs(x[24000] - 0.125) < 0.01 && abs(x[40000] - 0.25) < 0.01 && x.allSatisfy { $0 < 0.5 }, "After three failed resumes and a good one: \(files.duration) s")
+    try require(log.urgent.get.isEmpty && log.behind.get == 0, "Warnings in a pause: \(log.urgent.get)")
+    do { _ = try await rec.pause(); throw Failure("Paused a recording that has ended") } catch is CancellationError {}
+    try fm.removeItem(at: files.me.deletingLastPathComponent())
+    // A call whose microphone is refused does not go on without my side unasked: as at Record, it does not begin. Muted, it does.
+    granted.update { $0 = false }; now.update { $0 = 100 }
+    var call = try DiskRecording(pool: core.pool, sides: Speaker.allCases, lang: "en", startTime: 2, permission: { $0(granted.get) }, clock: { now.get }, emit: { quiet.emit($0) }) { journal, _ in stage = Stage(journal); return stage }
+    var myside = call.journal.tracks[.me]!, theirs2 = call.journal.tracks[.others]!
+    now.update { $0 = 101 }
+    _ = try await call.pause()
+    do { try await call.resume(); throw Failure("A call resumed without the microphone it was recording") } catch CoreError.micDenied {}
+    try require(!stage.open.get && stage.proceeds.get == 0 && myside.state.count == 16000 && log.urgent.get.isEmpty, "A refused microphone at resume: \(stage.proceeds.get) openings")
+    call.mute(true); try await call.resume()
+    try require(stage.open.get && myside.muted && !theirs2.muted, "Muted, the call did not go on")
+    // Muted while the devices open again: what is said after it must not be kept, as the window says.
+    granted.update { $0 = true }
+    call.mute(false); try await until({ !myside.muted }, "Unmute")
+    now.update { $0 = 102 }
+    _ = try await call.pause()
+    var gateway = DispatchSemaphore(value: 0)
+    stage.gate.update { $0 = gateway }; stage.entered.update { $0 = false }
+    let muting = call
+    async let slow: Void = muting.resume()
+    try await until({ stage.entered.get }, "The devices never began to open")
+    call.mute(true); now.update { $0 = 200 }
+    gateway.signal(); stage.gate.update { $0 = nil }
+    try await slow
+    put(loud, [myside, theirs2], at: 200); now.update { $0 = 201 }
+    try await until({ theirs2.state.count >= 48000 - 16 }, "The call was not recorded after the resume")
+    myside.writer.sync {}
+    try require(myside.muted && (try myside.read(from: 0, count: myside.state.count)).allSatisfy { $0 < 0.5 }, "Muted while the devices opened, and my side was recorded")
+    // A pause asked for while the devices open is the later press: the resume gives way and nothing is recorded.
+    now.update { $0 = 202 }
+    var cut = try await call.pause()
+    gateway = DispatchSemaphore(value: 0); stage.gate.update { $0 = gateway }; stage.entered.update { $0 = false }
+    async let giving: Void = muting.resume()
+    try await until({ stage.entered.get }, "The devices never began to open")
+    call.hold()
+    gateway.signal(); stage.gate.update { $0 = nil }
+    do { try await giving; throw Failure("A resume went on after a later pause") } catch is CancellationError {}
+    put(loud, [theirs2], at: 203)
+    let again2 = try await call.pause()
+    try require(again2 == cut && !stage.open.get && theirs2.state.count == Int(cut.duration * 16000), "After a pause during a resume: open \(stage.open.get), \(theirs2.state.count) frames")
+    // The microphone hangs in a mute: Pause still closes the call's sound and returns, and Resume is not held up by it.
+    call.mute(false); try await call.resume(); try await until({ !myside.muted }, "Unmute")
+    let hangs = DispatchSemaphore(value: 0)
+    stage.muting.update { $0 = hangs }
+    call.mute(true)
+    try await until({ stage.mutes.get >= 1 }, "Mute never reached the device")
+    t0 = captureTime()
+    now.update { $0 = 204 }
+    cut = try await call.pause()
+    try require(captureTime() - t0 < 3 && !stage.open.get, "A microphone that hangs in a mute held the pause: \(captureTime() - t0) s, open \(stage.open.get)")
+    try await call.resume()
+    try require(captureTime() - t0 < 5 && stage.open.get, "and the resume")
+    hangs.signal(); hangs.signal(); stage.muting.update { $0 = nil }
+    try fm.removeItem(at: try await call.stop().me.deletingLastPathComponent())
+    // A side whose reading failed has not written the words before the pause: the pause says so, and never waits for it.
+    let broken = Log()
+    now.update { $0 = 100 }
+    call = try DiskRecording(pool: core.pool, sides: Speaker.allCases, lang: "en", permission: { $0(true) }, read: { t, at, n in
+        if t.side == .others { throw CoreError.engine("test") }
+        return try t.read(from: at, count: n)
+    }, clock: { now.get }, emit: { broken.emit($0) }) { journal, _ in stage = Stage(journal); return stage }
+    myside = call.journal.tracks[.me]!; theirs2 = call.journal.tracks[.others]!
+    put(voice, [myside, theirs2], at: 101)
+    try await until({ broken.urgent.get.contains { $0.contains("stopped") } }, "The reader did not give up")
+    now.update { $0 = 101 + seconds }
+    t0 = captureTime()
+    _ = try await call.pause()
+    try require(captureTime() - t0 < 10 && broken.behind.get > 0 && broken.text(.me).lowercased().contains("today"), "A pause with a failed reader: behind \(broken.behind.get) after \(captureTime() - t0) s")
+    try await Task.sleep(nanoseconds: 400_000_000)  // the side that works goes on saying that it is not behind
+    try require(broken.behind.get > 0, "The side that reads took the mark from the side that does not")
+    // Resume asked for, then Pause cuts before that resume has begun: it belongs to the earlier cut and opens nothing.
+    let asked = call.cut
+    call.hold()
+    do { try await call.resume(asked); throw Failure("A resume lifted a cut that was made after it was asked for") } catch is CancellationError {}
+    put(loud, [myside], at: now.get + 1)
+    try require(!stage.open.get && myside.state.count == 16000 + n, "After a resume that came too late: open \(stage.open.get), \(myside.state.count) frames")
+    // The end is a cut too, made at once: what is said until the rest has its turn is not recorded.
+    try await call.resume()
+    put(Array(loud.prefix(8000)), [myside, theirs2], at: now.get); now.update { $0 += 0.5 }
+    call.hold()
+    put(loud, [myside, theirs2], at: now.get); now.update { $0 += 30 }
+    let ended2 = try await call.stop()
+    try require(ended2.duration == Double(16000 + n + 8000) / 16000 && Track.length(ended2.me) == 16000 + n + 8000, "Sound after the cut of Stop was recorded: \(ended2.duration) s")
+    try fm.removeItem(at: ended2.me.deletingLastPathComponent())
+    // A disk that does not answer: the pause still ends, keeps its cut, says that the text may be incomplete, and
+    // neither Resume nor Stop waits for it.
+    let slowDisk = Log(), disk = DispatchSemaphore(value: 0)
+    now.update { $0 = 100 }
+    call = try DiskRecording(pool: core.pool, sides: [.me], lang: "en", drainTime: 0.6, startTime: 2, permission: { $0(true) }, clock: { now.get }, emit: { slowDisk.emit($0) }) { journal, _ in stage = Stage(journal); return stage }
+    myside = call.journal.tracks[.me]!
+    put([Float](repeating: 0.125, count: 16000), [myside], at: 101)
+    let stuck = myside
+    stuck.writer.async { disk.wait() }
+    now.update { $0 = 102 }
+    t0 = captureTime()
+    cut = try await call.pause()
+    try require(captureTime() - t0 < 4 && cut.duration == 2 && slowDisk.behind.get > 0 && slowDisk.urgent.get.count == 1 && !stage.open.get, "A pause with a stuck writer: \(captureTime() - t0) s, behind \(slowDisk.behind.get), \(slowDisk.urgent.get)")
+    try await Task.sleep(nanoseconds: 400_000_000)  // its reader waits at what was written before, and says that it is not behind
+    try require(slowDisk.behind.get > 0, "A reader that never reached the cut took the mark away")
+    now.update { $0 = 300 }
+    try await call.resume()
+    try require(captureTime() - t0 < 6 && stage.open.get, "A stuck writer held up the resume")
+    disk.signal()
+    put([Float](repeating: 0.25, count: 16000), [myside], at: 300); now.update { $0 = 301 }
+    let kept2 = try await call.stop(), y2 = try pcm(kept2.me)
+    try require(kept2.duration == 3 && y2.count == 48000 && abs(y2[24000] - 0.125) < 0.01 && abs(y2[40000] - 0.25) < 0.01, "After the disk answered again: \(kept2.duration) s")
+    try fm.removeItem(at: kept2.me.deletingLastPathComponent())
+    // The app of the call has quit, before the pause or in it: Resume says so and stays paused.
+    let there = Box(true), taps2 = Box(0), mics2 = Box(0), quit = Log(), unplugged = Box(false)
+    let chosen = try await Task.detached {
+        try DiskRecording(pool: core.pool, sides: Speaker.allCases, lang: "en", drainTime: 1, startTime: 3, wait: 1, permission: { $0(true) }, emit: { quit.emit($0) }) { journal, emit in
+            Hardware(journal, selected: ["test.call"], allowed: { true }, running: { ProcessList(apps: there.get ? [AudioApp(bundleID: "test.call", name: "Test Call", playing: true)] : [], entries: []) }, openMic: { _, _, _, _ in
+                if unplugged.get { throw CoreError.micMissing }
+                let t = journal.tracks[.me]!; t.writer.sync { t.append([Float](repeating: 0.1, count: 1600), rate: 16000, at: captureTime()) }
+                return Line(mics2)
+            }, openTap: { _, _, _, _ in
+                let t = journal.tracks[.others]!; t.writer.sync { t.append([Float](repeating: 0.1, count: 1600), rate: 16000, at: captureTime()) }
+                return Line(taps2)
+            }, emit: emit)
+        }
+    }.value
+    there.update { $0 = false }
+    try await until({ quit.urgent.get.contains { $0.contains("Test Call quit") } }, "Quitting was not noticed")
+    _ = try await chosen.pause()
+    do { try await chosen.resume(); throw Failure("Resumed although the app of the call had quit before the pause") } catch CoreError.engine(let why) { try require(why.contains("Test Call is closed"), why) }
+    try require(taps2.get == 0 && mics2.get == 0, "A refused resume left a device open")
+    there.update { $0 = true }
+    try await chosen.resume()
+    try require(taps2.get == 1 && mics2.get == 1, "With the app open again it did not resume")
+    // The microphone is unplugged in the pause of an unmuted call: both sides were asked for, so it does not go on with one.
+    _ = try await chosen.pause()
+    unplugged.update { $0 = true }
+    do { try await chosen.resume(); throw Failure("An unmuted call resumed without its microphone") } catch CoreError.micMissing {}
+    try require(taps2.get == 0 && mics2.get == 0, "A resume without the microphone left the call's sound open")
+    chosen.mute(true); try await chosen.resume()
+    try require(taps2.get == 1 && mics2.get == 0, "Muted, the call alone did not resume")
+    try fm.removeItem(at: try await chosen.stop().me.deletingLastPathComponent())
+
+    // Pause, resume and stop from several places at once, in every order: always one whole file of the same length.
+    for round in 0..<24 {
+        let fixed = Box(100.0)
+        let r = try DiskRecording(pool: core.pool, sides: Speaker.allCases, lang: "en", drainTime: 1, clock: { fixed.get }, emit: { _ in }) { journal, _ in stage = Stage(journal); return stage }
+        let s = stage!, tracks = Array(r.journal.tracks.values)
+        put([Float](repeating: 0.125, count: 14400), tracks, at: 100.1)
+        fixed.update { $0 = 101 }
+        if round % 3 == 2 { let slow = DispatchSemaphore(value: 0); s.closing.update { $0 = slow }; DispatchQueue.global().asyncAfter(deadline: .now() + 0.2) { slow.signal(); slow.signal(); slow.signal(); slow.signal() } }
+        let done = try await withThrowingTaskGroup(of: RecordingFiles?.self) { group in
+            for step in 0..<6 {
+                let act = (round / 2 + step * (round % 5 + 1)) % 3
+                group.addTask {
+                    if act == 0 { _ = try? await r.pause() } else if act == 1 { try? await r.resume() } else if round % 2 == 0 { return try await r.stop() }
+                    return nil
+                }
+                if step % 2 == 1 { await Task.yield() }
+            }
+            var all = [RecordingFiles]()
+            for try await f in group { if let f { all.append(f) } }
+            return all
+        }
+        t0 = captureTime()
+        let last = try await r.stop()
+        try? await r.resume(); r.mute(true)
+        x = try pcm(last.me)
+        try require(done.allSatisfy { $0 == last } && last.duration == 1 && Track.length(last.others!) == 16000 && x.count == 16000 && abs(x[8000] - 0.125) < 0.01, "Round \(round): \(last.duration) s, \(x.count) frames")
+        try require(!s.open.get && captureTime() - t0 < 4, "Round \(round) left the devices open")
+        try fm.removeItem(at: last.me.deletingLastPathComponent())
+    }
+
+    // The real device code with devices of our own, at real speed: closed in a pause whatever happens, and its time is not counted.
+    let mics = Box(0), taps = Box(0), opening = Box<DispatchSemaphore?>(nil), devices = Log()
+    let real = try await Task.detached {
+        try DiskRecording(pool: core.pool, sides: Speaker.allCases, lang: "en", drainTime: 1, startTime: 2, wait: 1, permission: { $0(true) }, emit: { devices.emit($0) }) { journal, emit in
+            Hardware(journal, selected: [], allowed: { true }, openMic: { _, _, _, _ in
+                opening.get?.wait()
+                let t = journal.tracks[.me]!; t.writer.sync { t.append([Float](repeating: 0.1, count: 1600), rate: 16000, at: captureTime()) }
+                return Line(mics)
+            }, openTap: { _, _, _, _ in
+                let t = journal.tracks[.others]!; t.writer.sync { t.append([Float](repeating: 0.1, count: 1600), rate: 16000, at: captureTime()) }
+                return Line(taps)
+            }, emit: emit)
+        }
+    }.value
+    let began = real.journal.tracks[.me]!.origin
+    try await Task.sleep(nanoseconds: 2_700_000_000)
+    let stoodAt = captureTime(), half = try await real.pause(), frames = real.journal.tracks.values.map { $0.state.count }
+    try require(mics.get == 0 && taps.get == 0 && frames == [frames[0], frames[0]] && abs(half.duration - (stoodAt - began)) < 0.1, "Pause with real device code: \(mics.get) and \(taps.get) open, \(half.duration) s")
+    for name in [NSWorkspace.willSleepNotification, NSWorkspace.didWakeNotification] { NSWorkspace.shared.notificationCenter.post(name: name, object: nil) }
+    try await Task.sleep(nanoseconds: 1_600_000_000)
+    try require(mics.get == 0 && taps.get == 0 && real.journal.tracks.values.allSatisfy { $0.state.count == frames[0] }, "Sleep, waking or a timer opened a device or added silence in a pause")
+    let late = DispatchSemaphore(value: 0)
+    opening.update { $0 = late }
+    do { try await real.resume(); throw Failure("Resumed with a microphone that hangs while it opens") } catch CoreError.engine {}
+    try require(taps.get == 0 && devices.leftOpen.get == [.me], "After a resume that hung: \(taps.get) taps, reported \(devices.leftOpen.get)")
+    late.signal(); opening.update { $0 = nil }
+    try await until({ mics.get == 0 && taps.get == 0 }, "A microphone that opened late stayed on in a pause")
+    try require(real.journal.tracks.values.allSatisfy { $0.state.count == frames[0] }, "A resume that hung changed the length")
+    let wentOn = captureTime()
+    try await real.resume()
+    try require(mics.get == 1 && taps.get == 1, "Resume opened \(mics.get) microphones and \(taps.get) taps")
+    try await Task.sleep(nanoseconds: 1_200_000_000)
+    let ended = captureTime(), all = try await real.stop()
+    try require(mics.get == 0 && taps.get == 0 && abs(all.duration - half.duration - (ended - wentOn)) < 0.3, "Recorded \(all.duration) s for \(half.duration) s before the pauses and \(ended - wentOn) s after")
+    try require(devices.leftOpen.get == [.me], "Reported as left open: \(devices.leftOpen.get)")
+    try fm.removeItem(at: all.me.deletingLastPathComponent())
+
+    // Killed outright in a pause: everything up to the pause is found, whole on both sides.
+    let mark = core.store.root.appendingPathComponent("paused"), p = try child(["crash", core.store.root.path, mark.path, "paused"])
+    for _ in 0..<1500 where !fm.fileExists(atPath: mark.path) && p.isRunning { try await Task.sleep(nanoseconds: 20_000_000) }
+    let dir = try String(contentsOf: mark, encoding: .utf8)
+    kill(p.processIdentifier, SIGKILL); p.waitUntilExit()
+    guard let left = await core.unfinished().first(where: { $0.me.path.contains(dir) }), let others = left.others else { throw Failure("The recording killed in a pause was not found") }
+    try require(left.duration == seconds && Track.length(left.me) == n && Track.length(others) == n, "Killed in a pause: \(left.duration) s of \(seconds)")
+    let again = Log()
+    _ = try await core.transcribe(others, lang: "en") { again.emit($0) }
+    try require(again.text(.me).lowercased().contains("today") && (try AVAudioPlayer(contentsOf: left.me).duration) > 5, "Killed in a pause, it reads: " + again.text(.me))
+    print(String(format: "PASS pause: three stretches and two pauses make one file of %.2f s with every word once and on time; failed resumes, a refused microphone, devices that hang, 24 orders of pause, resume and stop, sleep, and a kill in a pause", Double(end) / 16000))
 }
 
 func boundedStop(_ core: LiveCore) async throws {
@@ -1138,7 +1487,8 @@ func benchmark(_ core: LiveCore) async throws {
                     }
                     try await group.waitForAll()
                 }
-            case "crash": try await crashing(root, URL(fileURLWithPath: args[3]))
+            case "crash": try await crashing(root, URL(fileURLWithPath: args[3]), paused: args.count > 4)
+            case "paused": try await paused(core)
             case "bench": try await benchmark(core)
             case "memory":  // by hand: 40 minutes of speech on both sides, as fast as it goes
                 let x = try pcm(english)

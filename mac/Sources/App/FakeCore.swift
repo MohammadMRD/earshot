@@ -7,6 +7,8 @@ final class FakeCore: SpeechCore, @unchecked Sendable {
   let options: Options, root: URL
   nonisolated(unsafe) static var plan = [(wait: Double, fail: CoreError?)](), missing: Double?, flood = 0, readFails: CoreError?, readSlowly = false, mute = false, lag = false, running = 0  // for the checks: never send .started; recordings not yet stopped
   nonisolated(unsafe) static var hang = false, late: CoreError?, closing = 0.5  // `closing`: seconds stop() takes; record() does not answer while this is on, then fails with `late`
+  nonisolated(unsafe) static var leftover: RecordingFiles?  // what a crash left behind, for the checks
+  nonisolated(unsafe) static var resumeFails: CoreError?, pausing = 0.08, opening = 0.0  // `pausing`: seconds until the last words before a pause are written; `opening`: until the devices are open again
   private let lock = NSLock()
   private(set) weak var latest: Fake?
   private var have: Set<String>
@@ -48,12 +50,12 @@ final class FakeCore: SpeechCore, @unchecked Sendable {
     return out
   }
   /// Two files the player can open: a quiet tone per speaker, on time with the words.
-  func files(_ dir: URL, _ lines: [(Speaker, [Word])], call: Bool) -> RecordingFiles {
+  func files(_ dir: URL, _ lines: [(Speaker, [Word])], call: Bool, length: Double? = nil) -> RecordingFiles {
     try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-    let end = (lines.last?.1.last?.end ?? 1) + 0.5
+    let end = length ?? (lines.last?.1.last?.end ?? 1) + 0.5
     func wav(_ s: Speaker) -> URL {
       var pcm = [Int16](repeating: 0, count: Int(end * 16000))
-      for (who, words) in lines where who == s || !call { for w in words { for i in Int(w.start * 16000)..<Int(w.end * 16000) { pcm[i] = Int16(300 * sin(Double(i) * (s == .me ? 0.05 : 0.08))) } } }
+      for (who, words) in lines where who == s || !call { for w in words { for i in Int(w.start * 16000)..<min(pcm.count, Int(w.end * 16000)) { pcm[i] = Int16(300 * sin(Double(i) * (s == .me ? 0.05 : 0.08))) } } }
       var d = Data("RIFF".utf8)
       func u32(_ v: Int) { withUnsafeBytes(of: UInt32(v).littleEndian) { d.append(contentsOf: $0) } }
       func u16(_ v: Int) { withUnsafeBytes(of: UInt16(v).littleEndian) { d.append(contentsOf: $0) } }
@@ -68,9 +70,32 @@ final class FakeCore: SpeechCore, @unchecked Sendable {
     let id = UUID(); var task: Task<Void, Never>?, end: () -> RecordingFiles = { fatalError() }
     private let lock = NSLock()
     private var changes = [(Double, Bool)]()
-    var elapsed: () -> Double = { 0 }
+    private var before = 0.0, since: Date?, speed = 1.0
+    /// Recorded time: it stands still in a pause.
+    var elapsed: Double { lock.withLock { before + (since.map { Date().timeIntervalSince($0) * speed } ?? 0) } }
+    private(set) var paused = false
+    func run(_ speed: Double) { lock.withLock { self.speed = speed; since = Date() } }
+    var snap: (() -> RecordingFiles)?
+    private var cuts = 0
+    var cut: Int { lock.withLock { cuts } }
+    @discardableResult func hold() -> Int { lock.withLock { cuts += 1; if let s = since { before += Date().timeIntervalSince(s) * speed; since = nil }; paused = true; return cuts } }
+    func pause() async throws -> RecordingFiles {
+      if over { throw CancellationError() }
+      hold()
+      try? await Task.sleep(for: .seconds(FakeCore.pausing))
+      if over { throw CancellationError() }
+      return (snap ?? end)()
+    }
+    func resume(_ seen: Int) async throws {
+      try? await Task.sleep(for: .seconds(FakeCore.opening))
+      if let e = FakeCore.resumeFails { throw e }
+      try lock.withLock {
+        guard cuts == seen, !over else { throw CancellationError() }
+        if paused { paused = false; since = Date() }
+      }
+    }
     var muted: Bool { lock.withLock { changes.last?.1 ?? false } }
-    func mute(_ on: Bool) { lock.withLock { changes.append((elapsed(), on)) } }
+    func mute(_ on: Bool) { let t = elapsed; lock.withLock { changes.append((t, on)) } }
     func heard(_ side: Speaker, _ words: [Word], until t: Double) -> [Word] {
       let history = lock.withLock { changes }
       return words.filter { w in w.start < t && (side == .others || history.last(where: { $0.0 <= w.start })?.1 != true) }
@@ -109,25 +134,27 @@ final class FakeCore: SpeechCore, @unchecked Sendable {
       return r
     }
     for s in call ? Speaker.allCases : [.me] { onEvent(.language(s, options.persian ? "fa" : "en", 0.95)) }
-    let from = Date(), speed = options.speed
-    let spoken = { Date().timeIntervalSince(from) * speed }
-    r.elapsed = spoken
+    r.run(options.speed)
+    let spoken = { r.elapsed }, folder = root.appending(path: "Recordings/\(r.id.uuidString)")
+    r.snap = { [self] in let t = spoken(); return files(folder, mine.map { ($0.0, r.heard($0.0, $0.1, until: t)) }.filter { !$0.1.isEmpty }, call: call, length: t) }
     r.end = { [self] in
       let t = spoken(), said = mine.map { ($0.0, r.heard($0.0, $0.1, until: t)) }.filter { !$0.1.isEmpty }
       if let m = Self.missing { onEvent(.behind(m)) }
       if Self.lag { onEvent(.behind(12)) }
       for s in Speaker.allCases where call || s == .me { onEvent(.replace(s, said.filter { $0.0 == s }.flatMap(\.1))) }
-      return files(root.appending(path: "Recordings/\(r.id.uuidString)"), said, call: call)
+      return files(folder, said, call: call)
     }
     r.task = Task.detached {
       var line = 0, sent = 0, beat = 0
       while !Task.isCancelled, line < mine.count {
         let t = spoken(), (who, words) = mine[line], heard = r.heard(who, words, until: t)
         for s in call ? Speaker.allCases : [.me] {
-          let on = s == who && (s == .others || !r.muted) && heard.last.map { $0.end > t } == true
+          let on = !r.paused && s == who && (s == .others || !r.muted) && heard.last.map { $0.end > t } == true
           onEvent(.level(s, on ? Float(0.03 + 0.10 * abs(sin(t * 9)) * abs(sin(t * 2.3))) : 0.0002))
         }
-        if beat % 6 == 0 {
+        if r.paused {  // what was said is written, and nothing more comes
+          if heard.count > sent { onEvent(.commit(who, Array(heard[sent...]))); sent = heard.count }
+        } else if beat % 6 == 0 {
           if let e = words.last?.end, t > e + 0.2 {
             if heard.count > sent { onEvent(.commit(who, Array(heard[sent...]))) }
             line += 1; sent = 0
@@ -157,5 +184,5 @@ final class FakeCore: SpeechCore, @unchecked Sendable {
     return code
   }
   func saved(_ files: RecordingFiles) { try? FileManager.default.removeItem(at: files.me.deletingLastPathComponent().appending(path: "open")) }
-  func unfinished() async -> [RecordingFiles] { options.left ? [files(root.appending(path: "Recordings/\(UUID().uuidString)"), lines(), call: true)] : [] }
+  func unfinished() async -> [RecordingFiles] { if let f = Self.leftover { return [f] }; return options.left ? [files(root.appending(path: "Recordings/\(UUID().uuidString)"), lines(), call: true)] : [] }
 }

@@ -4,18 +4,19 @@ import EarshotCore
 /// One clock for both surfaces. A silent microphone leaves a flat row of dots.
 @MainActor final class Bar: ObservableObject {
   enum Face: String, CaseIterable {
-    case idle = "Earshot", starting = "Earshot, starting", live = "Earshot, recording", stopping = "Earshot, finishing"
+    case idle = "Earshot", starting = "Earshot, starting", live = "Earshot, recording", paused = "Earshot, paused", stopping = "Earshot, finishing"
     case dictating = "Earshot, dictating", file = "Earshot, transcribing", attention = "Earshot needs attention"
   }
-  @Published private(set) var image: NSImage?
+  @Published private(set) var image = Bar.ear
   private(set) var face = Face.idle
   var muted = false { didSet { if muted != oldValue { update() } } }
+  var resuming = false { didSet { if resuming != oldValue { update() } } }  // the devices are opening again: not paused any more
   var dictating = false { didSet { if dictating != oldValue { mic = 0; update() } } }
   @Published var unread = false
   var alert = false { didSet { if alert != oldValue { pulse = alert && !still ? 12 : 0; update() } } }
   var still = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion { didSet { if still != oldValue { update() } } }
   var checkSilence: () -> Void = {}
-  private var timer: Timer?, from: Date?, mode = AppModel.Mode.idle, progress = 0, pulse = 0
+  private var timer: Timer?, mode = AppModel.Mode.idle, progress = 0, pulse = 0
   private var me: Float = 0, others: Float = 0
   var mic: Float = 0
   private let icon = RecordingIcon()
@@ -23,16 +24,16 @@ import EarshotCore
   var dockFace: Face { icon.face }
 
   func level(_ side: Speaker, _ value: Float) { if side == .me { me = value } else { others = value } }
-  func show(_ mode: AppModel.Mode, from: Date?, progress: Double) {
+  func show(_ mode: AppModel.Mode, progress: Double) {
     let percent = Int(progress * 100)
     guard mode != self.mode || mode == .file && self.progress != percent else { return }
-    self.mode = mode; self.from = from; self.progress = percent
+    self.mode = mode; self.progress = percent
     if mode != .live { me = 0; others = 0 }
     update()
   }
   private func update() {
     timer?.invalidate(); timer = nil
-    face = alert ? .attention : dictating && (mode == .idle || mode == .file) ? .dictating : recordingFace
+    face = alert ? .attention : dictating && (mode == .idle || mode == .file || mode == .paused) ? .dictating : recordingFace
     if still { pulse = 0 }
     tick()
     if mode == .live || dictating && !still || pulse > 0 {
@@ -53,19 +54,17 @@ import EarshotCore
     }
   }
   private var recordingFace: Face {
-    switch mode { case .idle: .idle; case .starting: .starting; case .live: .live; case .stopping: .stopping; case .file: .file }
+    switch mode { case .idle: .idle; case .starting: .starting; case .live: .live; case .paused: resuming ? .starting : .paused; case .stopping: .stopping; case .file: .file }
   }
-  private var last = "", bars = [Int](repeating: 0, count: 5)
+  private var last = ""
   private func tick() {
     let raw = mode == .live ? max(muted ? 0 : me, others) : dictating ? mic : 0
     let level = still ? 0 : Int(min(1, sqrt(max(0, raw - 0.001) * 9)) * 12)
-    if level == 0 { bars = [0,0,0,0,0] } else { bars.removeFirst(); bars.append(level) }
-    let time = from.map { clock(Date().timeIntervalSince($0)) }
-    let label = face == .file ? "\(progress)%" : time ?? ""
-    let key = "\(muted) \(face) \(label) \(pulse)" + (face == .live ? "\(bars)" : "")
+    // The picture changes with the voice only, never with the clock: the time is in the menu.
+    let key = "\(muted) \(face) \(pulse) \(still)" + (face == .live ? " \(level)" : "")
     if key != last {
       last = key
-      image = face == .idle ? nil : Self.draw(face, bars, pulse, muted: muted)
+      image = face == .idle ? Self.ear : Self.draw(face, still ? Self.calm : level, pulse, muted: muted)
     }
     let strength = face == .live || face == .dictating ? level : face == .file ? progress : 0
     if icon.face != face || icon.strength != strength {
@@ -77,13 +76,39 @@ import EarshotCore
     }
   }
 
-  static let red = RGB(0xc92d28).ns, amber = RGB(0xffb636).ns
+  static let red = RGB(0xc92d28).ns, amber = RGB(0xffb636).ns, grey = RGB(0x6c7573).ns
+  /// The level at which the key is as large as on the app icon. With Reduce Motion it stays so.
+  nonisolated static let calm = 10
+  /// The app's ear: the string in `box`, and inside it the key as large as the voice is loud, or two bars for a pause.
+  nonisolated private static func drawEar(in box: NSRect, _ ink: NSColor, level: Int?) {
+    guard let c = NSGraphicsContext.current?.cgContext else { return }
+    c.saveGState(); defer { c.restoreGState() }
+    let k = box.width / 24
+    c.translateBy(x: box.minX, y: box.maxY); c.scaleBy(x: k, y: -k)
+    c.setStrokeColor(ink.cgColor); c.setFillColor(ink.cgColor); c.setLineWidth(Mark.width); c.setLineCap(.round)
+    c.addPath(Mark.string.cgPath); c.strokePath()
+    if let level {
+      let r = 2.1 + 0.22 * CGFloat(level)
+      c.fillEllipse(in: CGRect(x: Mark.key.midX - r, y: Mark.key.midY - r, width: 2 * r, height: 2 * r))
+    } else {
+      for x in [9.6, 14.0] { c.addPath(CGPath(roundedRect: CGRect(x: x, y: 6.6, width: 2.7, height: 7.8), cornerWidth: 1, cornerHeight: 1, transform: nil)) }
+      c.fillPath()
+    }
+  }
+  /// When nothing happens: in the menu bar's own colour, like the icons around it.
+  static let ear: NSImage = {
+    let image = NSImage(size: NSSize(width: 18, height: 18), flipped: false) { _ in
+      drawEar(in: NSRect(x: 0.5, y: 0.5, width: 17, height: 17), .black, level: calm); return true
+    }
+    image.isTemplate = true
+    return image
+  }()
   /// As narrow as other icons: macOS hides a wide item when the menu bar is nearly full. The time is in the menu.
-  static func draw(_ state: Face, _ bars: [Int], _ pulse: Int = 0, muted: Bool = false) -> NSImage {
+  static func draw(_ state: Face, _ level: Int = calm, _ pulse: Int = 0, muted: Bool = false) -> NSImage {
     NSImage(size: NSSize(width: 26, height: 18), flipped: false) { rect in
       let urgent = state == .attention
       let color = urgent ? amber.blended(withFraction: (1 - cos(Double(pulse) * .pi / 3)) * 0.19, of: .white)! :
-        state == .file ? Theme.string.light.ns : red
+        state == .file ? Theme.string.light.ns : state == .paused ? grey : red
       color.setFill(); NSBezierPath(roundedRect: rect, xRadius: 9, yRadius: 9).fill()
       let ink: NSColor = urgent ? Theme.ink.light.ns : .white
       ink.setFill()
@@ -94,6 +119,7 @@ import EarshotCore
         let s = NSAttributedString(string: value, attributes: [.font: NSFont.systemFont(ofSize: 14, weight: .heavy), .foregroundColor: ink])
         s.draw(at: NSPoint(x: ((26 - s.size().width) / 2).rounded(), y: ((18 - s.size().height) / 2).rounded()))
       }
+      let box = NSRect(x: 6, y: 2, width: 14, height: 14)
       switch state {
       case .idle: break
       case .attention: write("!")
@@ -101,11 +127,13 @@ import EarshotCore
       case .stopping: write("▪")
       case .dictating: symbol("mic.fill", NSRect(x: 7, y: 2, width: 12, height: 14))
       case .file: symbol("doc.fill", NSRect(x: 7, y: 2, width: 12, height: 14))
+      case .paused: drawEar(in: box, ink, level: nil)
       case .live:
-        if muted { symbol("mic.slash.fill", NSRect(x: 3, y: 3, width: 12, height: 12)) }
-        for (i, v) in bars.suffix(muted ? 2 : 4).enumerated() {
-          let h = CGFloat(v + 2)
-          NSBezierPath(roundedRect: NSRect(x: (muted ? 16.5 : 5.75) + CGFloat(i) * 4, y: 9 - h / 2, width: 2.5, height: h), xRadius: 1.25, yRadius: 1.25).fill()
+        drawEar(in: box, ink, level: level)
+        if muted {  // a line through the ear, as through a microphone that is off
+          let line = NSBezierPath(); line.move(to: NSPoint(x: 6.5, y: 15.5)); line.line(to: NSPoint(x: 19.5, y: 2.5)); line.lineCapStyle = .round
+          color.setStroke(); line.lineWidth = 4; line.stroke()
+          ink.setStroke(); line.lineWidth = 1.75; line.stroke()
         }
       }
       return true
@@ -136,7 +164,11 @@ final class RecordingIcon: NSView {
     }
     let urgent = face == .attention, badge = NSBezierPath(ovalIn: NSRect(x: 94, y: 94, width: 28, height: 28))
     NSColor.white.setStroke(); badge.lineWidth = 5; badge.stroke()
-    (urgent ? Bar.amber : Bar.red).setFill(); badge.fill()
+    (urgent ? Bar.amber : face == .paused ? Bar.grey : Bar.red).setFill(); badge.fill()
+    if face == .paused {
+      NSColor.white.setFill()
+      for x in [102.5, 109.5] { NSBezierPath(roundedRect: NSRect(x: x, y: 101.5, width: 4, height: 13), xRadius: 1.5, yRadius: 1.5).fill() }
+    }
     if urgent || face == .starting || face == .stopping {
       let mark = urgent ? "!" : face == .starting ? "•••" : "▪"
       let s = NSAttributedString(string: mark, attributes: [.font: NSFont.systemFont(ofSize: face == .starting ? 14 : 22, weight: .heavy), .foregroundColor: urgent ? Theme.ink.light.ns : NSColor.white])

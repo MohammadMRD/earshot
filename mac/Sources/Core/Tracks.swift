@@ -58,7 +58,9 @@ final class Track: @unchecked Sendable {
         text("data"); be(UInt64.max); be(UInt32(0))
         return d
     }()
-    let url: URL, origin: Double, side: Speaker, writer: DispatchQueue
+    let url: URL, side: Speaker, writer: DispatchQueue
+    /// When frame 0 was. A pause moves it on, so that the time in the file is recorded time only.
+    var origin: Double { lock.withLock { began } }
     private let output: FileHandle, input: FileHandle
     private let lock = NSLock()
     private var published = 0, ended = false, fault: Error?, sound: Double, any = false
@@ -67,22 +69,43 @@ final class Track: @unchecked Sendable {
     private var sealed = false // writer queue only
     private var opened = -Double.infinity, cutoff = Double.infinity
     private var pauses = [Int](), lastFrame = Int.max
+    private var began: Double, held: (frame: Int, time: Double)?  // where a paused recording stands, and since when
+    private var still = false  // and its devices have delivered their last blocks: whatever comes now is not placed anywhere
     var muted: Bool { lock.withLock { cutoff.isFinite } }
     func silence(at time: Double) { lock.withLock { cutoff = min(cutoff, time) } }
     func stop(at time: Double) {
         lock.withLock {
             cutoff = min(cutoff, time)
-            lastFrame = Int(((time - origin) * 16000).rounded())
+            lastFrame = held?.frame ?? Int(((time - began) * 16000).rounded())
         }
     }
     func resume(at time: Double) { lock.withLock { opened = time; cutoff = .infinity } }
+    /// The recording is paused: nothing later is kept, and no silence is added, until `proceed`. Muting is apart from
+    /// this, so that the devices can be opened again before anything they hear counts.
+    func hold(at time: Double) {
+        lock.withLock { if held == nil { held = (Int(((time - began) * 16000).rounded()), time) } }
+    }
+    /// The recording goes on at the frame where it stood, with what is heard from now.
+    func proceed(at time: Double) {
+        lock.withLock {
+            guard let frame = held?.frame else { return }
+            began = time - Double(frame) / 16000; held = nil; still = false
+            opened = max(opened, time)
+            sound = max(sound, time)  // the quiet of a pause is not a silent device
+        }
+    }
     /// Called after the device has stopped and delivered its last queued blocks.
     func drained(at time: Double) {
         writer.sync {
             guard !sealed else { return }
             resampler = nil; energy = 0; metered = 0
-            lock.withLock { if cursor > 0, pauses.last != cursor { pauses.append(cursor) } }
-            pad(to: Int((time - origin) * 16000))
+            let (start, stay) = lock.withLock {
+                if cursor > 0, pauses.last != cursor { pauses.append(cursor) }
+                still = held != nil
+                return (began, held?.frame)
+            }
+            pad(to: stay ?? Int((time - start) * 16000))
+            if stay != nil { try? output.synchronize() }  // a pause may last, and what was said before it must survive anything
             onLevel?(side, 0)
         }
     }
@@ -94,7 +117,7 @@ final class Track: @unchecked Sendable {
     var lastSound: Double { lock.withLock { sound } }
     var everSound: Bool { lock.withLock { any } }
     init(dir: URL, side: Speaker, origin: Double) throws {
-        self.side = side; self.origin = origin; sound = origin
+        self.side = side; began = origin; sound = origin
         url = dir.appendingPathComponent(side.rawValue + ".caf")
         writer = DispatchQueue(label: "Earshot.writer." + side.rawValue, qos: .userInitiated)
         try Self.header.write(to: url)
@@ -116,8 +139,8 @@ final class Track: @unchecked Sendable {
     /// common one are spread over the following sound; larger ones are a gap or a repeat.
     func append(_ x: [Float], rate: Double, at time: Double) {
         guard !sealed, !x.isEmpty, rate.isFinite, rate > 0, time.isFinite else { return }
-        let (from, until) = lock.withLock { (opened, cutoff) }
-        guard time < until, time + Double(x.count) / rate > from else { return }
+        let (from, until, origin, over) = lock.withLock { (opened, min(cutoff, held?.time ?? .infinity), began, still) }
+        guard !over, time < until, time + Double(x.count) / rate > from else { return }
         let first = Int(min(Double(x.count), max(0, ((from - time) * rate).rounded(.up))))
         let end = Int(min(Double(x.count), (until - time) * rate))
         guard first < end else { return }
@@ -147,7 +170,7 @@ final class Track: @unchecked Sendable {
     /// Silence up to `count`. The file system fills it with zeros.
     func pad(to count: Int) {
         // A device timer may keep ticking while another device is stuck closing.
-        extend(to: min(count, lock.withLock { lastFrame }))
+        extend(to: min(count, lock.withLock { min(lastFrame, held?.frame ?? .max) }))
     }
     private func extend(to count: Int) {
         guard !sealed, count > cursor else { return }

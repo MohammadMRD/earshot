@@ -6,7 +6,7 @@ extension Director {
     func wait(_ s: Double = 0.06) async { try? await Task.sleep(for: .seconds(s)) }
     let bar = app.bar, core = app.core as! FakeCore
     func state(_ face: Bar.Face, ticking: Bool) {
-      expect(bar.face == face && bar.dockFace == face && bar.ticking == ticking && (bar.image == nil) == (face == .idle), face.rawValue + " in menu and Dock, clock " + (ticking ? "on" : "off"))
+      expect(bar.face == face && bar.dockFace == face && bar.ticking == ticking && bar.image.isTemplate == (face == .idle), face.rawValue + " in menu and Dock, clock " + (ticking ? "on" : "off"))
     }
     let noon = Calendar.current.date(bySettingHour: 12, minute: 0, second: 0, of: Date())!
     let groups = HistoryList.days([0, 0, 1, 3, 400].map { Session(at: noon - $0 * 86400, kind: .call) }, now: noon)
@@ -33,7 +33,7 @@ extension Director {
     let opening = Task { await app.record() }
     await wait()
     expect(app.canMute && app.muted && app.panel == nil, "muted start skips the microphone primer")
-    expect((bar.image?.size.width ?? 99) <= 26, "no wider than a normal icon, or macOS hides it beside the notch")
+    expect(bar.image.size.width <= 26, "no wider than a normal icon, or macOS hides it beside the notch")
     app.toggleMic(); await opening.value
     expect(core.latest?.muted == false && app.startMuted && !bar.muted, "unmute during start reaches the recording only")
     await app.stop()
@@ -479,8 +479,8 @@ extension Director {
         draw("bar-\(theme)", 240, (Bar.Face.allCases.count + 1) * 60) {
           (dark ? NSColor.darkGray : .lightGray).setFill(); NSRect(x: 0, y: 0, width: 240, height: 480).fill()
           for (i, face) in (Bar.Face.allCases + [.live]).enumerated() {
-            let image = face == .idle ? NSImage(systemSymbolName: "waveform", accessibilityDescription: nil)!.withSymbolConfiguration(.init(paletteColors: [dark ? .white : .black]))! : Bar.draw(face, [2,8,12,4,7], muted: i == Bar.Face.allCases.count)
-            image.draw(in: NSRect(x: 94, y: i*60+12, width: 52, height: 36))
+            let image = face == .idle ? Bar.ear : Bar.draw(face, 7, muted: i == Bar.Face.allCases.count)
+            image.draw(in: NSRect(x: 94, y: i*60+12, width: face == .idle ? 36 : 52, height: 36))
           }
         }
         @MainActor func shot(_ v: NSView, _ name: String) {

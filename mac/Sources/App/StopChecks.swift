@@ -48,7 +48,7 @@ extension Director {
     FakeCore.mute = false; app.press(); await until(1) { app.mode == .live }; let second = core.latest!, secondID = app.page.session!.id
     first.send(.commit(.others, [word])); first.send(.warning("Microphone access denied.", urgent: true)); second.send(.commit(.others, [word])); await wait(0.05)
     app.toggleMic(); expect(app.mode == .live && second !== first && second.muted && !first.muted && app.notice == nil, "words, warnings and Mute stay with their own recording")
-    app.press(); await until(1) { app.mode == .stopping }
+    app.press(); await until(1) { app.mode == .stopping && FakeCore.running == 0 }  // "Finishing" shows a moment before the recording is told
     expect(app.mode == .stopping && FakeCore.running == 0, "Stop reaches the second recording while the first is still closing")
     await app.wrapUp()
     expect(app.mode == .idle && !files.fileExists(atPath: folder(first).path) && Store.read(app.root).contains { $0.id == secondID && $0.files != nil }, "the first leaves nothing, the second is saved")

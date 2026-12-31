@@ -247,9 +247,23 @@ private final class Newest: NSButton {
 private final class MarkLayout: NSLayoutManager {
   struct Mark { var range: NSRange, tone: Tone, alpha: Double }
   var marks = [Mark]()
+  /// Where the recording was paused: an empty line each, and what is drawn on it. Not text, so that nobody copies or finds it.
+  var pauses = [(range: NSRange, text: String)]()
   override func drawBackground(forGlyphRange glyphs: NSRange, at origin: NSPoint) {
     super.drawBackground(forGlyphRange: glyphs, at: origin)
     guard let box = textContainers.first, let length = textStorage?.length else { return }
+    for p in pauses where NSMaxRange(p.range) <= length {
+      let g = glyphRange(forCharacterRange: p.range, actualCharacterRange: nil)
+      guard NSIntersectionRange(g, glyphs).length > 0 else { continue }
+      let line = lineFragmentRect(forGlyphAt: g.location, effectiveRange: nil).offsetBy(dx: origin.x, dy: origin.y)
+      let words = NSAttributedString(string: p.text, attributes: [.font: Fonts.ns(13, 400, tabular: true), .foregroundColor: Theme.muted.ns])
+      let size = words.size(), x = (line.midX - size.width / 2).rounded(), y = (line.midY - size.height / 2).rounded()
+      words.draw(at: NSPoint(x: x, y: y))
+      Theme.muted.ns.withAlphaComponent(0.3).setFill()
+      let rule = (line.midY + 1).rounded()
+      NSRect(x: line.minX, y: rule, width: max(0, x - 12 - line.minX), height: 1).fill()
+      NSRect(x: x + size.width + 12, y: rule, width: max(0, line.maxX - x - size.width - 12), height: 1).fill()
+    }
     for m in marks where NSMaxRange(m.range) <= length {
       let g = glyphRange(forCharacterRange: m.range, actualCharacterRange: nil)
       guard NSIntersectionRange(g, glyphs).length > 0 else { continue }
@@ -265,7 +279,7 @@ private final class MarkLayout: NSLayoutManager {
 }
 
 final class WordView: NSTextView {
-  private enum Token: Equatable { case label(Speaker, Double, Bool), word(Speaker, Word, String, Bool) }  // Bool: right to left
+  private enum Token: Equatable { case label(Speaker, Double, Bool), word(Speaker, Word, String, Bool), pause(Double) }  // Bool: right to left
   private struct Placed { var token: Token, range: NSRange }
 
   let player: Player
@@ -275,6 +289,7 @@ final class WordView: NSTextView {
   private var fromFile = false
   private var settling = [(range: NSRange, speaker: Speaker, from: Date)](), clockwork: Timer?
   private var lit: Int?, hover: Int?
+  var pauseLines: [String] { marks.pauses.map(\.text) }  // for the checks
   private let caret = NSView(frame: NSRect(x: 0, y: 0, width: 2, height: 24))
 
   init(player: Player) {
@@ -314,27 +329,35 @@ final class WordView: NSTextView {
     playable = !live && s?.files != nil
     var tokens = [Token](), before: Speaker?, prev: Word?
     let call = s?.kind == .call
-    for turn in s?.turns ?? [] {
-      let rtl = isRTL(s!.lang(turn.speaker)) || (s!.lang(turn.speaker) == nil && hasArabic(turn.words.prefix(8).map(\.text).joined()))
-      if call { tokens.append(.label(turn.speaker, turn.words[0].start, rtl)) }
-      prev = nil
-      for w in turn.words { tokens.append(.word(turn.speaker, w, gap(prev, w), rtl)); prev = w }
-      before = turn.speaker
+    for part in s?.parts ?? [] {
+      // a pause that nothing follows is only shown while the recording can go on
+      if let at = part.pause, live || !part.turns.isEmpty { tokens.append(.pause(at)); before = nil }
+      for turn in part.turns {
+        let rtl = isRTL(s!.lang(turn.speaker)) || (s!.lang(turn.speaker) == nil && hasArabic(turn.words.prefix(8).map(\.text).joined()))
+        if call { tokens.append(.label(turn.speaker, turn.words[0].start, rtl)) }
+        prev = nil
+        for w in turn.words { tokens.append(.word(turn.speaker, w, gap(prev, w), rtl)); prev = w }
+        before = turn.speaker
+      }
     }
     var same = 0
     while same < min(tokens.count, placed.count), tokens[same] == placed[same].token { same += 1 }
     let cut = same == 0 ? 0 : NSMaxRange(placed[same - 1].range)
     let add = NSMutableAttributedString()
     placed.removeSubrange(same...)
+    /// Nothing, or a pause with its own line, is before what comes next.
+    var top: Bool { if case .pause = placed.last?.token { true } else { placed.isEmpty } }
     for t in tokens[same...] {
-      let piece = attributed(t, first: placed.isEmpty)
+      let piece = attributed(t, first: top)
       placed.append(Placed(token: t, range: NSRange(location: cut + add.length, length: piece.length)))
       add.append(piece)
     }
-    let done = cut + add.length
+    marks.pauses = placed.compactMap { p in if case .pause(let at) = p.token { (NSRange(location: NSMaxRange(p.range) - 2, length: 1), "Paused at \(clock(at))") } else { nil } }
+    if top { prev = nil }
+    let done = cut + add.length, paused = top && !placed.isEmpty
     // the guess so far: grey, its loose end underlined
     let order: [Speaker] = before == .others ? [.others, .me] : [.me, .others]
-    var tail = placed.isEmpty
+    var tail = top
     for sp in order {
       guard live, let p = partial[sp], !(p.open.isEmpty && p.tail.isEmpty) else { continue }
       let rtl = isRTL(s?.lang(sp)) || hasArabic((p.open + p.tail).prefix(8).map(\.text).joined())
@@ -359,7 +382,7 @@ final class WordView: NSTextView {
       beat()
     }
     settling.removeAll { NSMaxRange($0.range) > done }
-    caret.isHidden = !live
+    caret.isHidden = !live || paused && cut + add.length == done  // after a pause the caret waits for the first word
     if live { placeCaret() }
     return fresh
   }
@@ -370,7 +393,7 @@ final class WordView: NSTextView {
     let index: Int, side: Speaker, time: Double, dy: CGFloat
   }
   private func stamp(_ i: Int) -> (Speaker, Double) {
-    switch placed[i].token { case .word(let sp, let w, _, _): (sp, w.start); case .label(let sp, let t, _): (sp, t) }
+    switch placed[i].token { case .word(let sp, let w, _, _): (sp, w.start); case .label(let sp, let t, _): (sp, t); case .pause(let t): (.me, t) }
   }
   private func line(_ i: Int) -> CGFloat {
     let glyph = marks.glyphIndexForCharacter(at: max(0, NSMaxRange(placed[i].range) - 1))
@@ -399,6 +422,10 @@ final class WordView: NSTextView {
   private func attributed(_ t: Token, first: Bool) -> NSAttributedString {
     let size: CGFloat = wide ? 22 : 19
     switch t {
+    case .pause:
+      let p = NSMutableParagraphStyle()
+      p.minimumLineHeight = 26; p.maximumLineHeight = 26; p.paragraphSpacingBefore = 16; p.paragraphSpacing = 4
+      return NSAttributedString(string: (first ? "" : "\n") + " \n", attributes: [.font: Fonts.ns(13, 400), .paragraphStyle: p])
     case .label(let s, let at, let rtl):
       let out = NSMutableAttributedString(string: (first ? "" : "\n") + s.label, attributes: [.font: Fonts.ns(14, 650), .foregroundColor: Theme.voice(s).ns])
       out.append(NSAttributedString(string: "  \(clock(at))\n", attributes: [.font: Fonts.ns(13, 400, tabular: true), .foregroundColor: Theme.muted.ns]))

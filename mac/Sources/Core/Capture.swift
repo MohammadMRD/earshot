@@ -6,6 +6,7 @@ import CTinyASR
 struct ProcessList {
     struct Entry { let id: AudioObjectID, owner: String?, playing: Bool }
     let apps: [AudioApp], entries: [Entry]
+    init(apps: [AudioApp], entries: [Entry]) { self.apps = apps; self.entries = entries }
     /// macOS's "responsible" process comes last: for an app started from a terminal it is the terminal. Safari's helpers,
     /// started by the system from its own folder, are found only that way.
     static func owner(_ pid: pid_t, _ apps: [pid_t: String], parent: (pid_t) -> pid_t, responsible: (pid_t) -> pid_t, named: () -> String?) -> String? {
@@ -49,8 +50,16 @@ protocol SoundSource: AnyObject, Sendable {
     @discardableResult func mute(_ on: Bool) -> Bool
     /// Closes the device of one side for good, also while start() still runs. Waits for this device only. False: it was not closed.
     @discardableResult func stop(_ side: Speaker) -> Bool
+    /// A pause: closes every device and opens none until `proceed`. Returns the sides that are not closed by then.
+    func rest(by limit: DispatchTime) -> [Speaker]
+    /// Opens the devices again after `rest`. Throws if nothing could be recorded.
+    func proceed() throws
 }
-extension SoundSource { var asking: Bool { false } }
+extension SoundSource {
+    var asking: Bool { false }
+    func rest(by limit: DispatchTime) -> [Speaker] { [] }
+    func proceed() throws {}
+}
 
 protocol Device: AnyObject {
     var heard: Double { get }
@@ -70,21 +79,21 @@ final class Hardware: SoundSource, @unchecked Sendable {
     private var mic: (any Device)?, input: AudioObjectID = 0, inputRate = 0.0, micSince = 0.0, micTimer: DispatchSourceTimer?, micWatch: Watch?
     // On `taps`.
     private var tap: (any Device)?, output: AudioObjectID = 0, outputRate = 0.0, tapTimer: DispatchSourceTimer?, tapWatches = [Watch]()
-    private var tapped = [AudioObjectID](), playing = false, present = [String: String]()
+    private var tapped = [AudioObjectID](), playing = false, present = [String: String](), names = [String: String]()
     // Under `lock`.
     private let lock = NSLock()
-    private var tokens = [NSObjectProtocol](), asleep = false, stopped = false, waiting = false, warned = Set<String>()
-    private var resting: Bool { lock.withLock { asleep || stopped } }
+    private var tokens = [NSObjectProtocol](), asleep = false, stopped = false, paused = false, waiting = false, warned = Set<String>()
+    private var resting: Bool { lock.withLock { asleep || stopped || paused } }
     /// The answer ends this, not the return of the call that made macOS ask: the device may hang after it.
     var asking: Bool { lock.withLock { waiting } && allowed() == nil }
     typealias OpenMic = (AudioObjectID, Double, DispatchQueue, @escaping Receive) throws -> any Device
     typealias OpenTap = ([AudioObjectID], Bool, DispatchQueue, @escaping Receive) throws -> any Device
-    private let allowed: () -> Bool?, openMic: OpenMic, openTap: OpenTap
-    init(_ journal: Journal, selected: [String], allowed: @escaping () -> Bool? = systemAudioAllowed,
+    private let allowed: () -> Bool?, openMic: OpenMic, openTap: OpenTap, running: () -> ProcessList
+    init(_ journal: Journal, selected: [String], allowed: @escaping () -> Bool? = systemAudioAllowed, running: @escaping () -> ProcessList = { ProcessList() },
          openMic: @escaping OpenMic = { try Reader($0, rate: $1, queue: $2, $3) }, openTap: @escaping OpenTap = { try Tap(ids: $0, global: $1, queue: $2, $3) },
          emit: @escaping Emit) {
         me = journal.tracks[.me]!; others = journal.tracks[.others]
-        self.selected = selected; self.allowed = allowed; self.openMic = openMic; self.openTap = openTap; self.emit = emit
+        self.selected = selected; self.allowed = allowed; self.running = running; self.openMic = openMic; self.openTap = openTap; self.emit = emit
     }
     /// Says a problem once, until it is over.
     private func problem(_ key: String, _ text: String?) {
@@ -112,7 +121,8 @@ final class Hardware: SoundSource, @unchecked Sendable {
         try mics.sync {
             if lock.withLock({ stopped }) { throw CancellationError() }
             // A call goes on without a microphone; dictation cannot.
-            do { try refreshMic() } catch { if others == nil { throw error }; problemMic(error) }
+            // Paused already: sound came, and the user did not wait for this.
+            do { if !lock.withLock({ paused }) { try refreshMic() } } catch { if others == nil { throw error }; problemMic(error) }
             micWatch = Watch(kAudioHardwarePropertyDefaultInputDevice, on: mics) { [weak self] in self?.tickMic() }
             micTimer = every(mics) { [weak self] in self?.tickMic() }
         }
@@ -197,11 +207,11 @@ final class Hardware: SoundSource, @unchecked Sendable {
     }
     private func refreshTap() throws {
         guard let others else { return }
-        let list = ProcessList(), global = selected.isEmpty
+        let list = running(), global = selected.isEmpty
         let ids = (global ? [audioObject(pid: getpid())].filter { $0 != 0 } : list.entries.filter { $0.owner.map(selected.contains) ?? false }.map(\.id)).sorted()
         let visible = Dictionary(uniqueKeysWithValues: list.apps.filter { selected.contains($0.bundleID) }.map { ($0.bundleID, $0.name) })
         for (id, name) in present where visible[id] == nil { emit(.warning("\(name) quit. Recording goes on.", urgent: true)) }
-        present = visible
+        present = visible; names.merge(visible) { $1 }
         playing = list.entries.contains { $0.playing && ids.contains($0.id) != global }
         let device = property(systemObject, kAudioHardwarePropertyDefaultOutputDevice, AudioObjectID(0))
         let rate = property(device, kAudioDevicePropertyNominalSampleRate, 0.0)
@@ -213,6 +223,38 @@ final class Hardware: SoundSource, @unchecked Sendable {
         releaseTap()
         tap = try openTap(ids, global, others.writer) { others.append($0, rate: $1, at: $2) }
         output = device; outputRate = rate; tapped = ids
+    }
+    func rest(by limit: DispatchTime) -> [Speaker] {
+        lock.withLock { paused = true }
+        let all = DispatchGroup()
+        nonisolated(unsafe) var left: [Speaker] = others == nil ? [.me] : [.me, .others]
+        mics.async(group: all) { [self] in
+            input = 0
+            problem("mic", nil); problem("mute", nil)
+            if closeMic() { lock.withLock { left.removeAll { $0 == .me } } }
+        }
+        if others != nil { taps.async(group: all) { [self] in if closeTap() { lock.withLock { left.removeAll { $0 == .others } } } } }
+        _ = all.wait(timeout: limit)
+        return lock.withLock { left }
+    }
+    func proceed() throws {
+        lock.withLock { paused = false }
+        if others != nil { try taps.sync {
+            if lock.withLock({ stopped }) { throw CancellationError() }
+            if allowed() == false { throw CoreError.systemAudioDenied }
+            // Whenever it quit, before the pause or in it.
+            if !selected.isEmpty {
+                let open = Set(running().apps.map(\.bundleID))
+                if let gone = selected.first(where: { !open.contains($0) }) { throw CoreError.engine("\(names[gone] ?? "The app of the call") is closed. Open it, then resume.") }
+            }
+            try refreshTap()
+        } }
+        try mics.sync {
+            // paused again: an earlier device took too long, and nobody waits for this one
+            if lock.withLock({ stopped || paused }) { throw CancellationError() }
+            // Both sides were asked for: without the microphone nothing goes on. Muted, it is not opened at all.
+            try refreshMic()
+        }
     }
     func stop(_ side: Speaker) -> Bool {
         let old = lock.withLock { stopped = true; defer { tokens = [] }; return tokens }

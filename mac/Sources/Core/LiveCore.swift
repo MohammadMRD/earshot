@@ -4,6 +4,7 @@ import Foundation
 private final class Meters: @unchecked Sendable {
     private let lock = NSLock()
     private var ready = Set<Speaker>(), faulty = Set<Speaker>(), started = false, lag = [Speaker: Double](), lastLag = 0.0
+    private var unwritten = [Speaker: (seconds: Double, until: Int)]()  // sides that had not written everything up to the frame where a pause cut them
     private var needed: Set<Speaker>
     let emit: Emit
     init(_ sides: [Speaker], _ emit: @escaping Emit) { needed = Set(sides); self.emit = emit }
@@ -44,11 +45,16 @@ private final class Meters: @unchecked Sendable {
         guard let error else { return emit(.warning("Recording again.")) }
         emit(.warning(error as? CoreError == .diskFull ? "The disk is full. Nothing more is recorded until there is space." : "The recording cannot be saved. \(error)", urgent: true))
     }
-    func backlog(_ side: Speaker, _ seconds: Double) {
+    func backlog(_ side: Speaker, _ seconds: Double) { report { lag[side] = seconds } }
+    /// A pause found this side's text behind. It stays so until this side itself has caught up: the other one cannot say it.
+    func late(_ side: Speaker, _ seconds: Double, until frame: Int) { report { unwritten[side] = (seconds, frame) } }
+    func caughtUp(_ side: Speaker, at frame: Int) { report { if let mark = unwritten[side], frame >= mark.until { unwritten[side] = nil }; lag[side] = 0 } }
+    private func report(_ change: () -> Void) {
         let update: Double? = lock.withLock {
-            lag[side] = seconds
-            let maxLag = lag.values.max() ?? 0, value = maxLag > 1 ? maxLag : 0
-            guard abs(value - lastLag) >= 1 || (value == 0 && lastLag != 0) else { return nil }
+            change()
+            let maxLag = lag.values.max() ?? 0, missing = unwritten.values.map(\.seconds).max()
+            let value = missing.map { max($0, maxLag) } ?? (maxLag > 1 ? maxLag : 0)
+            guard abs(value - lastLag) >= 1 || (value == 0) != (lastLag == 0) else { return nil }
             lastLag = value
             return value
         }
@@ -72,22 +78,36 @@ private final class RecordingEvents: @unchecked Sendable {
 private final class Readers: @unchecked Sendable {
     let group = DispatchGroup()
     private let lock = NSLock()
-    private var reached = [Speaker: Int](), done = Set<Speaker>()
+    private var reached = [Speaker: Int](), done = Set<Speaker>(), idle = [Speaker: Int](), gone = Set<Speaker>()
     func update(_ side: Speaker, _ frame: Int) { lock.withLock { reached[side] = frame } }
     var minimum: Int { lock.withLock { reached.values.min() ?? 0 } }
+    func reached(_ side: Speaker) -> Int { lock.withLock { reached[side] ?? 0 } }
     /// Reading the last frame is not the end: the last words may still be missing.
     func finished(_ side: Speaker) { lock.withLock { _ = done.insert(side) } }
     func complete(_ sides: some Collection<Speaker>) -> Bool { lock.withLock { done.isSuperset(of: sides) } }
+    /// No side will write more up to its frame: each has done so, or its reader failed or has not begun.
+    func settled(_ counts: [Speaker: Int]) -> Bool {
+        lock.withLock { counts.allSatisfy { idle[$0.key, default: -1] >= $0.value || reached[$0.key] == nil || gone.contains($0.key) } }
+    }
+    /// This side has read up to `frame` and said every word it found; it waits for more sound.
+    func waiting(_ side: Speaker, at frame: Int) { lock.withLock { idle[side] = frame } }
+    func left(_ side: Speaker) { lock.withLock { _ = gone.insert(side) } }
+    /// Each side has written down everything up to its frame.
+    func caughtUp(_ counts: [Speaker: Int]) -> Bool { lock.withLock { counts.allSatisfy { idle[$0.key, default: -1] >= $0.value } } }
 }
 
 /// Capture writes to disk; recognition reads behind it at its own pace, and goes back in the file after an error.
 final class DiskRecording: Recording, @unchecked Sendable {
     var id: UUID { journal.id }
     let journal: Journal
-    private let origin: Double, clock: @Sendable () -> Double, lock = NSLock(), meters: Meters, patience: Double
+    private let origin: Double, clock: @Sendable () -> Double, lock = NSLock(), meters: Meters, patience: Double, startTime: Double
     private let events: RecordingEvents, progress = Readers(), drainTime: Double, begun = DispatchGroup()
     private let devices = DispatchQueue(label: "Earshot.microphone", qos: .userInitiated)
     private var muted: Bool, revision = 0
+    private var held: Double?  // paused since then
+    private var cuts = 0  // how often a pause was asked for: a resume that began before the last one gives way
+    /// Pause and resume, one after another. Not `devices`: a microphone that hangs in a mute must not hold them up.
+    private let turns = DispatchQueue(label: "Earshot.turns", qos: .userInitiated)
     typealias Permission = @Sendable (@escaping @Sendable (Bool) -> Void) -> Void
     private let permission: Permission
     private var requested = [Speaker: String]()
@@ -100,7 +120,7 @@ final class DiskRecording: Recording, @unchecked Sendable {
          end: @escaping @Sendable (LiveDecoder) throws -> Void = { try $0.finish() },
          clock: @escaping @Sendable () -> Double = { captureTime() }, emit: @escaping Emit, sound: ((Journal, @escaping Emit) -> any SoundSource)? = nil) throws {
         try LanguageChoice.check(pool.store, lang)
-        self.clock = clock; self.patience = patience; origin = clock()
+        self.clock = clock; self.patience = patience; self.startTime = startTime; origin = clock()
         self.drainTime = drainTime
         events = RecordingEvents(emit)
         let emit: Emit = { [events] in events.send($0) }
@@ -141,7 +161,7 @@ final class DiskRecording: Recording, @unchecked Sendable {
             progress.group.enter()
             let reader = Task.detached(priority: .userInitiated) { [weak self, track = journal.tracks[side]!, meters, progress] in
                 var decoder: LiveDecoder?, frame = 0, failedAt = -1, tries = 0, lastPause = 0
-                defer { progress.group.leave() }
+                defer { progress.left(side); progress.group.leave() }
                 while true {
                     let state = track.state
                     if Task.isCancelled { try? decoder?.close(); return }
@@ -165,6 +185,8 @@ final class DiskRecording: Recording, @unchecked Sendable {
                         } else if state.ended {
                             try end(decoder!); progress.finished(side); meters.backlog(side, 0); return
                         } else {
+                            progress.waiting(side, at: frame)
+                            meters.caughtUp(side, at: frame)
                             decoder!.report()
                             try? await Task.sleep(nanoseconds: 32_000_000)
                         }
@@ -234,7 +256,14 @@ final class DiskRecording: Recording, @unchecked Sendable {
         lock.withLock {
             guard stopping == nil, journal.tracks[.others] != nil, muted != on else { return }
             muted = on; revision += 1
-            let me = journal.tracks[.me]!, time = clock(), request = revision
+            if held != nil { return }  // nothing is open: resume() opens what is wanted then
+            change(on, at: clock())
+        }
+    }
+    /// With the lock held, and `muted` and `revision` already set.
+    private func change(_ on: Bool, at time: Double) {
+        do {
+            let me = journal.tracks[.me]!, request = revision
             if on {
                 me.silence(at: time)
                 meters.without(.me)
@@ -269,10 +298,97 @@ final class DiskRecording: Recording, @unchecked Sendable {
     func write(_ side: Speaker, in lang: String) {
         lock.withLock { if stopping == nil { requested[side] = lang } }
     }
+    var cut: Int { lock.withLock { cuts } }
+    @discardableResult func hold() -> Int {
+        lock.withLock {
+            guard stopping == nil else { return cuts }
+            cuts += 1
+            guard held == nil else { return cuts }
+            let time = clock()
+            held = time; revision += 1  // an unmute still on its way is asked again by resume()
+            for track in journal.tracks.values { track.hold(at: time) }
+            return cuts
+        }
+    }
+    func pause() async throws -> RecordingFiles {
+        hold()
+        guard let time = lock.withLock({ stopping == nil ? held : nil }) else { throw CancellationError() }
+        let tracks = journal.tracks
+        // After a resume that was on its way, never together with it. Each device closes on its own queue, within a limit:
+        // a microphone that hangs in a mute keeps neither the call's sound open nor this waiting. Nor does a disk that
+        // does not answer: the cut stands, and the text counts as incomplete.
+        let saved: Bool = await withCheckedContinuation { done in
+            turns.async { [self] in
+                guard lock.withLock({ stopping == nil && held == time }) else { return done.resume(returning: true) }
+                for side in source?.rest(by: .now() + drainTime * 4 / 5) ?? [] { events.send(.leftOpen(side)) }
+                let writing = DispatchGroup()
+                for track in tracks.values { DispatchQueue.global(qos: .userInitiated).async(group: writing) { track.drained(at: time) } }
+                done.resume(returning: writing.wait(timeout: .now() + drainTime) == .success)
+            }
+        }
+        if !saved { events.send(.warning("Saving the sound takes too long. The pause is kept, but the text before it may be incomplete.", urgent: true)) }
+        // The words said just before belong to this side of the pause. Only a side that has read up to the cut has
+        // written them all; one whose reading failed or has not begun never will in time, and then the text counts as incomplete.
+        let limit = Date(timeIntervalSinceNow: patience), end = Int(((time - tracks[.me]!.origin) * 16000).rounded())
+        func counts() -> [Speaker: Int] { tracks.mapValues { saved ? $0.state.count : max(end, $0.state.count) } }
+        while saved, !ended, !progress.settled(counts()), Date() < limit { try? await Task.sleep(nanoseconds: 10_000_000) }
+        if ended { throw CancellationError() }
+        let all = counts(), count = all.values.max() ?? 0
+        for (side, frames) in all where !progress.caughtUp([side: frames]) { meters.late(side, max(0.001, Double(frames - progress.reached(side)) / 16000), until: frames) }
+        return RecordingFiles(me: tracks[.me]!.url, others: tracks[.others]?.url, duration: Double(count) / 16000)
+    }
+    func resume(_ cut: Int) async throws {
+        try await withCheckedThrowingContinuation { (done: CheckedContinuation<Void, Error>) in
+            turns.async { [self] in
+                // A muted call needs no microphone, and may never have asked for one.
+                guard lock.withLock({ stopping == nil && held != nil && !muted }) else { return done.resume(with: Result { try reopen(true, cut) }) }
+                permission { [self] allowed in turns.async { [self] in done.resume(with: Result { try reopen(allowed, cut) }) } }
+            }
+        }
+    }
+    /// On `turns`. Nothing counts until the devices are open: a resume that fails has recorded nothing, and the time
+    /// goes on from where it stood, whatever the pause took. `seen`: the pauses asked for when this resume was.
+    private func reopen(_ allowed: Bool, _ seen: Int) throws {
+        let call = journal.tracks[.others] != nil
+        let start: (time: Double, muted: Bool)? = try lock.withLock {
+            guard stopping == nil, cuts == seen else { throw CancellationError() }
+            guard let held else { return nil }
+            // As when a recording starts: without access to a microphone that is wanted, nothing begins.
+            if !allowed, !muted { throw CoreError.micDenied }
+            // mute and unmute in a pause only said what is wanted
+            if call { let me = journal.tracks[.me]!; if muted { me.silence(at: held) } else { me.resume(at: held) } }
+            return (held, muted)
+        }
+        guard let start else { return }
+        func close() { for side in source?.rest(by: .now() + drainTime * 4 / 5) ?? [] { events.send(.leftOpen(side)) } }
+        if let source {
+            let answer = DispatchSemaphore(value: 0), result = NSLock()
+            nonisolated(unsafe) var failure: Error?
+            DispatchQueue.global(qos: .userInitiated).async {
+                do { try source.proceed() } catch { result.withLock { failure = error } }
+                answer.signal()
+            }
+            if answer.wait(timeout: .now() + startTime) == .timedOut { result.withLock { failure = CoreError.engine("The sound devices do not answer.") } }
+            if let failure = result.withLock({ failure }) { close(); throw failure }
+        }
+        let went: Bool = try lock.withLock {
+            guard stopping == nil else { throw CancellationError() }
+            // paused again while the devices opened: that press is the later one
+            guard held == start.time, cuts == seen else { return false }
+            let now = clock()
+            // Muted or unmuted while the devices opened: they were opened for what was wanted before. First that, then
+            // the cut is lifted, here and nowhere else.
+            if call, muted != start.muted { revision += 1; change(muted, at: now) }
+            for track in journal.tracks.values { track.proceed(at: now) }
+            held = nil
+            return true
+        }
+        if !went { close(); throw CancellationError() }
+    }
     func stop() async throws -> RecordingFiles {
         try await lock.withLock {
             if let stopping { return stopping }
-            let time = clock(), deadline = DispatchTime.now() + drainTime
+            let time = held ?? clock(), deadline = DispatchTime.now() + drainTime
             for track in journal.tracks.values { track.stop(at: time) }
             let task = Task.detached(priority: .userInitiated) { [self] in
                 try await withCheckedThrowingContinuation { continuation in
@@ -296,7 +412,7 @@ final class DiskRecording: Recording, @unchecked Sendable {
         let writes = DispatchGroup()
         for track in tracks { track.writer.async(group: writes) {} }
         _ = writes.wait(timeout: drain)
-        let end = max(Int(((time - origin) * 16000).rounded()), tracks.map { $0.state.count }.max() ?? 0)
+        let end = max(Int(((time - journal.tracks[.me]!.origin) * 16000).rounded()), tracks.map { $0.state.count }.max() ?? 0)
         let saved = DispatchGroup()
         for track in tracks {
             DispatchQueue.global(qos: .userInitiated).async(group: saved) { track.close(at: end) }

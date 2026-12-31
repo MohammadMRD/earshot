@@ -74,6 +74,16 @@ public protocol Recording: Sendable {
   func write(_ side: Speaker, in lang: String)
   /// The microphone of a call is closed and its side stays silent until it is opened again. Nothing it hears is stored.
   func mute(_ on: Bool)
+  /// The cut of a pause or of the end, at once: nothing heard from this moment is kept. Returns the number of this cut.
+  @discardableResult func hold() -> Int
+  /// The number of the last cut.
+  var cut: Int { get }
+  /// Closes the microphone and the call's sound, and returns once what was said before the cut is written down; if it
+  /// could not all be written, `.behind` says so first. Until `resume` the time stands still. The files are whole up to here.
+  func pause() async throws -> RecordingFiles
+  /// Goes on in the same files, if `cut`, read when this was asked for, is still the last one: after a later cut it opens
+  /// nothing and throws CancellationError. If nothing can be opened it throws and the recording is paused as before.
+  func resume(_ cut: Int) async throws
 }
 
 /// `lang` is an exact language code from a pack, or "auto" to detect among installed packs.

@@ -47,12 +47,13 @@ final class Delegate: NSObject, NSApplicationDelegate {
   func application(_ a: NSApplication, open urls: [URL]) { if let u = urls.first { Self.model.transcribe(u) } }
   func applicationShouldTerminate(_ a: NSApplication) -> NSApplication.TerminateReply {
     let app = Self.model
-    if app.mode == .live || app.mode == .stopping {
-      let q = NSAlert()
+    app.askedToQuit()
+    if app.recorded || app.mode == .stopping {
+      let q = NSAlert(), paused = app.mode == .paused
       // while starting there is nothing to lose yet: quitting just cancels
-      q.messageText = "Earshot is recording"
-      q.informativeText = "Quitting stops the recording. What was said so far is saved."
-      q.addButton(withTitle: "Stop and Quit"); q.addButton(withTitle: "Keep Recording")
+      q.messageText = paused ? "A recording is paused" : "Earshot is recording"
+      q.informativeText = paused ? "Quitting finishes it. What was said so far is saved." : "Quitting stops the recording. What was said so far is saved."
+      q.addButton(withTitle: paused ? "Finish and Quit" : "Stop and Quit"); q.addButton(withTitle: paused ? "Stay Paused" : "Keep Recording")
       if q.runModal() != .alertFirstButtonReturn { return .terminateCancel }
     }
     Task {
@@ -97,8 +98,10 @@ struct Commands: SwiftUI.Commands {
     }
     CommandMenu("Recording") {
       if app.canMute { Button(app.micCommand) { app.toggleMic() }.keyboardShortcut("m", modifiers: [.command, .shift]) }
-      Button(app.mode == .live ? "Stop" : app.mode == .starting ? "Cancel" : app.mode == .file ? "Cancel Transcription" : "Record") { if NSApp.currentEvent?.type != .keyDown || NSApp.currentEvent?.isARepeat == false { app.press() } }
-        .keyboardShortcut("r").disabled(app.deleting != nil || !app.ready && app.mode == .idle || app.mode == .stopping)
+      Button(app.mode == .live ? "Stop" : app.pausing ? "Pausing" : app.mode == .paused ? "Resume" : app.mode == .starting ? "Cancel" : app.mode == .file ? "Cancel Transcription" : "Record") { if NSApp.currentEvent?.type != .keyDown || NSApp.currentEvent?.isARepeat == false { app.press() } }
+        .keyboardShortcut("r").disabled(app.deleting != nil || !app.ready && app.mode == .idle || app.mode == .stopping || app.pausing)
+      if app.mode == .live || app.resuming { Button("Pause") { if NSApp.currentEvent?.type != .keyDown || NSApp.currentEvent?.isARepeat == false { app.pause() } }.keyboardShortcut("p", modifiers: [.command, .shift]) }
+      if app.mode == .paused { Button("Finish") { app.stopPressed() } }
       Divider()
       Button("Play or Pause") { app.player.toggle() }.keyboardShortcut("p", modifiers: [.command, .option]).disabled(mine?.files == nil)
       Button("Play from Selection") { NSApp.keyWindow?.contentView?.words?.playSelection() }.keyboardShortcut(.return).disabled(mine?.files == nil)
@@ -127,9 +130,8 @@ extension NSView {
 struct BarLabel: View {
   @ObservedObject var bar: Bar  // not a TimelineView: in a status item that never stops laying itself out
   var body: some View {
-    if let image = bar.image { Image(nsImage: image).renderingMode(.original).accessibilityLabel(bar.face.rawValue + (bar.muted ? ", your microphone is off" : "")) }
-    else if bar.unread { Image(systemName: "exclamationmark.triangle.fill").accessibilityLabel("Earshot needs attention") }
-    else { Image(systemName: "waveform").accessibilityLabel("Earshot") }
+    if bar.image.isTemplate, bar.unread { Image(systemName: "exclamationmark.triangle.fill").accessibilityLabel("Earshot needs attention") }
+    else { Image(nsImage: bar.image).renderingMode(bar.image.isTemplate ? .template : .original).accessibilityLabel(bar.face.rawValue + (bar.muted ? ", your microphone is off" : "")) }
   }
 }
 struct BarMenu: View {
@@ -149,7 +151,8 @@ struct BarMenu: View {
       Button(app.micCommand) { app.toggleMic() }
     }
     switch app.mode {
-    case .live: Text((app.page.session?.kind == .call ? "Recording a call" : "Recording") + (app.startedAt.map { ", " + clock(Date().timeIntervalSince($0)) } ?? "")); Button("Stop") { app.press() }
+    case .live: Text((app.page.session?.kind == .call ? "Recording a call" : "Recording") + (app.startedAt.map { ", " + clock(Date().timeIntervalSince($0)) } ?? "")); Button("Pause") { app.pause() }; Button("Stop") { app.press() }
+    case .paused: Text((app.resuming ? "Resuming" : "Paused") + (app.pausedAt.map { ", " + clock($0) } ?? "")); if app.resuming { Button("Pause") { app.pause() } } else { Button(app.pausing ? "Pausing" : "Resume") { app.resume() }.disabled(app.pausing) }; Button("Finish") { app.stopPressed() }
     case .starting: Text("Starting"); Button("Cancel") { app.press() }
     case .stopping: Text("Finishing the text")
     case .file: Text("Transcribing a file, \(Int(app.progress * 100))%")
@@ -227,6 +230,7 @@ struct BarMenu: View {
     await checkUpdates(expect)
     await checkRecording(expect)
     await checkStops(expect)
+    await checkPause(expect)
     final class Field: Spot, @unchecked Sendable {
       private let lock = NSLock()
       private var contents: String, available = true
@@ -370,7 +374,7 @@ struct BarMenu: View {
 
     expect(Insertion.oneLine([Word(text: "One", start: 0, end: 1), Word(text: "\n\n", start: 1, end: 1, join: true), Word(text: "two\r\nthree\u{2028}four", start: 1, end: 2)]) == "One two three four ", "no line break survives")
     let v = Keyboard.commandV(down: true).flatMap { NSEvent(cgEvent: $0) }
-    expect(Keyboard.character(Keyboard.v) == "v" && v?.charactersIgnoringModifiers == "v" && v?.modifierFlags.intersection(.deviceIndependentFlagsMask) == .command, "Command-V is Command and v, nothing else")
+    expect(Keyboard.character(Keyboard.v) == "v" && v?.characters == "v" && v?.modifierFlags.intersection(.deviceIndependentFlagsMask) == .command, "Command-V is Command and v, nothing else, with a Persian layout too")
     expect(Shortcut.standard.label == "⌃⌥Space" && Shortcut(Shortcut.standard.stored) == .standard, "default shortcut")
     let keys = HotKeys(), rare = Shortcut(key: 105, mods: UInt32(6400)), other = HotKeys()  // Control-Option-F13
     expect(keys.register(rare, .hold), "a free shortcut registers"); expect(!other.register(rare, .free), "a taken one is reported"); keys.unregister()

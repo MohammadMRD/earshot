@@ -18,10 +18,27 @@ struct Session: Identifiable, Codable, Equatable {
   var recording: UUID? = nil
   /// Seconds of sound that got no text, because recognition had not caught up when the recording ended.
   var missing: Double? = nil
+  /// Recorded seconds at which the recording was paused. Not words: only the transcript on screen shows them.
+  var pauses: [Double]? = nil
 
   var isEmpty: Bool { me.isEmpty && others.isEmpty }
   var name: String { title ?? (kind == .call ? (app.flatMap { $0 == "all apps" ? nil : "Call in \($0)" } ?? "Call") : kind == .file ? "File" : "Dictation") }
   var turns: [Turn] { kind == .call ? EarshotCore.turns(me: me, others: others) : me.isEmpty ? [] : [Turn(speaker: .me, words: me)] }
+  /// The turns between two pauses. A pause is a break in time whoever speaks next, so no turn goes across it.
+  /// `pause`: the one before these turns.
+  var parts: [(pause: Double?, turns: [Turn])] {
+    var out = [(pause: Double?, turns: [Turn])](), me = me[...], others = others[...]
+    for cut in (pauses ?? []).map(Optional.some) + [nil] {
+      func before(_ words: inout ArraySlice<Word>) -> [Word] {
+        let n = cut.map { p in words.prefix { $0.start < p || $0.end <= p }.count } ?? words.count
+        defer { words = words.dropFirst(n) }
+        return Array(words.prefix(n))
+      }
+      let a = before(&me), b = before(&others)
+      out.append((out.isEmpty ? nil : pauses![out.count - 1], kind == .call ? EarshotCore.turns(me: a, others: b) : a.isEmpty ? [] : [Turn(speaker: .me, words: a)]))
+    }
+    return out
+  }
   func lang(_ s: Speaker) -> String? { s == .me ? lang : langOthers ?? lang }
   var duration: Double { files?.duration ?? max(me.last?.end ?? 0, others.last?.end ?? 0) }
 

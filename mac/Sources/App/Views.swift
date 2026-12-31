@@ -112,17 +112,22 @@ struct WindowWatch: NSViewRepresentable {
 
 /// The string curled into an ear around the key, as on the app icon.
 struct Mark: View {
+  /// In a square of 24, from the top: the string, how thick it is, and the key. The menu bar draws the same ear.
+  nonisolated static let string: Path = {
+    var p = Path()
+    p.move(to: CGPoint(x: 1.92, y: 11.34))
+    p.addCurve(to: CGPoint(x: 13.18, y: 1.71), control1: CGPoint(x: 6.66, y: 11.34), control2: CGPoint(x: 3.85, y: 1.71))
+    p.addCurve(to: CGPoint(x: 22.08, y: 10.28), control1: CGPoint(x: 18.47, y: 1.71), control2: CGPoint(x: 22.08, y: 5.43))
+    p.addCurve(to: CGPoint(x: 17.09, y: 19.28), control1: CGPoint(x: 22.08, y: 14.54), control2: CGPoint(x: 18.76, y: 15.42))
+    p.addCurve(to: CGPoint(x: 7.57, y: 18.12), control1: CGPoint(x: 15.04, y: 23.91), control2: CGPoint(x: 8.37, y: 22.93))
+    return p
+  }()
+  nonisolated static let width = 3.43, key = CGRect(x: 8.88, y: 6.20, width: 8.6, height: 8.6)
   var body: some View {
     Canvas { g, s in
-      let k = s.width / 24
-      var p = Path()
-      p.move(to: CGPoint(x: 1.92, y: 11.34))
-      p.addCurve(to: CGPoint(x: 13.18, y: 1.71), control1: CGPoint(x: 6.66, y: 11.34), control2: CGPoint(x: 3.85, y: 1.71))
-      p.addCurve(to: CGPoint(x: 22.08, y: 10.28), control1: CGPoint(x: 18.47, y: 1.71), control2: CGPoint(x: 22.08, y: 5.43))
-      p.addCurve(to: CGPoint(x: 17.09, y: 19.28), control1: CGPoint(x: 22.08, y: 14.54), control2: CGPoint(x: 18.76, y: 15.42))
-      p.addCurve(to: CGPoint(x: 7.57, y: 18.12), control1: CGPoint(x: 15.04, y: 23.91), control2: CGPoint(x: 8.37, y: 22.93))
-      g.stroke(p.applying(CGAffineTransform(scaleX: k, y: k)), with: .color(Theme.string.color), style: StrokeStyle(lineWidth: 3.43 * k, lineCap: .round))
-      g.fill(Path(ellipseIn: CGRect(x: 8.88 * k, y: 6.20 * k, width: 8.6 * k, height: 8.6 * k)), with: .color(Theme.primary.color))
+      let k = s.width / 24, scale = CGAffineTransform(scaleX: k, y: k)
+      g.stroke(Self.string.applying(scale), with: .color(Theme.string.color), style: StrokeStyle(lineWidth: Self.width * k, lineCap: .round))
+      g.fill(Path(ellipseIn: Self.key.applying(scale)), with: .color(Theme.primary.color))
     }
     .aspectRatio(1, contentMode: .fit).accessibilityHidden(true)
   }
@@ -132,11 +137,14 @@ struct Header: View {
   @EnvironmentObject var app: AppModel
   let wide: Bool
   private var status: String {
+    if app.resuming { return "Resuming" }
+    if app.mode == .paused { return "Paused" }
     if app.muted || app.mode == .idle && app.callApp != nil && app.startMuted { return "Your microphone is off" }
     if app.behind >= 5 { return "Writing \(clock(app.behind)) behind" }
     return switch app.mode {
     case .starting: "Starting"
     case .live: app.page.session?.kind == .call ? !wide ? "Recording a call" : "Recording you and \(app.page.session?.app ?? "the call")" : "Recording your microphone"
+    case .paused: "Paused"
     case .stopping: "Finishing the text"
     case .file: "Transcribing"
     case .idle: !app.loaded ? "Starting" : app.ready ? "Ready" : "Needs a language pack"
@@ -313,19 +321,19 @@ struct Dock: View {
   @EnvironmentObject var app: AppModel
   let call: Bool
   private var glass = GlassPreference()
-  private static let mic: CGFloat = 86  // the microphone button sits on the string, this far right of the key
+  private static let side: CGFloat = 86  // Pause sits on the string, this far right of the key
   init(call: Bool) { self.call = call }
   var body: some View {
     let offer = app.offer, load = offer.flatMap { app.installs[$0.file] }, loading = load?.task != nil
     VStack(spacing: 0) {
       ZStack {
-        SoundString(motion: app.string, rings: offer == nil, open: glass.enabled, gap: app.canMute ? Self.mic : nil)
+        SoundString(motion: app.string, rings: offer == nil, open: glass.enabled, gap: app.recorded ? Self.side : nil)
         if call, app.mode == .live {
           HStack { Text("Others").foregroundStyle(Theme.string.color); Spacer(); Text(app.muted ? "Your microphone is off" : "Me").foregroundStyle(Theme.danger.color) }
             .font(.ui(13, 600)).padding(.horizontal, 22).offset(y: -46).transition(.opacity).accessibilityHidden(true)
         }
         Key(offer: offer, loading: loading, failed: load?.error != nil)
-        if app.canMute { MicButton(off: app.muted).offset(x: Self.mic) }
+        if app.recorded { PauseButton().offset(x: Self.side).transition(.opacity) }
       }
       .frame(height: 128)
       Group {
@@ -343,14 +351,15 @@ struct Key: View {
   @EnvironmentObject var app: AppModel
   let offer: Pack?, loading: Bool, failed: Bool
   @State private var pressed: String?
+  @State private var resumed = 0.0  // when a click on this key resumed
   @Environment(\.accessibilityReduceMotion) private var still
 
   private var action: String { "\(app.mode) \(app.run) \(offer?.file ?? "") \(loading)" }
   private var name: String {
     if let offer { return loading ? "Cancel" : failed ? "Try again" : "Download \(megabytes(offer.bytes))" }
-    return switch app.mode { case .idle: app.page.session == nil ? "Record" : "New recording"; case .starting: "Cancel recording"; case .live: "Stop recording"; case .stopping: "Finishing"; case .file: "Cancel transcription" }
+    return switch app.mode { case .idle: "Record"; case .starting: "Cancel recording"; case .live: "Stop recording"; case .paused: app.pausing ? "Pausing" : app.resuming ? "Resuming" : "Resume recording"; case .stopping: "Finishing"; case .file: "Cancel transcription" }
   }
-  private var busy: Bool { app.mode == .stopping }
+  private var busy: Bool { app.mode == .stopping || app.pausing }  // a pause is finished before anything else
 
   var body: some View {
     let pill = offer != nil, quiet = busy || app.done || app.mode == .starting
@@ -358,8 +367,11 @@ struct Key: View {
     Button {
       // A press belongs to the action it started on: if a file ends while Cancel is held, letting go must not record.
       if let p = pressed, p != action { return }
-      // the second click of a double click on Record is not a Cancel
-      if app.mode == .starting, let e = NSApp.currentEvent, e.type == .leftMouseUp, e.clickCount > 1 { return }
+      // the second click of a double click on Record is not a Cancel, nor is that on Resume a Stop
+      if let e = NSApp.currentEvent, e.type == .leftMouseUp {
+        if e.clickCount > 1, app.mode == .starting || app.mode == .live && e.timestamp - resumed < NSEvent.doubleClickInterval { return }
+        if app.mode == .paused { resumed = e.timestamp }
+      }
       if NSApp.currentEvent?.type == .keyDown, NSApp.currentEvent?.isARepeat == true { return }
       if let offer { loading ? app.cancelInstall(offer.file) : app.install(offer.file) } else { app.press() }
     } label: {
@@ -382,14 +394,14 @@ struct Key: View {
     }
   }
 }
-/// Circle to record, square to stop or cancel, a drop while finishing, a check when done.
+/// Circle to record or resume, square to stop or cancel, a drop while finishing, a check when done.
 struct Lamp: View {
   let mode: AppModel.Mode, done: Bool
   var body: some View {
-    let busy = mode == .stopping, check = done && mode == .idle
-    let size: CGFloat = check ? 0 : busy ? 12 : mode == .idle ? 30 : 26
+    let busy = mode == .stopping, check = done && mode == .idle, round = mode == .idle || mode == .paused
+    let size: CGFloat = check ? 0 : busy ? 12 : round ? 30 : 26
     ZStack {
-      RoundedRectangle(cornerRadius: busy || mode == .idle ? size / 2 : 7, style: .circular).fill(busy ? Theme.background.color : Theme.onPrimary.color).frame(width: size, height: size)
+      RoundedRectangle(cornerRadius: busy || round ? size / 2 : 7, style: .circular).fill(busy ? Theme.background.color : Theme.onPrimary.color).frame(width: size, height: size)
       Check().trim(from: 0, to: check ? 1 : 0).stroke(Theme.background.color, style: StrokeStyle(lineWidth: 3, lineCap: .round, lineJoin: .round))
         .frame(width: 36, height: 36).opacity(check ? 1 : 0).animation(check ? .easeOut(duration: 0.35).delay(0.12) : .easeOut(duration: 0.12), value: check)
     }
@@ -413,6 +425,34 @@ struct MicButton: View {
   }
 }
 
+/// Beside the key while there is a recording: Pause, and in a pause Finish.
+struct PauseButton: View {
+  @EnvironmentObject var app: AppModel
+  @State private var pressed: String?
+  @State private var pausedAt = 0.0  // when a click on this button paused
+  var body: some View {
+    let paused = app.mode == .paused && !app.resuming, action = "\(paused) \(app.run)"
+    Button {
+      // A press belongs to what the button was when it began: Pause from the menu while it is held must not make it a Finish.
+      if let p = pressed, p != action { return }
+      if NSApp.currentEvent?.type == .keyDown, NSApp.currentEvent?.isARepeat == true { return }
+      let click = NSApp.currentEvent.flatMap { $0.type == .leftMouseUp ? $0 : nil }
+      // The second click of a double click on Pause is not a Finish. A Pause is never left out.
+      if paused, let click, click.clickCount > 1, click.timestamp - pausedAt < NSEvent.doubleClickInterval { return }
+      if paused { app.stopPressed() } else { app.pause(); pausedAt = click?.timestamp ?? 0 }
+    } label: {
+      ZStack {
+        if paused { RoundedRectangle(cornerRadius: 3.5, style: .circular).frame(width: 14, height: 14) } else { Icon.pause.view(20) }
+      }
+      .frame(width: 44, height: 44)
+    }
+    .buttonStyle(Pill(kind: .soft, icon: true) { down in if down { pressed = action } else { DispatchQueue.main.async { pressed = nil } } })
+    .accessibilityLabel(paused ? "Finish recording" : "Pause recording")
+    .help(paused ? "Finish this recording" : "Nothing is recorded until you resume")
+    .overlay(alignment: .bottom) { Text(paused ? "Finish" : "Pause").font(.ui(13, 500)).fixedSize().offset(y: 20).accessibilityHidden(true).allowsHitTesting(false) }
+  }
+}
+
 struct Controls: View {
   @EnvironmentObject var app: AppModel
   @Environment(\.onGlass) private var onGlass
@@ -420,16 +460,19 @@ struct Controls: View {
     let idle = app.mode == .idle
     HStack(spacing: onGlass ? 4 : 0) {
       HStack(spacing: 0) {
-        SourceMenu()
-        if idle && app.callApp != nil { MicButton(off: app.startMuted) }
-      }.frame(maxWidth: .infinity, alignment: .leading).opacity(idle ? 1 : 0).disabled(!idle)
+        if app.canMute { MicButton(off: app.muted) } else {
+          SourceMenu().opacity(idle ? 1 : 0)
+          if idle && app.callApp != nil { MicButton(off: app.startMuted) }
+        }
+      }.frame(maxWidth: .infinity, alignment: .leading).disabled(!idle && !app.canMute)
       HStack(spacing: 8) {
         switch app.mode {
         case .starting: Text("Cancel")
         case .stopping: Text("Finishing").foregroundStyle(Theme.muted.color)
         case .live: Text("Stop"); Elapsed(from: app.startedAt)
+        case .paused: Text(app.pausing ? "Pausing" : app.resuming ? "Resuming" : "Resume"); Text(clock(app.pausedAt ?? 0)).fontWeight(.regular).foregroundStyle(Theme.muted.color)
         case .file: Text("Cancel"); Text("\(Int(app.progress * 100))%").fontWeight(.regular).foregroundStyle(Theme.muted.color)
-        case .idle: Text(app.page.session == nil ? "Record" : "New recording")
+        case .idle: Text("Record")
         }
       }
       .font(.ui(17, 600, tabular: true)).fixedSize().accessibilityHidden(true)
@@ -463,6 +506,7 @@ struct SourceMenu: View {
   @EnvironmentObject var app: AppModel
   var body: some View {
     Menu {
+      Group {
       Picker("Source", selection: $app.callApp) {
         Icon.mic.label("Microphone").tag(String?.none)
       }.pickerStyle(.inline).labelsHidden()
@@ -470,6 +514,8 @@ struct SourceMenu: View {
         ForEach(choices) { a in Label { Text(a.playing ? "\(a.name), playing now" : a.name) } icon: { if let i = AppIcon.image(a.bundleID) { Image(nsImage: i) } else { Image(nsImage: Icon.phone.image) } }.tag(String?.some(a.bundleID)) }
         Icon.volume2.label("All sound on this Mac").tag(String?.some(""))
       }.pickerStyle(.inline)
+      }
+      .menuIcons()
     } label: { MenuFace(title: app.appName, symbol: app.callApp == nil ? .mic : .volume2, image: app.callApp.flatMap { $0.isEmpty ? nil : AppIcon.image($0) }) }
       .menuStyle(.button).menuIndicator(.hidden).buttonStyle(Pill()).labelStyle(.titleAndIcon)
       .onHover { if $0 { app.refreshApps() } }

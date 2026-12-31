@@ -225,15 +225,18 @@ struct TranscriptActions: View {
   let rename: () -> Void
   var body: some View {
     let live = app.page.live && app.page.session?.id == s.id
-    if app.panel == .history {
-      Button { app.show(s) } label: { Icon.fileHeadphone.label("Open") }.disabled(app.mode != .idle)
+    Group {
+      if app.panel == .history {
+        Button { app.show(s) } label: { Icon.fileHeadphone.label("Open") }.disabled(app.mode != .idle)
+      }
+      Button(action: rename) { Icon.pencil.label("Rename") }
+      Button { app.copy(s) } label: { Icon.copy.label("Copy Text") }.disabled(s.isEmpty || live)
+      Button { app.export(s) } label: { Icon.download.label("Save Text…") }.disabled(s.isEmpty || live)
+      if s.files != nil { Button { app.reveal(s) } label: { Icon.folderOpen.label("Show Audio in Finder") }.disabled(live) }
+      Divider()
+      Button(role: .destructive) { app.deleting = s } label: { Icon.trash.label("Delete…") }.disabled(live)
     }
-    Button(action: rename) { Icon.pencil.label("Rename") }
-    Button { app.copy(s) } label: { Icon.copy.label("Copy Text") }.disabled(s.isEmpty || live)
-    Button { app.export(s) } label: { Icon.download.label("Save Text…") }.disabled(s.isEmpty || live)
-    if s.files != nil { Button { app.reveal(s) } label: { Icon.folderOpen.label("Show Audio in Finder") }.disabled(live) }
-    Divider()
-    Button(role: .destructive) { app.deleting = s } label: { Icon.trash.label("Delete…") }.disabled(live)
+    .menuIcons()
   }
 }
 
