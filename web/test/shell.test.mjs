@@ -183,7 +183,7 @@ test("Vary headers, other pages in scope, and a browser restart with the server 
 test("a new build installs whole, waits for old tabs, and keeps the packs", { timeout: 90000 }, async t => {
   const v1 = copy(t), v2 = copy(t), broken = copy(t);
   const publish = (dir, title) => { writeFileSync(dir + "/index.html", readFileSync(dir + "/index.html", "utf8").replace(/<title>.*?<\/title>/, `<title>${title}</title>`)); return stampServiceWorker(dir).version; };
-  const old = publish(v1, "one"), next = publish(v2, "two"); publish(broken, "broken");
+  const old = publish(v1, "one"), next = publish(v2, "two"), bad = publish(broken, "broken");
   rmSync(broken + "/manifest.webmanifest");
   const h = await host(t, { root: v1 }), browser = await launch();
   t.after(() => browser.close());
@@ -201,13 +201,16 @@ test("a new build installs whole, waits for old tabs, and keeps the packs", { ti
     if (w) await new Promise(r => { w.onstatechange = () => (w.state === "installed" || w.state === "redundant") && r(); });
     return !!reg.waiting;
   });
+  // Chrome checks for updates by itself after a page load, and update() joins a check that is under way. That one may
+  // still be about the build before, so ask until this build was tried. Its first try counts: it leaves a cache.
+  const offer = async version => { for (;;) { const waiting = await update(); if ((await shells()).includes(version)) return waiting; } };
   h.root = broken;
-  assert.equal(await update(), false, "a build with a missing file is refused");
+  assert.equal(await offer(bad), false, "a build with a missing file is refused");
   await page.reload(); await status(page, "Ready for offline use");
   assert.equal(await page.title(), "one");
 
   h.root = v2;
-  assert.equal(await update(), true);
+  assert.equal(await offer(next), true);
   await page.reload(); await status(page, "Ready for offline use");
   assert.equal(await page.title(), "one", "the open tab stays on its own build");
   await page.goto("about:blank"); await page.close();
