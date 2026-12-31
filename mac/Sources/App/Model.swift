@@ -26,7 +26,7 @@ enum Panel: Hashable {
   @Published private(set) var packs = [Pack]()
   @Published private(set) var installs = [String: Install]()
   @Published private(set) var suggested = ""
-  @Published private(set) var mode = Mode.idle { didSet { animateString(); bar.show(mode, progress: progress); tell() } }
+  @Published private(set) var mode = Mode.idle { didSet { animateString(); bar.show(mode, progress: progress); tell(); if oldValue != mode { dictation.arm(recorded) } } }
   @Published private(set) var done = false
   @Published private(set) var progress = 0.0 { didSet { animateString(); bar.show(mode, progress: progress) } }
   @Published private(set) var behind = 0.0 { didSet { tell() } }
@@ -114,6 +114,7 @@ enum Panel: Hashable {
     let source = prefs.string(forKey: "source") ?? "-"
     callApp = source == "-" ? nil : source
     if let store { sessions = store.load { unread.append($0) } } else { unread = [root] }
+    page.setMark = { [weak self] t, on in if let self, let id = self.page.session?.id { self.setMark(id, t, on) } }
     bar.checkSilence = { [weak self] in self?.checkSilence() }
   }
 
@@ -125,6 +126,8 @@ enum Panel: Hashable {
     let file = installs.first { $0.value.task != nil }?.key ?? suggested
     return packs.first { $0.file == file } ?? packs.first
   }
+  @Published private(set) var justMarked = false
+  private var marking: Task<Void, Never>?
   var recordingNow: Bool { recorded || mode == .starting || mode == .stopping }
   var appName: String { callApp == "" ? "All sound" : callApp.flatMap { id in apps.first { $0.bundleID == id }?.name ?? AppIcon.name(id) } ?? "Microphone" }
 
@@ -140,6 +143,27 @@ enum Panel: Hashable {
       say("Some transcripts could not be read, so they are missing from the list. Nothing was deleted.", bad: true, [("Show in Finder", { NSWorkspace.shared.activateFileViewerSelecting([first]) })])
     }
     updates.schedule()
+  }
+
+  // ---- marks ----
+  /// This moment is important: one press, from the window, the menu bar or the shortcut. In a pause it is the point of the pause.
+  func mark() {
+    guard recorded, let id = page.session?.id else { return }
+    let t = pausedAt ?? startedAt.map { max(0, Date().timeIntervalSince($0)) } ?? 0
+    if page.session?.marks?.contains(where: { abs($0 - t) < 1 }) != true { setMark(id, t, true) }  // a second press right away is the same moment
+    // Seen, never heard: a sound could end up in the recording.
+    justMarked = true; bar.flag()
+    let shown = !NSApp.isActive && !bar.alert
+    if shown { if card == nil { card = AttentionWindow() }; card?.show(Notice(text: "Marked at \(clock(t)).")) { [weak self] in self?.card?.orderOut(nil) } }
+    marking?.cancel()
+    marking = Task { try? await Task.sleep(for: .seconds(1.6)); if !Task.isCancelled { justMarked = false; if !bar.alert { card?.orderOut(nil) } } }
+    announce("Marked.")
+  }
+  func setMark(_ id: UUID, _ t: Double, _ on: Bool) {
+    change(id) { s in
+      let all = ((s.marks ?? []).filter { $0 != t } + (on ? [t] : [])).sorted()
+      s.marks = all.isEmpty ? nil : all
+    }
   }
 
   // ---- messages ----
@@ -431,6 +455,7 @@ enum Panel: Hashable {
       pausing = false
       guard mode == .paused, var s = page.session, let files else { return }
       page.guess.partial = [:]
+      s.marks = s.marks?.map { $0 == pausedAt ? files.duration : $0 }  // marked before the pause knew its exact time
       pausedAt = files.duration
       s.files = files; s.missing = lag > 0 ? lag : nil
       if s.pauses?.last != files.duration { s.pauses = (s.pauses ?? []) + [files.duration] }

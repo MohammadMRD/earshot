@@ -334,6 +334,7 @@ struct HistoryList: View {
             else {
               if s.duration > 0 { Text(Self.length(s.duration)) }
               if let l = s.lang ?? s.langOthers { Text(langName(l)) }
+              if let n = s.marks?.count { HStack(spacing: 3) { Icon.flag.view(12); Text("\(n)") }.accessibilityElement(children: .ignore).accessibilityLabel("\(n) marked") }
               if s.missing != nil { Text("Text incomplete").foregroundStyle(Theme.danger.color) }
             }
           }
@@ -463,6 +464,7 @@ struct General: View {
         Spacer(minLength: 0)
         Toggle("Check for updates once a day", isOn: $updates.daily).labelsHidden().toggleStyle(Lever())
       }
+      ShortcutRow(dictation: app.dictation, kind: .mark, title: "Mark a moment", text: "Press it in any app while Earshot records, to find the moment again later.")
       AIApps()
     }
     .padding(.horizontal, 22).padding(.top, 14).padding(.bottom, 24)

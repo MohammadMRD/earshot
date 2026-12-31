@@ -9,7 +9,7 @@ import EarshotCore
 @MainActor final class Dictation: ObservableObject {
   enum Phase: Equatable { case hidden, starting, listening, finishing, said(String, bad: Bool) }
   @Published private(set) var phase = Phase.hidden
-  enum Kind: CaseIterable { case hold, free }
+  enum Kind: CaseIterable { case hold, free, mark }  // the third is not a dictation: it marks a moment of a recording
   @Published private(set) var kind = Kind.hold       // which panel shows: the hands-free one takes clicks
   @Published private(set) var since: Date?
   @Published private(set) var words = [Word]()   // the last ones of the dictation being shown; it may run for half an hour
@@ -65,7 +65,7 @@ import EarshotCore
     if app.isFake { front = { nil }; spot = { _ in nil } }
     on = app.prefs.bool(forKey: "dictation")
     shortcuts = Dictionary(uniqueKeysWithValues: Kind.allCases.map { ($0, Shortcut(app.prefs.string(forKey: $0.key)) ?? $0.standard) })
-    keys.pressed = { [weak self] in $0 == .hold ? self?.press() : self?.toggle() }
+    keys.pressed = { [weak self] in switch $0 { case .hold: self?.press(); case .free: self?.toggle(); case .mark: self?.app.mark() } }
     keys.released = { [weak self] in self?.release() }
     keys.escaped = { [weak self] in self?.cancel() }
   }
@@ -103,16 +103,35 @@ import EarshotCore
     if let why = trouble[k] { shortcuts[k] = old; register(); trouble[k] = why } else { app.prefs.set(s.stored, forKey: k.key) }
   }
   func pause(_ yes: Bool) { if yes { interrupt("The shortcut was being changed."); keys.unregister() } else { register() } }  // while a new shortcut is typed
+  /// The shortcuts Earshot takes from other apps now: those of dictation while it is on, the one for marks while a recording runs.
+  private(set) var taken = Set<Kind>()
+  func arm(_ recording: Bool) {
+    guard recording != taken.contains(.mark), typing == nil else { return }
+    if recording { take(.mark) } else { keys.unregister(.mark); taken.remove(.mark) }
+  }
+  private func take(_ k: Kind) { if trouble[k] == nil, app.isFake || keys.register(shortcuts[k]!, k) { taken.insert(k) } }  // the fake app takes no keys from anyone
   private func register() {
-    keys.unregister(); trouble = [:]
-    guard on else { return }
-    for k in Kind.allCases {
+    keys.unregister(); trouble = [:]; taken = []
+    for k in Kind.allCases where on || k == .mark {
       let s = shortcuts[k]!
-      if k == .free, s == shortcuts[.hold] { trouble[k] = "The two shortcuts must be different. Choose another one."; trouble[.hold] = trouble[k] }
+      if let other = Kind.allCases.first(where: { $0 != k && shortcuts[$0] == s && (on || $0 == .mark) }) { trouble[k] = "The shortcuts must be different. Choose another one."; trouble[other] = trouble[k] }
       else if s.usedByMac { trouble[k] = "macOS already uses \(s.label), often to switch keyboards. Choose another one, or turn that off in System Settings, Keyboard, Keyboard Shortcuts." }
-      else if !app.isFake, !keys.register(s, k) { trouble[k] = "Another app already uses \(s.label). Choose another one." }  // the fake app takes no keys from anyone
+      else { take(k); if !taken.contains(k) { trouble[k] = "Another app already uses \(s.label). Choose another one." } }
+    }
+    if !app.recorded { keys.unregister(.mark); taken.remove(.mark) }  // it was only tried
+  }
+  /// The settings page is waiting for this shortcut to be typed.
+  @Published private(set) var typing: Kind?
+  @Published private(set) var refused = false
+  private var monitor: Any?
+  func listen(_ k: Kind) {
+    quiet(); refused = false; typing = k; pause(true)
+    monitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] e in
+      if e.keyCode == UInt16(kVK_Escape) { self?.quiet() } else if let s = Shortcut(e) { self?.quiet(); self?.change(k, s) } else { self?.refused = true }
+      return nil
     }
   }
+  func quiet() { if let m = monitor { NSEvent.removeMonitor(m); monitor = nil; typing = nil; pause(false) } }
   var lang: String {
     get {
       let all = app.installed.flatMap(\.langs)
@@ -372,14 +391,16 @@ import EarshotCore
 }
 
 extension Dictation.Kind {
-  var key: String { self == .hold ? "dictationShortcut" : "dictationHandsFree" }
-  var standard: Shortcut { self == .hold ? .standard : .handsFree }
+  var key: String { switch self { case .hold: "dictationShortcut"; case .free: "dictationHandsFree"; case .mark: "markShortcut" } }
+  var standard: Shortcut { switch self { case .hold: .standard; case .free: .handsFree; case .mark: .mark } }
 }
 
 struct Shortcut: Equatable {
   var key: UInt32, mods: UInt32  // Carbon codes
   static let standard = Shortcut(key: UInt32(kVK_Space), mods: UInt32(controlKey | optionKey))
   static let handsFree = Shortcut(key: UInt32(kVK_ANSI_D), mods: UInt32(controlKey | optionKey))
+  /// Three modifiers: with two, M belongs to Zoom (⌃⌘M) or to VoiceOver (⌃⌥M).
+  static let mark = Shortcut(key: UInt32(kVK_ANSI_M), mods: UInt32(controlKey | optionKey | cmdKey))
   init(key: UInt32, mods: UInt32) { self.key = key; self.mods = mods }
   init?(_ stored: String?) { let p = (stored ?? "").split(separator: " ").compactMap { UInt32($0) }; guard p.count == 2 else { return nil }; self.init(key: p[0], mods: p[1]) }
   /// Needs two of ⌃ ⌥ ⌘, or a function key.
@@ -410,7 +431,7 @@ struct Shortcut: Equatable {
 /// Global shortcuts that report press and release and need no permission.
 @MainActor final class HotKeys {
   var pressed: (Dictation.Kind) -> Void = { _ in }, released = {}, escaped = {}
-  private var main = [EventHotKeyRef](), escapes = [EventHotKeyRef](), handler: EventHandlerRef?
+  private var main = [Dictation.Kind: EventHotKeyRef](), escapes = [EventHotKeyRef](), handler: EventHandlerRef?
   private static let sign: OSType = 0x4541_5253  // EARS
 
   private func install() {
@@ -425,6 +446,7 @@ struct Shortcut: Equatable {
         switch number {
         case 1: down ? k.pressed(.hold) : k.released()
         case 3: if down { k.pressed(.free) }
+        case 4: if down { k.pressed(.mark) }
         default: if down { k.escaped() }
         }
       }
@@ -435,8 +457,9 @@ struct Shortcut: Equatable {
     var ref: EventHotKeyRef?
     return RegisterEventHotKey(s.key, s.mods, EventHotKeyID(signature: Self.sign, id: id), GetEventDispatcherTarget(), OptionBits(kEventHotKeyExclusive), &ref) == noErr ? ref : nil
   }
-  func register(_ s: Shortcut, _ k: Dictation.Kind) -> Bool { install(); return add(s, k == .hold ? 1 : 3).map { main.append($0) } != nil }
-  func unregister() { for m in main { UnregisterEventHotKey(m) }; main = []; forgetEscape() }
+  func register(_ s: Shortcut, _ k: Dictation.Kind) -> Bool { install(); return add(s, k == .hold ? 1 : k == .free ? 3 : 4).map { main[k] = $0 } != nil }
+  func unregister(_ k: Dictation.Kind) { if let m = main.removeValue(forKey: k) { UnregisterEventHotKey(m) } }
+  func unregister() { for k in Dictation.Kind.allCases { unregister(k) }; forgetEscape() }
   /// Escape belongs to Earshot only while the shortcut is held.
   func watchEscape(_ s: Shortcut) { forgetEscape(); escapes = Set([0, s.mods]).compactMap { add(Shortcut(key: UInt32(kVK_Escape), mods: $0), 2) } }
   func forgetEscape() { for e in escapes { UnregisterEventHotKey(e) }; escapes = [] }
@@ -666,14 +689,10 @@ struct LastLines: ViewModifier {
 struct DictationSettings: View {
   @EnvironmentObject var app: AppModel
   @ObservedObject var dictation: Dictation
-  @State private var typing: Dictation.Kind?
-  @State private var monitor: Any?
-  @State private var refused = false
   var body: some View {
     // Scrolls only when it must, see NoEdgeEffect.
     ViewThatFits(in: .vertical) { content; ScrollView { content }.modifier(NoEdgeEffect()) }
       .task { while !Task.isCancelled { dictation.refresh(); try? await Task.sleep(for: .seconds(1)) } }  // notices the switch in System Settings
-      .onDisappear { quiet() }
   }
   private var content: some View {
     let d = dictation
@@ -684,8 +703,8 @@ struct DictationSettings: View {
           Toggle("Dictate into any app", isOn: Binding(get: { d.on }, set: { d.turn($0) })).labelsHidden().toggleStyle(Lever())
         }
         if d.on {
-          shortcut(.hold, "Hold to talk", "Hold it while you speak, then let go. Escape cancels.")
-          shortcut(.free, "Hands-free", "Press it to start and again to finish, for longer texts.")
+          ShortcutRow(dictation: d, kind: .hold, title: "Hold to talk", text: "Hold it while you speak, then let go. Escape cancels.")
+          ShortcutRow(dictation: d, kind: .free, title: "Hands-free", text: "Press it to start and again to finish, for longer texts.")
           row("Language", "Persian also understands English words.", show: app.installed.contains { $0.langs.contains("fa") }) {
             Menu {
               ForEach(app.installed) { p in Picker(p.name, selection: Binding(get: { d.lang }, set: { d.lang = $0 })) { ForEach(p.langs, id: \.self) { Text(langName($0)).tag($0) } }.pickerStyle(.inline) }
@@ -722,22 +741,27 @@ struct DictationSettings: View {
       Spacer(minLength: 0); control()
     }
   }
-  private func note(_ t: String) -> some View { Text(t).font(.ui(14)).lineSpacing(3).fixedSize(horizontal: false, vertical: true).padding(12).frame(maxWidth: .infinity, alignment: .leading).background(Theme.primary.color.opacity(0.14), in: RoundedRectangle(cornerRadius: 14)) }
-  private func shortcut(_ k: Dictation.Kind, _ title: String, _ text: String) -> some View {
-    let label = dictation.shortcuts[k]!.label
-    return VStack(alignment: .leading, spacing: 8) {
-      row(title, typing != k ? text : refused ? "Hold two of Control, Option and Command with it." : "Press the new shortcut, or Escape.") {
-        Button(typing == k ? "Type it" : label) { typing == k ? quiet() : listen(k) }.buttonStyle(Pill(kind: .soft)).accessibilityLabel("\(title): \(label). Change")
+}
+
+/// A shortcut that can be changed, with what is wrong with it.
+struct ShortcutRow: View {
+  @ObservedObject var dictation: Dictation
+  let kind: Dictation.Kind, title: String, text: String
+  var body: some View {
+    let label = dictation.shortcuts[kind]!.label, typing = dictation.typing == kind
+    VStack(alignment: .leading, spacing: 8) {
+      HStack(spacing: 12) {
+        VStack(alignment: .leading, spacing: 2) {
+          Text(title).font(.ui(15.5, 600))
+          Text(!typing ? text : dictation.refused ? "Hold two of Control, Option and Command with it." : "Press the new shortcut, or Escape.").font(.ui(14)).lineSpacing(3).foregroundStyle(Theme.muted.color).fixedSize(horizontal: false, vertical: true)
+        }
+        Spacer(minLength: 0)
+        Button(typing ? "Type it" : label) { typing ? dictation.quiet() : dictation.listen(kind) }.buttonStyle(Pill(kind: .soft)).fixedSize().accessibilityLabel("\(title): \(label). Change")
       }
-      if let t = dictation.trouble[k] { note(t) }
+      if let t = dictation.trouble[kind] {
+        Text(t).font(.ui(14)).lineSpacing(3).fixedSize(horizontal: false, vertical: true).padding(12).frame(maxWidth: .infinity, alignment: .leading).background(Theme.primary.color.opacity(0.14), in: RoundedRectangle(cornerRadius: 14))
+      }
     }
+    .onDisappear { if dictation.typing == kind { dictation.quiet() } }
   }
-  private func listen(_ k: Dictation.Kind) {
-    quiet(); refused = false; dictation.pause(true); typing = k
-    monitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { e in
-      if e.keyCode == UInt16(kVK_Escape) { quiet() } else if let s = Shortcut(e) { quiet(); dictation.change(k, s) } else { refused = true }
-      return nil
-    }
-  }
-  private func quiet() { if let m = monitor { NSEvent.removeMonitor(m); monitor = nil; typing = nil; dictation.pause(false) } }
 }

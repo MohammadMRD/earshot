@@ -32,6 +32,18 @@ another fifteen quiet minutes. Silence alone never stops a recording.
 If the spoken language changes, you can switch just that side of the call, downloading the pack first if needed. This leaves your
 language setting for future recordings alone.
 
+## Marks
+
+Press Mark beside the record key, “Mark This Moment” in the menu bar, or Control-Option-Command-M in any app to mark a moment as
+important, also in a pause. Earshot takes this shortcut from other apps only while it records; change it under Settings, General.
+The menu bar icon shows a flag for a moment, and when you work in another app a small card says the time. There is no sound, because
+it could be recorded. The card can be seen by others if you share your whole screen.
+
+A mark is a flag in the margin beside what was being said. Click it to listen from five seconds before. The flag button above the
+transcript, or Command-Option-Down and Command-Option-Up, goes from mark to mark. Remove one with a right click or in the Recording
+menu; Command-Z brings it back. Copied text has no marks. A saved text file lists their times in its head, because whoever works
+with the text wants to find them, and leaves the words as they were spoken. AI apps that may read transcripts see the marks.
+
 ## Dictation
 
 Off until you turn it on under Settings, Dictation, where the shortcuts can also be changed. Hold to talk (Control-Option-Space)

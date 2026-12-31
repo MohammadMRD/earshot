@@ -3,8 +3,11 @@ import EarshotCore
 
 /// The open transcript, kept apart from the rest of the app's state.
 @MainActor final class Page: ObservableObject {
-  @Published var session: Session?
+  @Published var session: Session? { didSet { if session?.id != oldValue?.id, flag != nil { flag = nil } } }
   @Published var live = false
+  /// The marked moment the reader went to last.
+  @Published var flag: Double?
+  var setMark: (_ time: Double, _ on: Bool) -> Void = { _, _ in }
   let guess = Guess()
 }
 /// The words still being guessed. They change many times a second, and only the text view watches them.
@@ -28,7 +31,7 @@ struct TranscriptText: NSViewRepresentable {
     v.covered = !enabled; v.toast = toast; v.clear(clear.top, clear.bottom)
     // Commits also publish session changes. Catch up once when the window is visible again.
     guard !page.live || guess.visible else { return }
-    v.text.still = still
+    v.text.still = still; v.text.page = page
     v.show(page.session, partial: guess.partial, live: page.live)
   }
 }
@@ -278,6 +281,31 @@ private final class MarkLayout: NSLayoutManager {
   }
 }
 
+/// A marked moment: a flag in the margin, beside the line that was being said. Not text, so that nobody copies or finds it.
+private final class Flag: NSButton {
+  let time: Double
+  var here = false { didSet { if here != oldValue { image = (here ? Icon.flagged : .flag).image } } }
+  override var acceptsFirstResponder: Bool { NSApp.isFullKeyboardAccessEnabled }
+  init(_ t: Double, _ view: WordView) {
+    time = t
+    super.init(frame: NSRect(x: 0, y: 0, width: 20, height: 20))
+    isBordered = false; title = ""; image = Icon.flag.image; imageScaling = .scaleProportionallyDown; contentTintColor = Theme.primary.ns
+    target = self; action = #selector(go)
+    press = { [weak view] in view?.play(mark: t) }; remove = { [weak view] in view?.removeMark(t) }
+    setAccessibilityLabel("Marked at \(clock(t))")
+    setAccessibilityCustomActions([NSAccessibilityCustomAction(name: "Remove Mark") { [weak self] in self?.remove(); return true }])
+    let m = NSMenu()
+    for (name, act) in [("Play from Here", #selector(go)), ("Remove Mark", #selector(drop))] { m.addItem(withTitle: name, action: act, keyEquivalent: "").target = self }
+    menu = m
+  }
+  required init?(coder: NSCoder) { fatalError() }
+  private var press = {}, remove = {}
+  @objc private func go() { press() }
+  @objc private func drop() { remove() }
+  override func keyDown(with e: NSEvent) { if [51, 117].contains(e.keyCode) { remove() } else { super.keyDown(with: e) } }
+  override func resetCursorRects() { addCursorRect(bounds, cursor: .arrow) }
+}
+
 final class WordView: NSTextView {
   private enum Token: Equatable { case label(Speaker, Double, Bool), word(Speaker, Word, String, Bool), pause(Double) }  // Bool: right to left
   private struct Placed { var token: Token, range: NSRange }
@@ -290,6 +318,10 @@ final class WordView: NSTextView {
   private var settling = [(range: NSRange, speaker: Speaker, from: Date)](), clockwork: Timer?
   private var lit: Int?, hover: Int?
   var pauseLines: [String] { marks.pauses.map(\.text) }  // for the checks
+  weak var page: Page?
+  private var flags = [Flag](), guessed = [(start: Double, at: Int)]()
+  var flagPlaces: [NSRect] { flags.map(\.frame) }  // for the checks
+  var flagMenus: [[String]] { flags.map { $0.menu?.items.map(\.title) ?? [] } }
   private let caret = NSView(frame: NSRect(x: 0, y: 0, width: 2, height: 24))
 
   init(player: Player) {
@@ -324,7 +356,7 @@ final class WordView: NSTextView {
     last = (s, partial, live)
     let fresh = s?.id != shown || s == nil
     let store = textStorage!
-    if fresh { shown = s?.id; placed = []; settling = []; lit = nil; hover = nil; marks.marks = [] }
+    if fresh { shown = s?.id; placed = []; settling = []; lit = nil; hover = nil; marks.marks = []; undo.removeAllActions() }
     fromFile = s?.kind == .file
     playable = !live && s?.files != nil
     var tokens = [Token](), before: Speaker?, prev: Word?
@@ -355,6 +387,7 @@ final class WordView: NSTextView {
     marks.pauses = placed.compactMap { p in if case .pause(let at) = p.token { (NSRange(location: NSMaxRange(p.range) - 2, length: 1), "Paused at \(clock(at))") } else { nil } }
     if top { prev = nil }
     let done = cut + add.length, paused = top && !placed.isEmpty
+    guessed = []
     // the guess so far: grey, its loose end underlined
     let order: [Speaker] = before == .others ? [.others, .me] : [.me, .others]
     var tail = top
@@ -367,6 +400,7 @@ final class WordView: NSTextView {
         piece.addAttribute(.foregroundColor, value: Theme.muted.ns, range: NSRange(location: 0, length: piece.length))
         if loose { piece.addAttributes([.underlineStyle: NSUnderlineStyle.single.rawValue | NSUnderlineStyle.patternDot.rawValue, .underlineColor: Theme.muted.ns],
                                        range: NSRange(location: g.utf16.count, length: piece.length - g.utf16.count)) }
+        guessed.append((w.start, cut + add.length + piece.length - 1))
         add.append(piece); prev = w
       } }
       before = sp; tail = false
@@ -384,8 +418,83 @@ final class WordView: NSTextView {
     settling.removeAll { NSMaxRange($0.range) > done }
     caret.isHidden = !live || paused && cut + add.length == done  // after a pause the caret waits for the first word
     if live { placeCaret() }
+    placeFlags()
     return fresh
   }
+
+  // ---- marked moments ----
+  /// The character that was being said at `t`, and whether its line runs from right to left.
+  private func moment(_ t: Double) -> (at: Int, rtl: Bool)? {
+    // Words are in order of time but for a few seconds, where two people speak at once.
+    var lo = 0, hi = placed.count
+    while lo < hi { let mid = (lo + hi) / 2; if stamp(mid).1 <= t + 20 { lo = mid + 1 } else { hi = mid } }
+    var best: (start: Double, at: Int, rtl: Bool)?, i = lo - 1
+    while i >= 0, best.map({ stamp(i).1 > $0.start - 20 }) != false {
+      if case .word(_, let w, _, let rtl) = placed[i].token, w.start <= t, !isBreak(w), best.map({ w.start > $0.start }) != false { best = (w.start, NSMaxRange(placed[i].range) - 1, rtl) }
+      i -= 1
+    }
+    for g in guessed where g.start <= t && best.map({ g.start > $0.start }) != false { best = (g.start, g.at, best?.rtl ?? false) }
+    if let best { return (best.at, best.rtl) }
+    return textStorage!.length > 0 ? (0, false) : nil  // marked before the first word
+  }
+  private func placeFlags() {
+    let session = last?.0, times = session?.marks ?? []
+    if flags.map(\.time) != times {
+      for f in flags { f.removeFromSuperview() }
+      flags = times.map { Flag($0, self) }
+      for f in flags { addSubview(f) }
+      refreshFlags()
+    }
+    for f in flags { f.here = f.time == page?.flag }
+    guard !flags.isEmpty, bounds.width > 0 else { return }
+    marks.ensureLayout(for: textContainer!)
+    var before = -CGFloat.infinity, side = CGFloat.zero, n: CGFloat = 0
+    for f in flags {
+      var y = textContainerOrigin.y + 6, x = textContainerInset.width - 25
+      if let m = moment(f.time) {
+        let g = marks.glyphIndexForCharacter(at: m.at), size: CGFloat = wide ? 22 : 19
+        y = textContainerOrigin.y + marks.lineFragmentRect(forGlyphAt: g, effectiveRange: nil).minY + marks.location(forGlyphAt: g).y - size * 0.36 - 10
+        if m.rtl { x = bounds.width - textContainerInset.width + 5 }
+      }
+      n = y == before && x == side ? n + 1 : 0; before = y; side = x  // more than one beside a line: like a fan
+      f.setFrameOrigin(NSPoint(x: x + n * 3, y: y + n * 7))
+    }
+  }
+  func refreshFlags() { for f in flags { f.toolTip = scroll?.covered == true ? nil : "Marked at \(clock(f.time)). Click to play from a few seconds before." } }
+  override func setFrameSize(_ size: NSSize) { let was = frame.width; super.setFrameSize(size); if size.width != was { needsLayout = true } }
+  override func layout() { super.layout(); placeFlags() }
+  override func accessibilityChildren() -> [Any]? { (super.accessibilityChildren() ?? []) + flags }
+
+  /// To the next mark (1) or the one before (-1), round and round.
+  func goToMark(_ step: Int) {
+    let all = flags.map(\.time)
+    guard let first = all.first, let end = all.last else { return }
+    let now = page?.flag
+    show(mark: step > 0 ? all.first { t in now.map { t > $0 } ?? true } ?? first : all.last { t in now.map { t < $0 } ?? true } ?? end)
+  }
+  private func show(mark t: Double) {
+    page?.flag = t
+    for f in flags { f.here = f.time == t }
+    if let m = moment(t) {
+      setSelectedRange(word(at: m.at).map(wordRange) ?? NSRange(location: m.at, length: 0)); keepInView(NSRange(location: m.at, length: 1))
+      window?.makeFirstResponder(self)  // Return plays from there
+    }
+  }
+  /// From a few seconds before, because people press late.
+  func play(mark t: Double) {
+    if playable { page?.flag = t; player.play(from: max(0, t - 5)) } else { show(mark: t) }
+  }
+  @objc func removeMark(_ t: Double) {
+    guard let page, flags.contains(where: { $0.time == t }) else { return }
+    if page.flag == t { page.flag = nil }
+    let id = page.session?.id
+    page.setMark(t, false)
+    window?.makeFirstResponder(self)  // so that Undo comes here
+    undo.registerUndo(withTarget: page) { p in MainActor.assumeIsolated { if p.session?.id == id { p.setMark(t, true) } } }
+    undo.setActionName("Remove Mark")
+  }
+  private let undo = UndoManager()
+  override var undoManager: UndoManager? { undo }
 
   /// Keep the first visible line at its screen offset, even when the other speaker's
   /// earlier words are replaced. Usually the same token is still at the same index.
@@ -545,7 +654,7 @@ final class WordView: NSTextView {
   }
   private var scroll: TranscriptScroll? { enclosingScrollView as? TranscriptScroll }
   func refreshPointer() {
-    point(nil)
+    point(nil); refreshFlags()
     updateTrackingAreas()
     window?.invalidateCursorRects(for: self)
   }

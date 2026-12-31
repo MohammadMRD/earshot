@@ -112,9 +112,15 @@ struct Commands: SwiftUI.Commands {
         .keyboardShortcut("r").disabled(app.deleting != nil || !app.ready && app.mode == .idle || app.mode == .stopping || app.pausing)
       if app.mode == .live || app.resuming { Button("Pause") { if NSApp.currentEvent?.type != .keyDown || NSApp.currentEvent?.isARepeat == false { app.pause() } }.keyboardShortcut("p", modifiers: [.command, .shift]) }
       if app.mode == .paused { Button("Finish") { app.stopPressed() } }
+      if app.recorded { Button("Mark This Moment") { app.mark() } }
       Divider()
       Button("Play or Pause") { app.player.toggle() }.keyboardShortcut("p", modifiers: [.command, .option]).disabled(mine?.files == nil)
       Button("Play from Selection") { NSApp.keyWindow?.contentView?.words?.playSelection() }.keyboardShortcut(.return).disabled(mine?.files == nil)
+      Group {
+        Button("Next Mark") { NSApp.transcript?.goToMark(1) }.keyboardShortcut(.downArrow, modifiers: [.command, .option])
+        Button("Previous Mark") { NSApp.transcript?.goToMark(-1) }.keyboardShortcut(.upArrow, modifiers: [.command, .option])
+        Button("Remove Mark") { if let t = page.flag { NSApp.transcript?.removeMark(t) } }.disabled(page.flag == nil)
+      }.disabled(app.deleting != nil || app.panel != nil || page.session?.marks == nil)
     }
     CommandGroup(before: .toolbar) {
       Button("Transcripts") { app.open(app.panel == .history ? nil : .history) }.keyboardShortcut("l")
@@ -136,6 +142,7 @@ struct Commands: SwiftUI.Commands {
 extension NSView {
   var words: WordView? { (self as? WordView) ?? subviews.lazy.compactMap(\.words).first }
 }
+extension NSApplication { var transcript: WordView? { windows.lazy.compactMap { $0.contentView?.words }.first } }
 
 struct BarLabel: View {
   @ObservedObject var bar: Bar  // not a TimelineView: in a status item that never stops laying itself out
@@ -161,8 +168,8 @@ struct BarMenu: View {
       Button(app.micCommand) { app.toggleMic() }
     }
     switch app.mode {
-    case .live: Text((app.page.session?.kind == .call ? "Recording a call" : "Recording") + (app.startedAt.map { ", " + clock(Date().timeIntervalSince($0)) } ?? "")); Button("Pause") { app.pause() }; Button("Stop") { app.press() }
-    case .paused: Text((app.resuming ? "Resuming" : "Paused") + (app.pausedAt.map { ", " + clock($0) } ?? "")); if app.resuming { Button("Pause") { app.pause() } } else { Button(app.pausing ? "Pausing" : "Resume") { app.resume() }.disabled(app.pausing) }; Button("Finish") { app.stopPressed() }
+    case .live: Text((app.page.session?.kind == .call ? "Recording a call" : "Recording") + (app.startedAt.map { ", " + clock(Date().timeIntervalSince($0)) } ?? "")); Button("Mark This Moment") { app.mark() }; Button("Pause") { app.pause() }; Button("Stop") { app.press() }
+    case .paused: Text((app.resuming ? "Resuming" : "Paused") + (app.pausedAt.map { ", " + clock($0) } ?? "")); if app.resuming { Button("Pause") { app.pause() } } else { Button(app.pausing ? "Pausing" : "Resume") { app.resume() }.disabled(app.pausing) }; Button("Mark This Moment") { app.mark() }; Button("Finish") { app.stopPressed() }
     case .starting: Text("Starting"); Button("Cancel") { app.press() }
     case .stopping: Text("Finishing the text")
     case .file: Text("Transcribing a file, \(Int(app.progress * 100))%")
@@ -242,6 +249,7 @@ struct BarMenu: View {
     await checkStops(expect)
     await checkPause(expect)
     await checkMCP(expect)
+    await checkMarks(expect)
     final class Field: Spot, @unchecked Sendable {
       private let lock = NSLock()
       private var contents: String, available = true

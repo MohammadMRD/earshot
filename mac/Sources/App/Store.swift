@@ -20,6 +20,8 @@ struct Session: Identifiable, Codable, Equatable {
   var missing: Double? = nil
   /// Recorded seconds at which the recording was paused. Not words: only the transcript on screen shows them.
   var pauses: [Double]? = nil
+  /// Recorded seconds the user marked as important, in order. Not words either.
+  var marks: [Double]? = nil
   /// AI apps connected to Earshot do not get this one.
   var isPrivate: Bool? = nil
 
@@ -46,9 +48,11 @@ struct Session: Identifiable, Codable, Equatable {
 
   /// For the clipboard and sharing.
   var text: String { kind == .call ? turns.map { "\($0.speaker.label): \(plain($0.words))" }.joined(separator: "\n\n") : plain(me) }
-  /// The exported file: who said it, and when.
+  /// The exported file: who said it, and when. The marks are in its head: whoever saves the text to work with it wants to
+  /// find them, and the words stay as they were spoken.
   var export: String {
-    let head = "\(name)\n\(at.formatted(date: .long, time: .shortened))\n\n"
+    let marked = marks.map { "Marked: \($0.map(clock).joined(separator: ", "))\n" } ?? ""
+    let head = "\(name)\n\(at.formatted(date: .long, time: .shortened))\n\(marked)\n"
     return head + (kind == .call ? turns.map { "[\(clock($0.words[0].start))] \($0.speaker.label): \(plain($0.words))" }.joined(separator: "\n\n") : plain(me)) + "\n"
   }
 }

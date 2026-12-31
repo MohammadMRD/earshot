@@ -15,6 +15,10 @@ flowchart LR
 
 In all three apps, Pause closes the sound inputs, lets the recognizer finish the words said so far, and saves the text. For that moment the key says Pausing, and Resume waits until all of it is done. Then it says Resuming until the inputs are open. If they do not open, for example because the microphone is gone, the recording stays paused with a message and can be resumed later or finished. Everything goes on in the same transcript and the same audio file (one for each side of a call on the Mac), and the clock, word times and playback count recorded time only. The pause itself is stored as a time beside the words, so it is drawn in the transcript but never copied, exported or searched. If the app ends during a pause, everything up to it is kept as a normal transcript.
 
+## Marks
+
+A marked moment on the Mac is, like a pause, a recorded time stored beside the words, saved at the press. The transcript draws it in the margin beside the word being said then, so a mark can be there before its words are, and it never becomes part of the text.
+
 ## Mac
 
 - **Capture.** `Devices.swift` and `Capture.swift` read the microphone and a Core Audio process tap on the chosen app and its helper processes. The audio callback only copies into a ring buffer. The call itself is not changed.

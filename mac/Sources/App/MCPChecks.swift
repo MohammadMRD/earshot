@@ -111,7 +111,7 @@ extension Director {
     // made-up transcripts
     let day = 86_400.0, noon = Calendar.current.date(bySettingHour: 12, minute: 0, second: 0, of: Date())!, sentence = "Then we talk about the plan and the budget for the next quarter of this year. "
     var long = Session(at: noon - 3 * day, kind: .call, title: "Long call", app: "Safari", lang: "en")
-    long.me = words(String(repeating: sentence, count: 600)); long.others = words("Zebra crossing at the very end.", (long.me.last?.end ?? 0) + 2); long.pauses = [long.me[4000].start]
+    long.me = words(String(repeating: sentence, count: 600)); long.others = words("Zebra crossing at the very end.", (long.me.last?.end ?? 0) + 2); long.pauses = [long.me[4000].start]; long.marks = [long.me[100].start + 0.1, long.me[4000].start, long.others[2].start]
     var farsi = Session(at: noon - 2 * day, kind: .call, title: "جلسهٔ تیم", lang: "fa")
     farsi.others = words("سلام، من نمی‌دانم کِی می‌رسیم."); farsi.me = words("كتاب علي روی میز است.", 10)
     var secret = Session(at: noon - 1 * day, kind: .dictation, title: "Secret plan", lang: "en", me: words("The password is swordfish.")); secret.isPrivate = true
@@ -156,11 +156,15 @@ extension Director {
       read += inside(r.text).filter { $0.hasPrefix("[") }; page += 1
       if !r.text.contains("page \(page)") { break }
     }
-    let spoken = read.filter { !$0.contains("paused here") }.map { $0.components(separatedBy: ": ").dropFirst().joined(separator: ": ") }.joined(separator: " ")
+    let spoken = read.filter { !$0.contains("] (The ") }.map { $0.components(separatedBy: ": ").dropFirst().joined(separator: ": ") }.joined(separator: " ")
     expect(spoken == plain(long.me + long.others) && read.filter { $0.contains("(The recording was paused here.)") }.count == 1 && page > 3 && most < 18_000, "\(long.me.count) words in \(page - 1) pages, none lost or doubled, none longer than \(most) characters")
+    let flags = read.indices.filter { read[$0].contains("(The user marked this moment as important.)") }
+    expect(flags.count == 3 && read[flags[0] - 1].hasSuffix(" " + long.me[100].text) && read[flags[1] + 1].contains("paused here") && read[flags[2] - 1].hasSuffix("Zebra crossing at") && r.text.contains("marked as important what was said at or shortly before"), "marks at their place, a mark in a pause before it")
+    r = await c.call("search_transcripts", ["query": "marked important"]); expect(r.text.contains("Nothing contains"), "and no words to be found")
+    r = await c.call("list_transcripts", ["since": f.string(from: noon - 3 * day), "until": f.string(from: noon - 3 * day)]); expect(r.text.contains("3 moments the user marked as important"), "the list counts them")
     let end = long.others[0].start
-    r = await c.call("read_transcript", ["id": long.id.uuidString, "from": clock(end), "to": clock(end + 60)]); expect(inside(r.text).count == 3 && r.text.contains("Zebra"), "from one time to another")
-    r = await c.call("read_transcript", ["id": long.id.uuidString, "last_minutes": 0.1]); expect(inside(r.text).last?.contains("Zebra") == true && inside(r.text).count < 6, "and the last moments")
+    r = await c.call("read_transcript", ["id": long.id.uuidString, "from": clock(end), "to": clock(end + 60)]); expect(inside(r.text).contains { $0.hasSuffix("(The user marked this moment as important.)") } && r.text.contains("Zebra"), "from one time to another")
+    r = await c.call("read_transcript", ["id": long.id.uuidString, "last_minutes": 0.1]); expect(r.text.contains("Zebra") && inside(r.text).count < 8, "and the last moments")
 
     // a recording that is running, written by the app beside the server
     app.prefs.set(true, forKey: "primedMic"); app.prefs.set(true, forKey: "primedCall"); app.callApp = "com.microsoft.teams2"; app.startMuted = false; FakeCore.mute = true

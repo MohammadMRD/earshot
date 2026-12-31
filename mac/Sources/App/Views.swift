@@ -292,13 +292,17 @@ struct SessionView: View {
     Group {
       if !page.live, s.files != nil { PlayButton(player: app.player, wide: wide) }
       if !page.live, !s.isEmpty {
-        let wide = wide && !glass.enabled  // the glass leaves the room to the name
+        let wide = wide && !glass.enabled && s.marks == nil  // the glass and the marks leave the room to the name
         Button { app.copy(s); copied = true; Task { try? await Task.sleep(for: .seconds(1.6)); copied = false } } label: {
           (copied ? Icon.check : .copy).label(copied ? "Copied" : "Copy", wide: wide)
         }
         .buttonStyle(Pill(tint: tint, icon: !wide)).help("Copy")
         ShareLink(item: s.text) { Icon.share.label("Share", wide: wide) }.buttonStyle(Pill(tint: tint, icon: !wide)).help("Share")
         Button { app.export(s) } label: { Icon.download.label("Save text", wide: wide) }.buttonStyle(Pill(tint: tint, icon: !wide)).help("Save text")
+      }
+      if let n = s.marks?.count {
+        Button { NSApp.transcript?.goToMark(1) } label: { HStack(spacing: 5) { Icon.flag.view(); Text("\(n)").font(.ui(13, 500, tabular: true)) }.padding(.horizontal, wide ? 0 : 6) }
+          .help("Go to the next marked moment").accessibilityLabel("Next of \(n) marked moment\(n == 1 ? "" : "s")")
       }
       More(s: s) { app.renaming = s.id }
     }
@@ -328,7 +332,7 @@ struct Dock: View {
   @EnvironmentObject var app: AppModel
   let call: Bool
   private var glass = GlassPreference()
-  private static let side: CGFloat = 86  // Pause sits on the string, this far right of the key
+  private static let side: CGFloat = 86  // Pause sits on the string, this far right of the key, and Mark as far left
   init(call: Bool) { self.call = call }
   var body: some View {
     let offer = app.offer, load = offer.flatMap { app.installs[$0.file] }, loading = load?.task != nil
@@ -340,7 +344,7 @@ struct Dock: View {
             .font(.ui(13, 600)).padding(.horizontal, 22).offset(y: -46).transition(.opacity).accessibilityHidden(true)
         }
         Key(offer: offer, loading: loading, failed: load?.error != nil)
-        if app.recorded { PauseButton().offset(x: Self.side).transition(.opacity) }
+        if app.recorded { MarkButton().offset(x: -Self.side).transition(.opacity); PauseButton().offset(x: Self.side).transition(.opacity) }
       }
       .frame(height: 128)
       Group {
@@ -457,6 +461,21 @@ struct PauseButton: View {
     .accessibilityLabel(paused ? "Finish recording" : "Pause recording")
     .help(paused ? "Finish this recording" : "Nothing is recorded until you resume")
     .overlay(alignment: .bottom) { Text(paused ? "Finish" : "Pause").font(.ui(13, 500)).fixedSize().offset(y: 20).accessibilityHidden(true).allowsHitTesting(false) }
+  }
+}
+
+/// Marks this moment as important, also in a pause. One press, and the button says that it worked.
+struct MarkButton: View {
+  @EnvironmentObject var app: AppModel
+  var body: some View {
+    let done = app.justMarked
+    Button { if NSApp.currentEvent?.type != .keyDown || NSApp.currentEvent?.isARepeat == false { app.mark() } } label: {
+      (done ? Icon.flagged : .flag).view(20).foregroundStyle(done ? Theme.primary.color : Theme.ink.color).frame(width: 44, height: 44)
+    }
+    .buttonStyle(Pill(kind: .soft, icon: true))
+    .accessibilityLabel("Mark this moment")
+    .help("Mark this moment as important, \(app.dictation.shortcuts[.mark]!.label) in any app")
+    .overlay(alignment: .bottom) { Text(done ? "Marked" : "Mark").font(.ui(13, 500)).fixedSize().offset(y: 20).accessibilityHidden(true).allowsHitTesting(false) }
   }
 }
 

@@ -83,8 +83,8 @@ import EarshotCore
         .init(color: far.color(a * 0.7), location: 0.9), .init(color: far.color(0), location: 1)]), startPoint: .zero, endPoint: CGPoint(x: w, y: 0))
     }
     let all = g
-    // the string ends at a button that sits on it, and goes on behind it
-    if let gap { g.clip(to: Path(ellipseIn: CGRect(x: cx + gap - 25, y: mid - 25, width: 50, height: 50)), options: .inverse) }
+    // the string ends at the buttons that sit on it, and goes on behind them
+    for x in gap.map({ [cx - $0, cx + $0] }) ?? [] { g.clip(to: Path(ellipseIn: CGRect(x: x - 25, y: mid - 25, width: 50, height: 50)), options: .inverse) }
     if still {
       g.stroke(Path { $0.move(to: CGPoint(x: 0, y: mid)); $0.addLine(to: CGPoint(x: w, y: mid)) }, with: paint(0.7), lineWidth: 1.5)
       for (i, dir) in [(0, 1.0), (1, -1.0)] where env[i] > 0.01 {
@@ -140,7 +140,7 @@ struct SoundString: NSViewRepresentable {
   let motion: StringMotion, rings: Bool
   var open = false  // on glass, the string goes on inside the ring
   var clearing: Double? = nil  // half the width of what sits on the string
-  var gap: Double? = nil  // where a second button sits on it, right of the middle
+  var gap: Double? = nil  // where more buttons sit on it, this far left and right of the middle
   private var canvas: StringCanvas { StringCanvas(motion: motion, rings: rings, open: open, clearing: clearing ?? (rings ? 46 : 100), gap: gap) }
   func makeNSView(context: Context) -> NSHostingView<StringCanvas> {
     let v = Quiet(rootView: canvas)

@@ -13,6 +13,12 @@ import EarshotCore
   var resuming = false { didSet { if resuming != oldValue { update() } } }  // the devices are opening again: not paused any more
   var dictating = false { didSet { if dictating != oldValue { mic = 0; update() } } }
   @Published var unread = false
+  private(set) var flagged = false  // a moment was marked just now
+  private var flagging: Task<Void, Never>?
+  func flag() {
+    flagging?.cancel(); flagged = true; tick()
+    flagging = Task { try? await Task.sleep(for: .seconds(1.6)); if !Task.isCancelled { flagged = false; tick() } }
+  }
   var alert = false { didSet { if alert != oldValue { pulse = alert && !still ? 12 : 0; update() } } }
   var still = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion { didSet { if still != oldValue { update() } } }
   var checkSilence: () -> Void = {}
@@ -61,10 +67,11 @@ import EarshotCore
     let raw = mode == .live ? max(muted ? 0 : me, others) : dictating ? mic : 0
     let level = still ? 0 : Int(min(1, sqrt(max(0, raw - 0.001) * 9)) * 12)
     // The picture changes with the voice only, never with the clock: the time is in the menu.
-    let key = "\(muted) \(face) \(pulse) \(still)" + (face == .live ? " \(level)" : "")
+    let flagged = flagged && face != .idle
+    let key = flagged ? "flag" : "\(muted) \(face) \(pulse) \(still)" + (face == .live ? " \(level)" : "")
     if key != last {
       last = key
-      image = face == .idle ? Self.ear : Self.draw(face, still ? Self.calm : level, pulse, muted: muted)
+      image = face == .idle ? Self.ear : flagged ? Self.draw(face, flagged: true) : Self.draw(face, still ? Self.calm : level, pulse, muted: muted)
     }
     let strength = face == .live || face == .dictating ? level : face == .file ? progress : 0
     if icon.face != face || icon.strength != strength {
@@ -104,7 +111,7 @@ import EarshotCore
     return image
   }()
   /// As narrow as other icons: macOS hides a wide item when the menu bar is nearly full. The time is in the menu.
-  static func draw(_ state: Face, _ level: Int = calm, _ pulse: Int = 0, muted: Bool = false) -> NSImage {
+  static func draw(_ state: Face, _ level: Int = calm, _ pulse: Int = 0, muted: Bool = false, flagged: Bool = false) -> NSImage {
     NSImage(size: NSSize(width: 26, height: 18), flipped: false) { rect in
       let urgent = state == .attention
       let color = urgent ? amber.blended(withFraction: (1 - cos(Double(pulse) * .pi / 3)) * 0.19, of: .white)! :
@@ -120,6 +127,7 @@ import EarshotCore
         s.draw(at: NSPoint(x: ((26 - s.size().width) / 2).rounded(), y: ((18 - s.size().height) / 2).rounded()))
       }
       let box = NSRect(x: 6, y: 2, width: 14, height: 14)
+      if flagged { symbol("flag.fill", box); return true }
       switch state {
       case .idle: break
       case .attention: write("!")
