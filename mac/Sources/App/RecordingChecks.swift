@@ -121,6 +121,7 @@ extension Director {
     await checkFollowing(expect)
     await checkResizing(expect)
     await checkPanels(expect)
+    await checkTyping(expect)
   }
 
   /// In the real window, where the room above and below the text is known only after the first layout.
@@ -377,6 +378,52 @@ extension Director {
     w.makeFirstResponder(nil); if !w.performKeyEquivalent(with: escape) { w.sendEvent(escape) }; await wait(0.1)
     expect(app.deleting == nil && app.sessions.contains { $0.id == sample.id }, "Escape cancels deletion wherever the focus is")
     app.delete(sample); app.dismissToast(); await wait(0.6); w.setFrame(old, display: false)
+  }
+
+  /// Keys typed into a name belong to the name. They are given to this window only, in the order the app gives them:
+  /// shortcuts first, then whoever has the keyboard. No key of whoever uses this Mac is read or sent.
+  func checkTyping(_ expect: (Bool, String) -> Void) async {
+    guard let w = window, let content = w.contentView else { return expect(false, "main window for typing a name") }
+    func wait(_ s: Double) async { try? await Task.sleep(for: .seconds(s)) }
+    func press(_ characters: String, _ code: UInt16) async {
+      for type in [NSEvent.EventType.keyDown, .keyUp] {
+        let e = NSEvent.keyEvent(with: type, location: .zero, modifierFlags: [], timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: w.windowNumber, context: nil, characters: characters, charactersIgnoringModifiers: characters, isARepeat: false, keyCode: code)!
+        if type == .keyUp || !(w.performKeyEquivalent(with: e) || NSApp.mainMenu?.performKeyEquivalent(with: e) == true) { w.sendEvent(e) }
+      }
+      await wait(0.06)
+    }
+    func fields(_ v: NSView) -> [NSTextField] { ((v as? NSTextField).map { $0.isEditable ? [$0] : [] } ?? []) + v.subviews.flatMap(fields) }
+    let old = w.frame
+    w.setContentSize(NSSize(width: 960, height: 740))
+    // with sound, so that Return could also mean "Play from Selection"; the file is not there, so nothing can be heard
+    var sample = Session(kind: .dictation, title: "Old", me: [Word(text: "Hello", start: 0, end: 1)])
+    sample.files = RecordingFiles(me: URL(fileURLWithPath: "/tmp/earshot-no-sound.wav"), others: nil, duration: 1)
+    var name: String? { Store.read(app.root).first { $0.id == sample.id }?.title }
+    func type(_ keys: [(String, UInt16)]) async -> Bool {
+      guard let f = fields(content).first(where: { $0.stringValue == name }) else { return false }
+      w.makeFirstResponder(f); f.currentEditor()?.selectAll(nil); await wait(0.1)
+      for k in keys { await press(k.0, k.1) }
+      await wait(0.4)
+      return true
+    }
+    // A, Space, b, c, Delete, Left, Z, Return; then Persian with a space; then a letter and Escape
+    let latin: [(String, UInt16)] = [("A", 0), (" ", 49), ("b", 11), ("c", 8), ("\u{7f}", 51), ("\u{f702}", 123), ("Z", 6), ("\r", 36)]
+    let persian: [(String, UInt16)] = [("س", 1), (" ", 49), ("ب", 3), ("\r", 36)], dropped: [(String, UInt16)] = [("x", 7), ("\u{1b}", 53)]
+    app.adopt(sample); await wait(0.6)
+    for (keys, wanted) in [(latin, "A Zb"), (persian, "س ب"), (dropped, "س ب")] {
+      app.renaming = sample.id; await wait(0.4)
+      let found = await type(keys)
+      expect(found && name == wanted && app.renaming == nil && app.page.session?.id == sample.id && app.deleting == nil && app.player.playing == nil, "the name above the transcript takes Space, Delete, an arrow, Return and Escape as any text field: \(name ?? "-") for \(wanted)")
+    }
+    app.rename(sample.id, "Old"); app.show(nil); app.open(.history); await wait(0.8)
+    for (keys, wanted) in [(latin, "A Zb"), (persian, "س ب"), (dropped, "س ب")] {
+      HistoryList.rename?(sample.id); await wait(0.4)
+      let found = await type(keys)
+      expect(found && name == wanted && app.panel == .history && app.page.session == nil && app.deleting == nil, "and so does the name in the list of transcripts, which neither opens nor asks to delete: \(name ?? "-") for \(wanted)")
+    }
+    app.open(nil); app.deleting = nil
+    if let s = app.sessions.first(where: { $0.id == sample.id }) { app.delete(s) }; app.dismissToast(); app.show(nil); await wait(0.6)
+    w.setFrame(old, display: false)
   }
 
   private func checkScroll(_ expect: (Bool, String) -> Void) async {

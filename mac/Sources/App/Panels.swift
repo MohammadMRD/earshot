@@ -191,7 +191,9 @@ struct TranscriptTitle: View {
     if editing { editing = false }
   }
   var body: some View {
-    let direction: LayoutDirection = hasArabic(editing ? name : session.name) ? .rightToLeft : .leftToRight
+    // By the name there is, not the one being typed: a text field whose alignment changes gives up its editing, so the
+    // first Persian letter in an English name ended the renaming.
+    let direction: LayoutDirection = hasArabic(session.name) ? .rightToLeft : .leftToRight
     Text(session.name).lineLimit(1).truncationMode(.middle).environment(\.layoutDirection, direction)
       .opacity(editing ? 0 : 1)
       .frame(maxWidth: hugs && !editing ? nil : .infinity, alignment: .leading)
@@ -254,9 +256,11 @@ struct HistoryList: View {
   @EnvironmentObject var app: AppModel
   @State private var query = ""
   @Binding var renaming: UUID?
+  @MainActor static var rename: ((UUID) -> Void)?  // for the checks: what "Rename" in a row's menu does
   var body: some View {
     let q = fold(query), shown = q.isEmpty ? app.sessions : app.sessions.filter { fold($0.name + " " + plain($0.me) + " " + plain($0.others)).contains(q) }
     SearchField(hint: "Search transcripts", text: $query)
+      .onAppear { if Launch.has("--check") { Self.rename = { renaming = $0 } } }
     ScrollView {
       LazyVStack(alignment: .leading, spacing: 2) {
         ForEach(Self.days(shown), id: \.name) { day in
@@ -350,8 +354,9 @@ struct HistoryList: View {
       .onHover { over = $0 }.animation(.easeOut(duration: 0.15), value: over)
       .onChange(of: app.deleting?.id) { old, new in if old == s.id && new == nil { here = true } }
       .focusable(renaming != s.id).focused($here)  // arrows or Tab move here; Return opens, Delete deletes
-      .onKeyPress(keys: [.return, .space]) { _ in guard here else { return .ignored }; app.show(s); return .handled }
-      .onKeyPress(keys: [.delete]) { k in guard here, !live, k.modifiers.isEmpty else { return .ignored }; app.deleting = s; return .handled }
+      // `here` is also true while the name field inside the row has the keyboard: then every key is the name's
+      .onKeyPress(keys: [.return, .space]) { _ in guard here, renaming != s.id else { return .ignored }; app.show(s); return .handled }
+      .onKeyPress(keys: [.delete]) { k in guard here, renaming != s.id, !live, k.modifiers.isEmpty else { return .ignored }; app.deleting = s; return .handled }
       .accessibilityElement(children: .contain).accessibilityLabel(s.name).accessibilityAddTraits(.isButton)
       .accessibilityAction { app.show(s) }.accessibilityAction(named: "Rename") { renaming = s.id }.accessibilityAction(named: "Delete") { if !live { app.deleting = s } }
       .contextMenu { TranscriptActions(s: s) { renaming = s.id } }
