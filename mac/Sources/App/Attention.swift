@@ -24,8 +24,11 @@ struct AttentionCard: View {
     }
     .foregroundStyle(Theme.ink.color).padding(.leading, 18).padding(.trailing, 10).padding(.top, 8).padding(.bottom, 16)
     .frame(width: 360).modifier(FloatingCard(radius: 20))
-    .fixedSize()
+    .fixedSize().padding(glass.enabled ? Self.room : 0)
   }
+  static let room: CGFloat = 28  // around the glass, for its shadow
+  private var glass = GlassPreference()
+  init(notice: Notice, close: @escaping () -> Void) { self.notice = notice; self.close = close }
 }
 
 final class AttentionWindow: NSPanel {
@@ -39,10 +42,11 @@ final class AttentionWindow: NSPanel {
   }
   func show(_ notice: Notice, close: @escaping () -> Void) {
     guard let screen = NSScreen.main?.visibleFrame else { return }
-    let view = Hosting(rootView: AttentionCard(notice: notice, close: close))
+    let view = Hosting(rootView: AttentionCard(notice: notice, close: close)), room = GlassPreference.now ? AttentionCard.room : 0
+    hasShadow = room == 0  // glass brings its own, and macOS would frame that one with a line
     contentView = view
     let size = view.fittingSize
-    setFrame(NSRect(x: screen.maxX - size.width - 16, y: screen.maxY - size.height - 12, width: size.width, height: size.height), display: true)
+    setFrame(NSRect(x: screen.maxX - size.width - 16 + room, y: screen.maxY - size.height - 12 + room, width: size.width, height: size.height), display: true)
     if Launch.has("--check") || Launch.shots != nil { return }
     alphaValue = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion ? 1 : 0
     orderFrontRegardless()

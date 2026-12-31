@@ -9,6 +9,7 @@ import EarshotCore
   enum Mode: Equatable { case idle, live(call: Bool), busy, progress(Double) }
   @Published private(set) var awake = false
   @Published private(set) var redraw = 0
+  @Published var slow = false  // out of focus behind a panel, where every picture is also blurred
   var mode = Mode.idle { didSet { if mode != oldValue { wake() } } }
   var still = false { didSet { if still != oldValue { hist = Self.flat; env = [0, 0]; busy = 0; mix = 0; wake() } } }
   var visible = true { didSet { if visible != oldValue { visible ? wake() : (awake = false) } } }
@@ -69,7 +70,7 @@ import EarshotCore
     if case .progress(let p) = mode { shown = p; fill = 1 } else { fill = 0 }
   }
 
-  func draw(_ g: inout GraphicsContext, _ size: CGSize, _ scheme: ColorScheme, rings: Bool, clearing: Double) {
+  func draw(_ g: inout GraphicsContext, _ size: CGSize, _ scheme: ColorScheme, rings: Bool, open: Bool, clearing: Double) {
     let w = size.width, h = size.height, mid = h / 2, cx = w / 2
     width = w
     let line = Theme.string.rgb(scheme), voice = Theme.primary.rgb(scheme)
@@ -124,7 +125,7 @@ import EarshotCore
       func disc(_ r: Double) -> Path { Path(ellipseIn: CGRect(x: cx - r, y: mid - r, width: 2 * r, height: 2 * r)) }
       g.fill(disc(44 * (1 + e * 0.62)), with: .color(lead.color(0.2)))
       let bezel = disc(52 * (1 + e * 0.16))
-      g.fill(bezel, with: .color(Theme.background.rgb(scheme).color()))
+      if !open { g.fill(bezel, with: .color(Theme.background.rgb(scheme).color())) }
       g.stroke(bezel, with: .color(line.color(0.25)), lineWidth: 1)
     }
   }
@@ -133,25 +134,26 @@ import EarshotCore
 /// In a hosting view of its own: otherwise SwiftUI would walk the whole window's view tree for every frame.
 struct SoundString: NSViewRepresentable {
   let motion: StringMotion, rings: Bool
+  var open = false  // on glass, the string goes on inside the ring
   var clearing: Double? = nil  // half the width of what sits on the string
-  private var canvas: StringCanvas { StringCanvas(motion: motion, rings: rings, clearing: clearing ?? (rings ? 46 : 100)) }
+  private var canvas: StringCanvas { StringCanvas(motion: motion, rings: rings, open: open, clearing: clearing ?? (rings ? 46 : 100)) }
   func makeNSView(context: Context) -> NSHostingView<StringCanvas> {
     let v = Quiet(rootView: canvas)
     v.sizingOptions = []; v.setAccessibilityElement(false)
     return v
   }
-  func updateNSView(_ v: NSHostingView<StringCanvas>, context: Context) { if v.rootView.rings != rings || v.rootView.clearing != canvas.clearing { v.rootView = canvas } }
+  func updateNSView(_ v: NSHostingView<StringCanvas>, context: Context) { if v.rootView.rings != rings || v.rootView.open != open || v.rootView.clearing != canvas.clearing { v.rootView = canvas } }
   private final class Quiet: NSHostingView<StringCanvas> { override func hitTest(_ p: NSPoint) -> NSView? { nil } }  // clicks go to the key
 }
 struct StringCanvas: View {
   @ObservedObject var motion: StringMotion
-  let rings: Bool, clearing: Double
+  let rings: Bool, open: Bool, clearing: Double
   @Environment(\.colorScheme) private var scheme
   var body: some View {
-    TimelineView(.animation(minimumInterval: StringMotion.step, paused: !motion.awake)) { time in
+    TimelineView(.animation(minimumInterval: motion.slow ? 1.0 / 15 : StringMotion.step, paused: !motion.awake)) { time in
       Canvas { g, size in
         motion.advance(to: time.date)
-        motion.draw(&g, size, scheme, rings: rings, clearing: clearing)
+        motion.draw(&g, size, scheme, rings: rings, open: open, clearing: clearing)
       }
     }
     .accessibilityHidden(true).ignoresSafeArea()

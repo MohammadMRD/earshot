@@ -118,7 +118,48 @@ extension Director {
     await checkSessions(expect)
     await checkNext(expect)
     await checkScroll(expect)
+    await checkFollowing(expect)
     await checkPanels(expect)
+  }
+
+  /// In the real window, where the room above and below the text is known only after the first layout.
+  func checkFollowing(_ expect: (Bool, String) -> Void) async {
+    func wait(_ s: Double) async { try? await Task.sleep(for: .seconds(s)) }
+    guard let w = window, let content = w.contentView else { return expect(false, "main window for the live transcript") }
+    let old = w.frame, core = app.core as! FakeCore, words = (0..<400).map { Word(text: "word\($0)", start: Double($0), end: Double($0) + 0.5) }
+    w.setContentSize(NSSize(width: 960, height: 740)); app.page.guess.visible = true
+    app.prefs.set(true, forKey: "primedMic"); FakeCore.mute = true
+    await app.record(); core.latest!.send(.started); await wait(0.8)
+    for part in 0..<4 { core.latest!.send(.commit(.me, Array(words[part * 100..<(part + 1) * 100]))); await wait(0.25) }
+    let text = content.words, scroll = text?.enclosingScrollView as? TranscriptScroll
+    func hidden() -> CGFloat { guard let text, let scroll else { return .infinity }; return text.frame.height - scroll.contentView.bounds.minY - (scroll.bounds.height - scroll.contentInsets.bottom) }
+    expect(scroll?.following == true && scroll?.offersJump == false && abs(hidden()) < 1, "a new recording follows its newest words, clear of the controls")
+    app.say("Something above.", priority: .quiet); core.latest!.send(.commit(.me, words)); await wait(0.6)
+    expect(scroll?.following == true && abs(hidden()) < 1, "also when a message appears above")
+    app.dismissNotice(); await wait(0.6); w.setContentSize(NSSize(width: 700, height: 600)); await wait(0.5)
+    expect(scroll?.following == true && abs(hidden()) < 1, "and in a smaller window")
+    guard let text, let scroll else { return }
+    // Reading back: whatever comes and goes, no line moves.
+    scroll.contentView.scroll(to: NSPoint(x: 0, y: scroll.contentView.bounds.minY - 500)); scroll.reflectScrolledClipView(scroll.contentView); await wait(0.3)
+    let index = text.characterIndexForInsertion(at: NSPoint(x: 60, y: scroll.contentView.bounds.minY + 260))
+    func place() -> CGFloat { text.firstRect(forCharacterRange: NSRange(location: index, length: 1), actualRange: nil).midY }
+    let at = place(); var most: CGFloat = 0
+    for step in 0..<8 {
+      switch step {
+      case 1: app.say("Something above.", priority: .quiet)
+      case 3: app.dismissNotice()
+      case 4: app.open(.history)
+      case 5: app.open(nil)
+      case 6: app.renaming = app.page.session?.id
+      case 7: app.renaming = nil
+      default: break
+      }
+      core.latest!.send(.commit(.me, Array(words.prefix(40)))); core.latest!.send(.partial(.me, open: Array(words.prefix(5)), tail: []))
+      for _ in 0..<12 { await wait(0.04); most = max(most, abs(place() - at)) }
+    }
+    expect(!scroll.following && scroll.offersJump && most < 1, "reading back, no line moves while words, a message, a panel and a name come and go")
+    FakeCore.mute = false; await app.stop(); w.setFrame(old, display: false)
+    for s in app.sessions { app.delete(s) }; app.dismissToast(); app.show(nil); app.prefs.removeObject(forKey: "primedMic"); await wait(0.4)
   }
 
   /// After a meeting, one press of the record key begins another transcript from nothing.
@@ -359,6 +400,29 @@ extension Director {
     s = Session(kind: .file, me: words); show(); expect(v.following && abs(y-bottom) < 1, "file starts following")
     scroll(y-5); show(); expect(!v.following && v.offersJump, "file can pause too")
     show(false); expect(!v.offersJump, "no arrow in a finished transcript")
+    // the header and the controls float over the text
+    let above = 116.0, below = 190.0
+    let box = NSView(frame: NSRect(x: 0, y: 0, width: 640, height: 600)); box.addSubview(v)
+    v.text.still = true; size(640, 600); show(); v.resumeFollowing(); v.clear(above, below); v.layoutSubtreeIfNeeded()
+    var lowest: CGFloat { v.text.frame.height - y }
+    expect(v.following && abs(lowest - (600 - below)) < 1, "the newest words stay above the controls")
+    s.me += words.prefix(30); show(); expect(v.following && abs(lowest - (600 - below)) < 1, "also as more arrive")
+    scroll(y - 90); let line = v.text.anchor(at: y + above)!
+    v.clear(above + 60, below); v.layoutSubtreeIfNeeded()
+    expect(!v.following && abs(v.text.offset(for: line)! - y - above) < 1, "a message above moves no line while reading")
+    v.clear(above, below)
+    let arrow = v.subviews.first { $0 is NSButton }!
+    expect(!arrow.isHidden && arrow.frame.maxY <= 600 - below && arrow.frame.minY > above, "the arrow sits above the controls")
+    func hit(_ x: CGFloat, _ y: CGFloat) -> NSView? { v.hitTest(v.convert(NSPoint(x: x, y: y), to: box)) }
+    expect(hit(320, 300) === v.text && hit(320, 40) == nil && hit(320, 560) == nil && hit(arrow.frame.midX, arrow.frame.midY) === arrow, "clicks reach the text only where nothing floats over it")
+    v.text.still = false; v.resumeFollowing(); try? await Task.sleep(for: .seconds(0.35)); expect(abs(lowest - (600 - below)) < 1, "and leads back above them")
+    s = Session(kind: .dictation, me: words); show(false); expect(abs(y + above) < 1, "a transcript opens with its first line below the header")
+    v.clear(above + 60, below); expect(abs(y + above + 60) < 1, "and stays below it when a message appears")
+    let find = NSMenuItem(); find.tag = NSTextFinder.Action.showFindInterface.rawValue; v.text.performTextFinderAction(find)
+    expect(v.isFindBarVisible && abs(y + v.contentView.contentInsets.top) < 1 && y < -above - 70, "the find bar covers no line either")
+    find.tag = NSTextFinder.Action.hideFindInterface.rawValue; v.text.performTextFinderAction(find)
+    scroll(900); v.clear(above, below); expect(abs(y - 900) < 1, "in the middle nothing jumps")
+    scroll(bottom + below); expect(abs(lowest - (600 - below)) < 1, "its last line can be scrolled clear of the controls")
   }
 }
 

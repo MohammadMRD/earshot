@@ -7,6 +7,10 @@ struct RootView: View {
   @Environment(\.accessibilityReduceMotion) private var still
   @State private var dropping = false
   @State private var toast = CGRect.zero
+  @State private var height = CGFloat(740)
+  @State private var clear = EdgeInsets()  // what floats over the transcript above and below
+  private var glass = GlassPreference()
+  init(page: Page) { self.page = page }
 
   var body: some View {
     GeometryReader { box in
@@ -17,23 +21,34 @@ struct RootView: View {
         VStack(spacing: 0) {
           Header(wide: box.size.width >= 900)
           Notices()
-          if blank { Opening(size: box.size).frame(maxHeight: .infinity) } else { SessionView(page: page, wide: box.size.width >= 700, still: still, toast: toast) }
+          if blank { Opening(size: box.size).frame(maxHeight: .infinity) } else { SessionView(page: page, wide: box.size.width >= 700, still: still, toast: toast, height: box.size.height, clear: $clear) }
           Dock(call: page.session?.kind == .call)
             .background(alignment: .top) {
-              if !blank { LinearGradient(colors: [Theme.background.color.opacity(0), Theme.background.color], startPoint: .top, endPoint: .bottom).frame(height: 40).offset(y: -40).allowsHitTesting(false) }
+              if !blank, !glass.enabled { LinearGradient(colors: [Theme.background.color.opacity(0), Theme.background.color], startPoint: .top, endPoint: .bottom).frame(height: 40).offset(y: -40).allowsHitTesting(false) }
             }
-            .background(Theme.background.color)
+            .background(glass.enabled ? .clear : Theme.background.color)
           if blank { Color.clear.frame(height: box.size.height * 0.11) }  // the dock sinks to the edge when text arrives
         }
+        .background { if glass.enabled, !blank {
+          // Under everything that floats, and fading a little there so that the glass and what is between stay readable.
+          TranscriptText(page: page, guess: page.guess, player: app.player, still: still, toast: toast, clear: clear)
+            .mask { VStack(spacing: 0) {
+              LinearGradient(stops: [.init(color: .clear, location: 0.52), .init(color: .black.opacity(0.16), location: 0.9), .init(color: .black, location: 1)], startPoint: .top, endPoint: .bottom).frame(height: clear.top)
+              Color.black
+              LinearGradient(stops: [.init(color: .black, location: 0), .init(color: .black.opacity(0.6), location: 0.5), .init(color: .clear, location: 0.88)], startPoint: .top, endPoint: .bottom).frame(height: clear.bottom)
+            } }
+            .transition(.opacity)
+        } }
+        .modifier(Haze(on: app.panel != nil || app.deleting != nil))
         .covered(covered)
         Toasts()
           .onGeometryChange(for: CGRect.self) { g in
             let r = g.frame(in: .named("window"))
             return CGRect(x: r.minX, y: box.size.height - r.maxY, width: r.width, height: r.height)
           } action: { toast = $0 }
-          .padding(.horizontal, 24).padding(.bottom, blank ? 20 : 178).frame(maxHeight: .infinity, alignment: .bottom)
+          .padding(.horizontal, 24).padding(.bottom, blank ? 20 : glass.enabled ? 208 : 178).frame(maxHeight: .infinity, alignment: .bottom)
           .covered(covered)
-        Panels(size: box.size).covered(blocked || app.panel == nil)
+        Panels(size: box.size).modifier(Haze(on: app.deleting != nil)).covered(blocked || app.panel == nil)
         if dropping { DropHint() }
         if let s = app.deleting {
           DeleteQuestion(session: s).transition(still ? .opacity : .opacity.combined(with: .scale(scale: 0.98)))
@@ -42,11 +57,13 @@ struct RootView: View {
       .coordinateSpace(name: "window")
       .animation(still ? .easeOut(duration: 0.15) : Theme.panel, value: app.deleting?.id)
     }
-    .background(Theme.background.color)
+    .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { height = $0 }
+    .background { if glass.enabled { Depth(blank: page.session == nil, height: height) } else { Theme.background.color } }
     .foregroundStyle(Theme.ink.color).font(.ui(14)).tint(Theme.string.color)
     .ignoresSafeArea()
     .frame(minWidth: 480, minHeight: 560)
     .onAppear { app.string.still = still; app.bar.still = still }.onChange(of: still) { app.string.still = still; app.bar.still = still }
+    .onChange(of: glass.enabled && (app.panel != nil || app.deleting != nil)) { app.string.slow = $1 }
     .background(WindowWatch { app.string.visible = $0; page.guess.visible = $0; if $0 { app.looked() } })
     .onDrop(of: [.fileURL], isTargeted: $dropping.animation(.easeOut(duration: 0.15))) { items in
       guard app.deleting == nil, app.panel == nil, let item = items.first else { return false }
@@ -54,6 +71,17 @@ struct RootView: View {
       return true
     }
     .fileImporter(isPresented: $app.importing, allowedContentTypes: AppModel.fileTypes) { if case .success(let url) = $0 { app.transcribe(url) } }
+  }
+}
+
+/// Out of focus while something lies on top. The glass above still finds shapes to bend.
+struct Haze: ViewModifier {
+  let on: Bool
+  private var glass = GlassPreference()
+  @Environment(\.accessibilityReduceMotion) private var still
+  init(on: Bool) { self.on = on }
+  func body(content: Content) -> some View {
+    content.blur(radius: on && glass.enabled ? Glass.haze : 0).animation(still ? nil : Theme.panel, value: on)
   }
 }
 
@@ -118,26 +146,24 @@ struct Header: View {
           Text(status).font(.ui(12.5, tabular: true)).foregroundStyle(Theme.muted.color).lineLimit(1).contentTransition(.opacity).animation(.easeOut(duration: 0.2), value: status)
         }
       }
+      .padding(.leading, glass.enabled ? 10 : 0).padding(.trailing, glass.enabled ? 16 : 0).frame(height: 42).modifier(Sheet(shape: Capsule()))
       .padding(.leading, 88)  // clear of the window buttons
       Spacer(minLength: 8)
-      if #available(macOS 26, *), glass.enabled {
-        GlassEffectContainer() { HStack(spacing: 2) { actions } }
-      } else { actions }
+      HStack(spacing: 2) { actions }.padding(glass.enabled ? 4 : 0).modifier(Sheet(shape: Capsule(), interactive: true))
+        .opacity(glass.enabled && app.panel != nil ? 0 : 1).animation(Theme.panel, value: app.panel == nil)  // the panel grows out of it
     }
-    .padding(.trailing, 14).frame(height: 54)
+    .padding(.trailing, glass.enabled ? 10 : 14).frame(height: glass.enabled ? 62 : 54)
   }
   private var glass = GlassPreference()
-  @Namespace private var navigation
+  init(wide: Bool) { self.wide = wide }
   @ViewBuilder private var actions: some View {
     nav("Open file", .fileHeadphone) { app.importing = true }.disabled(app.mode != .idle || !app.ready)
     nav("Transcripts", .rotateCcwClock) { app.open(.history) }
     nav("Settings", .settings) { app.openSettings() }
   }
-  @ViewBuilder private func nav(_ title: String, _ icon: Icon, _ act: @escaping () -> Void) -> some View {
-    let button = Button(action: act) { icon.label(title, wide: wide) }
-      .buttonStyle(WindowButton(fallback: Pill(tint: Theme.muted.color, icon: !wide))).help(title).accessibilityLabel(title)
-    if #available(macOS 26, *), glass.enabled { button.glassEffectUnion(id: "header", namespace: navigation) }
-    else { button }
+  private func nav(_ title: String, _ icon: Icon, _ act: @escaping () -> Void) -> some View {
+    Button(action: act) { icon.label(title, wide: wide) }
+      .buttonStyle(Pill(tint: glass.enabled ? nil : Theme.muted.color, icon: !wide)).help(title).accessibilityLabel(title)
   }
 }
 
@@ -176,38 +202,46 @@ struct SessionView: View {
   @EnvironmentObject var app: AppModel
   @ObservedObject var page: Page
   let wide: Bool, still: Bool
-  let toast: CGRect
+  let toast: CGRect, height: CGFloat
+  @Binding var clear: EdgeInsets
   @State private var copied = false
+  @Namespace private var bar
+  private var glass = GlassPreference()
+  init(page: Page, wide: Bool, still: Bool, toast: CGRect, height: CGFloat, clear: Binding<EdgeInsets>) {
+    self.page = page; self.wide = wide; self.still = still; self.toast = toast; self.height = height; _clear = clear
+  }
   var body: some View {
     if let s = page.session {
       VStack(spacing: 0) {
         HStack(spacing: 0) {
           VStack(alignment: .leading, spacing: 4) {
-            TranscriptTitle(session: s, editing: Binding(get: { app.renaming == s.id }, set: { app.renaming = $0 ? s.id : nil }))
+            TranscriptTitle(session: s, editing: Binding(get: { app.renaming == s.id }, set: { app.renaming = $0 ? s.id : nil }), hugs: glass.enabled)
               .id(s.id)
-            HStack(spacing: 10) {
-              if let l = s.lang { Text(langName(l)).fontWeight(.medium) }
-              Text(when(s.at)); if !page.live, s.duration > 0 { Text(clock(s.duration)) }
+            ViewThatFits(in: .horizontal) {
+              HStack(spacing: 10) { about(s) }
+              if glass.enabled { Text(when(s.at)) }
+              HStack(spacing: 10) { about(s) }
             }
             .font(.ui(13, tabular: true)).foregroundStyle(Theme.muted.color).lineLimit(1)
           }
+          .padding(.leading, glass.enabled ? 24 : 0).padding(.trailing, glass.enabled ? 18 : 0).frame(height: 50).modifier(Sheet(shape: Capsule()))
           Spacer(minLength: 8)
-          if !page.live, app.renaming != s.id {
-            Button { app.newRecording() } label: { Icon.plus.label("New") }
-              .buttonStyle(WindowButton(fallback: Pill(kind: .soft))).help("New recording").accessibilityLabel("New recording").disabled(app.dictation.busy)
-          }
-          if app.renaming != s.id { tools(s) }  // room for a long name
+          if app.renaming != s.id { side(s) }  // room for a long name
         }
-        .frame(maxWidth: 696).padding(.horizontal, 28).frame(height: 52).padding(.top, 6)
+        .frame(maxWidth: glass.enabled ? 744 : 696).padding(.horizontal, glass.enabled ? 12 : 28).frame(height: 52).padding(.top, glass.enabled ? 2 : 6)
         if let gap = s.missing, !page.live {
           HStack(spacing: 12) {
             Text("The text is incomplete: \(clock(max(1, gap))) of sound was not written yet. The recording is safe.").font(.ui(14)).lineSpacing(3).fixedSize(horizontal: false, vertical: true).frame(maxWidth: .infinity, alignment: .leading)
             Button("Finish the text") { app.finishText() }.buttonStyle(Pill(kind: .filled)).fixedSize()
           }
-          .padding(.leading, 16).padding([.trailing, .vertical], 8).background(Theme.secondary.color, in: RoundedRectangle(cornerRadius: 18)).frame(maxWidth: 712).padding(.horizontal, 18).padding(.vertical, 4)
+          .padding(.leading, 16).padding([.trailing, .vertical], 8).background(glass.enabled ? .clear : Theme.secondary.color, in: RoundedRectangle(cornerRadius: 18)).modifier(Sheet(shape: RoundedRectangle(cornerRadius: 18))).frame(maxWidth: 712).padding(.horizontal, 18).padding(.vertical, 4)
         }
         ZStack(alignment: .top) {
-          TranscriptText(page: page, guess: page.guess, player: app.player, still: still, toast: toast)
+          if glass.enabled {  // the text itself lies under the whole window
+            Color.clear.allowsHitTesting(false).onGeometryChange(for: EdgeInsets.self) {
+              let r = $0.frame(in: .named("window")); return EdgeInsets(top: r.minY, leading: 0, bottom: max(0, height - r.maxY), trailing: 0)
+            } action: { clear = $0 }
+          } else { TranscriptText(page: page, guess: page.guess, player: app.player, still: still, toast: toast) }
           if s.isEmpty, !page.live, s.missing == nil { Text("No speech recognized.").font(.ui(17)).foregroundStyle(Theme.muted.color).padding(.top, 24) }
         }
       }
@@ -218,16 +252,39 @@ struct SessionView: View {
     let time = d.formatted(date: .omitted, time: .shortened)
     return Calendar.current.isDateInToday(d) ? "Today, \(time)" : "\(d.formatted(.dateTime.month(.abbreviated).day().year())), \(time)"
   }
+  @ViewBuilder private func about(_ s: Session) -> some View {
+    if let l = s.lang { Text(langName(l)).fontWeight(.medium) }
+    Text(when(s.at)); if !page.live, s.duration > 0 { Text(clock(s.duration)) }
+  }
+  /// New and the tools: two drops of glass, one while there is only the menu.
+  @ViewBuilder private func side(_ s: Session) -> some View {
+    let new = Button { app.newRecording() } label: { Icon.plus.label("New", wide: wide || !glass.enabled) }.help("New recording").accessibilityLabel("New recording").disabled(app.dictation.busy)
+    if #available(macOS 26, *), glass.enabled {
+      GlassEffectContainer(spacing: 12) {
+        HStack(spacing: 8) {
+          if !page.live { new.buttonStyle(Pill(icon: !wide)).fixedSize().padding(4).modifier(Sheet(shape: Capsule(), interactive: true)).glassEffectID("new", in: bar) }
+          HStack(spacing: 0) { tools(s) }.fixedSize().padding(4).modifier(Sheet(shape: Capsule(), interactive: true)).glassEffectID("tools", in: bar)
+        }
+      }
+      .animation(still ? nil : Theme.sink, value: page.live)
+      .opacity(app.panel == nil ? 1 : 0).animation(Theme.panel, value: app.panel == nil)
+    } else {
+      if !page.live { new.buttonStyle(Pill(kind: .soft)) }
+      tools(s)
+    }
+  }
   @ViewBuilder private func tools(_ s: Session) -> some View {
-    let quiet = Pill(tint: Theme.muted.color, icon: !wide)
+    let tint = glass.enabled ? nil : Theme.muted.color, quiet = Pill(tint: tint, icon: !wide)
     Group {
       if !page.live, s.files != nil { PlayButton(player: app.player, wide: wide) }
       if !page.live, !s.isEmpty {
+        let wide = wide && !glass.enabled  // the glass leaves the room to the name
         Button { app.copy(s); copied = true; Task { try? await Task.sleep(for: .seconds(1.6)); copied = false } } label: {
           (copied ? Icon.check : .copy).label(copied ? "Copied" : "Copy", wide: wide)
         }
-        ShareLink(item: s.text) { Icon.share.label("Share", wide: wide) }
-        Button { app.export(s) } label: { Icon.download.label("Save text", wide: wide) }
+        .buttonStyle(Pill(tint: tint, icon: !wide)).help("Copy")
+        ShareLink(item: s.text) { Icon.share.label("Share", wide: wide) }.buttonStyle(Pill(tint: tint, icon: !wide)).help("Share")
+        Button { app.export(s) } label: { Icon.download.label("Save text", wide: wide) }.buttonStyle(Pill(tint: tint, icon: !wide)).help("Save text")
       }
       More(s: s) { app.renaming = s.id }
     }
@@ -249,11 +306,13 @@ struct PlayButton: View {
 struct Dock: View {
   @EnvironmentObject var app: AppModel
   let call: Bool
+  private var glass = GlassPreference()
+  init(call: Bool) { self.call = call }
   var body: some View {
     let offer = app.offer, load = offer.flatMap { app.installs[$0.file] }, loading = load?.task != nil
     VStack(spacing: 0) {
       ZStack {
-        SoundString(motion: app.string, rings: offer == nil)
+        SoundString(motion: app.string, rings: offer == nil, open: glass.enabled)
         if call, app.mode == .live {
           HStack { Text("Others").foregroundStyle(Theme.string.color); Spacer(); Text(app.muted ? "Your microphone is off" : "Me").foregroundStyle(Theme.danger.color) }
             .font(.ui(13, 600)).padding(.horizontal, 22).offset(y: -46).transition(.opacity).accessibilityHidden(true)
@@ -267,7 +326,8 @@ struct Dock: View {
       }
       .frame(height: offer == nil ? 44 : 84, alignment: .top)
     }
-    .padding(.bottom, 12)
+    .padding(.bottom, glass.enabled ? 6 : 12)
+    .modifier(Sheet(shape: RoundedRectangle(cornerRadius: 34))).frame(maxWidth: glass.enabled ? 744 : nil).padding(glass.enabled ? 12 : 0)
   }
 }
 
@@ -341,16 +401,17 @@ struct MicButton: View {
       (off ? Icon.micOff : .mic).view(22)
         .frame(width: 44, height: 44)
     }
-    .buttonStyle(WindowButton(fallback: Pill(kind: off ? .filled : .soft, icon: true)))
+    .buttonStyle(Pill(kind: off ? .filled : .soft, icon: true))
     .accessibilityLabel(app.micCommand).help("Only stops Earshot. Your call still hears you.")
   }
 }
 
 struct Controls: View {
   @EnvironmentObject var app: AppModel
+  @Environment(\.onGlass) private var onGlass
   var body: some View {
     let idle = app.mode == .idle
-    HStack(spacing: 0) {
+    HStack(spacing: onGlass ? 4 : 0) {
       HStack(spacing: 0) {
         SourceMenu()
         if idle && app.callApp != nil { MicButton(off: app.startMuted) }
@@ -368,7 +429,7 @@ struct Controls: View {
       LanguageMenu().frame(maxWidth: .infinity, alignment: .trailing).opacity(idle ? 1 : 0).disabled(!idle)
     }
     .animation(.easeOut(duration: 0.25), value: idle)
-    .frame(maxWidth: 720).padding(.horizontal, 14).frame(height: 44)
+    .frame(maxWidth: 720).padding(.horizontal, onGlass ? 8 : 14).frame(height: 44)
   }
 }
 struct Elapsed: View {
@@ -463,8 +524,9 @@ struct Notices: View {
           .id(n.id).transition(.opacity.combined(with: .offset(y: -12)).combined(with: .scale(scale: 0.98)))
       }
     }
-    .frame(maxWidth: 712).padding(.horizontal, 18)
+    .frame(maxWidth: glass.enabled ? 744 : 712).padding(.horizontal, glass.enabled ? 12 : 18).padding(.bottom, glass.enabled && (app.notice != nil || !app.unsaved.isEmpty) ? 6 : 0)
   }
+  private var glass = GlassPreference()
   private func row(_ text: String, bad: Bool, _ actions: [(String, @MainActor () -> Void)], close: (() -> Void)?) -> some View {
     let words = Text(text).font(.ui(14)).lineSpacing(3).fixedSize(horizontal: false, vertical: true).frame(maxWidth: .infinity, alignment: .leading).padding(.vertical, 8)
     let buttons = HStack(spacing: 4) { ForEach(Array(actions.enumerated()), id: \.offset) { i, a in Button(a.0, action: a.1).buttonStyle(Pill(kind: i == 0 ? .filled : .ghost)) } }.fixedSize()
@@ -476,7 +538,8 @@ struct Notices: View {
       if let close { Button(action: close) { Icon.x.view() }.buttonStyle(Pill(icon: true)).accessibilityLabel("Dismiss message") }
     }
     .padding(.leading, 16).padding([.trailing, .vertical], 6)
-    .background(bad ? Theme.primary.color.opacity(0.14) : Theme.secondary.color, in: RoundedRectangle(cornerRadius: 18))
+    .background(bad ? Theme.primary.color.opacity(0.14) : glass.enabled ? .clear : Theme.secondary.color, in: RoundedRectangle(cornerRadius: 18))
+    .modifier(Sheet(shape: RoundedRectangle(cornerRadius: 18), wash: Glass.firm))
     .accessibilityElement(children: .contain)
   }
 }

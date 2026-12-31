@@ -20,11 +20,12 @@ struct TranscriptText: NSViewRepresentable {
   @ObservedObject var guess: Guess
   let player: Player
   let still: Bool, toast: CGRect
+  var clear = EdgeInsets()
   @Environment(\.isEnabled) private var enabled
 
   func makeNSView(context: Context) -> TranscriptScroll { TranscriptScroll(player: player) }
   func updateNSView(_ v: TranscriptScroll, context: Context) {
-    v.covered = !enabled; v.toast = toast
+    v.covered = !enabled; v.toast = toast; v.clear(clear.top, clear.bottom)
     // Commits also publish session changes. Catch up once when the window is visible again.
     guard !page.live || guess.visible else { return }
     v.text.still = still
@@ -52,8 +53,33 @@ final class TranscriptScroll: NSScrollView {
     }
   }
   var toast = CGRect.zero { didSet { if toast != oldValue { text.refreshPointer() } } }
+  /// With the find bar, which hangs below what floats above.
+  private var above: CGFloat { contentView.contentInsets.top }
+  /// The part between what floats above and below. Only there the transcript takes the pointer; it scrolls everywhere.
+  var open: NSRect {
+    let below = contentInsets.bottom
+    return NSRect(x: bounds.minX, y: bounds.minY + above, width: bounds.width, height: max(0, bounds.height - above - below))
+  }
+  func clear(_ top: CGFloat, _ below: CGFloat) {
+    guard contentInsets.top != top || contentInsets.bottom != below else { return }
+    keepStart { contentInsets = NSEdgeInsets(top: top, left: 0, bottom: below, right: 0) }
+    if anchor != nil { readingTop = self.top; anchor = text.anchor(at: y + above) }  // the lines stay where they are
+    text.refreshPointer(); needsLayout = true
+  }
+  override var isFindBarVisible: Bool {
+    get { super.isFindBarVisible }
+    set { keepStart { super.isFindBarVisible = newValue; tile() } }
+  }
+  /// Whoever is at the first line stays there when more or less floats over it. Elsewhere no line moves.
+  private func keepStart(_ change: () -> Void) {
+    let old = contentView.bounds.minY, start = !live && old <= 0.5 - above, was = changing
+    changing = true; change(); changing = was
+    move(start ? -above : max(-above, min(old, end)))
+  }
   override func hitTest(_ point: NSPoint) -> NSView? {
     guard !covered, !toast.contains(superview?.convert(point, to: nil) ?? point) else { return nil }
+    let p = convert(point, from: superview)
+    guard open.contains(p) || newest.frame.contains(p) || isFindBarVisible && findBarView?.frame.contains(p) == true || NSApp.currentEvent?.type == .scrollWheel else { return nil }
     return super.hitTest(point)
   }
   override func scrollWheel(with event: NSEvent) {
@@ -61,6 +87,7 @@ final class TranscriptScroll: NSScrollView {
   }
 
   private var rtl = false, live = false, changing = false, y: CGFloat = 0
+  private var placed = false  // before the first layout only macOS moves the text
   private var anchor: WordView.Anchor?, slide: Timer?
   private var lastWords = [Word]()
   /// A notice can move the top of the transcript as well as shorten it.
@@ -82,7 +109,7 @@ final class TranscriptScroll: NSScrollView {
   }
   required init?(coder: NSCoder) { fatalError() }
 
-  private var end: CGFloat { max(0, text.frame.height - contentView.bounds.height) }
+  private var end: CGFloat { max(-above, text.frame.height + contentInsets.bottom - contentView.bounds.height) }
   private func move(_ target: CGFloat) {
     let was = changing; changing = true
     if abs(contentView.bounds.minY - target) > 0.01 {
@@ -103,19 +130,19 @@ final class TranscriptScroll: NSScrollView {
   /// Only changes outside our text and geometry updates count as the reader moving it.
   override func reflectScrolledClipView(_ clip: NSClipView) {
     super.reflectScrolledClipView(clip)
-    guard live, !changing, clip === contentView, clip.bounds.minY != y else { return }
+    guard live, !changing, placed, clip === contentView, clip.bounds.minY != y else { return }
     let down = clip.bounds.minY > y
     y = clip.bounds.minY
     slide?.invalidate(); slide = nil
     following = down && y >= end - 0.5
-    readingTop = top; anchor = following ? nil : text.anchor(at: y)
+    readingTop = top; anchor = following ? nil : text.anchor(at: y + above)
     if following { newest.dot = false }
     button()
   }
   func readingUpward() {
     guard live, following, !changing else { return }
     slide?.invalidate(); slide = nil
-    following = false; readingTop = top; anchor = text.anchor(at: y); button()
+    following = false; readingTop = top; anchor = text.anchor(at: y + above); button()
   }
   override func setFrameOrigin(_ origin: NSPoint) {
     super.setFrameOrigin(origin)
@@ -132,12 +159,12 @@ final class TranscriptScroll: NSScrollView {
     super.layout()
     let w = contentSize.width
     if text.frame.width != w { text.setFrameSize(NSSize(width: w, height: text.frame.height)) }
-    text.fit(w)
+    text.fit(w); placed = placed || w > 0
     if live { position() }
     let box = contentView.frame
     let margin = max(17, (w - 696)/4 - 18)
     // above the fade over the last line, and above a message
-    newest.frame = NSRect(x: rtl ? box.minX + margin : box.maxX - margin - 36, y: max(box.minY, box.maxY - 80), width: 36, height: 36)
+    newest.frame = NSRect(x: rtl ? box.minX + margin : box.maxX - margin - 36, y: max(box.minY, box.maxY - (contentInsets.bottom > 0 ? contentInsets.bottom + 48 : 80)), width: 36, height: 36)
   }
   func show(_ s: Session?, partial: [Speaker: (open: [Word], tail: [Word])], live: Bool) {
     changing = true
@@ -155,16 +182,18 @@ final class TranscriptScroll: NSScrollView {
     } else if live, !following, words != lastWords, !words.isEmpty { newest.dot = true }
     lastWords = words
     button()
+    // macOS copies the picture of the whole visible text for every new word. Its default depth doubles that work, and these colours do not need it.
+    for l in text.layer?.sublayers ?? [] where l.contentsFormat != .RGBA8Uint { l.contentsFormat = .RGBA8Uint }
     if live || fresh || finish { position(ending: finish && !fresh) }
   }
   private func position(ending: Bool = false) {
     guard slide == nil, contentSize.width > 0 else { return }
     text.layoutManager?.ensureLayout(for: text.textContainer!)
     text.sizeToFit()
-    if following { move(live || ending ? end : 0) }
+    if following { move(live || ending ? end : -above) }
     else if let anchor, let offset = text.offset(for: anchor) {
       let shift = readingTop.flatMap { old in top.map { old - $0 } } ?? 0
-      move(offset + shift)
+      move(offset + shift - above)
     } else { move(y) }
   }
   @objc func resumeFollowing() {
@@ -392,7 +421,8 @@ final class WordView: NSTextView {
   // ---- words take ink: from the colour of the voice to that of the text ----
   private func beat() {
     guard clockwork == nil else { return }
-    clockwork = Timer.scheduledTimer(withTimeInterval: 1.0 / 30, repeats: true) { [weak self] _ in MainActor.assumeIsolated { self?.step() } }
+    // every step costs a copy of the visible text: enough of them for a soft change, no more
+    clockwork = Timer.scheduledTimer(withTimeInterval: 1.0 / 12, repeats: true) { [weak self] _ in MainActor.assumeIsolated { self?.step() } }
   }
   private func step() {
     let scheme: ColorScheme = effectiveAppearance.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua ? .dark : .light
@@ -407,7 +437,7 @@ final class WordView: NSTextView {
     var moving = !settling.isEmpty
     for i in marks.marks.indices {
       let on = marks.marks[i].range == lit.map(wordRange) || marks.marks[i].range == hover.map(wordRange)
-      let goal = on ? 1.0 : 0.0, a = marks.marks[i].alpha, next = abs(goal - a) < 0.04 || still ? goal : a + (goal - a) * 0.35
+      let goal = on ? 1.0 : 0.0, a = marks.marks[i].alpha, next = abs(goal - a) < 0.04 || still ? goal : a + (goal - a) * 0.65
       if next != a { marks.marks[i].alpha = next; moving = true; redraw(marks.marks[i].range) }
     }
     marks.marks.removeAll { $0.alpha == 0 }
@@ -475,7 +505,7 @@ final class WordView: NSTextView {
   }
   private func keepInView(_ r: NSRange) {
     let g = marks.glyphRange(forCharacterRange: r, actualCharacterRange: nil), box = marks.boundingRect(forGlyphRange: g, in: textContainer!)
-    if !visibleRect.insetBy(dx: 0, dy: 40).intersects(box) { scrollToVisible(box.insetBy(dx: 0, dy: -120)) }
+    if !visibleRect.intersection(scroll.map { convert($0.open, from: $0) } ?? visibleRect).insetBy(dx: 0, dy: 40).intersects(box) { scrollToVisible(box.insetBy(dx: 0, dy: -120)) }
   }
   /// From the selection, for the keyboard and the menu.
   func playSelection() { if playable, let i = word(at: selectedRange().location), case .word(_, let w, _, _) = placed[i].token { player.play(from: w.start) } }
@@ -494,8 +524,8 @@ final class WordView: NSTextView {
   }
   override func resetCursorRects() {
     guard let scroll, !scroll.covered else { return }
-    let area = visibleRect, cut = area.intersection(convert(scroll.toast, from: nil))
-    guard !cut.isEmpty else { return super.resetCursorRects() }
+    let area = visibleRect.intersection(convert(scroll.open, from: scroll)), cut = area.intersection(convert(scroll.toast, from: nil))
+    guard !cut.isEmpty else { return area == visibleRect ? super.resetCursorRects() : addCursorRect(area, cursor: .iBeam) }
     // A toast can stay until dismissed. Keep the exposed text selectable.
     for rect in [
       CGRect(x: area.minX, y: area.minY, width: area.width, height: cut.minY - area.minY),
@@ -506,7 +536,7 @@ final class WordView: NSTextView {
   }
   private func accepts(_ event: NSEvent) -> Bool {
     guard let scroll, !scroll.covered, !scroll.toast.contains(event.locationInWindow) else { return false }
-    return visibleRect.contains(convert(event.locationInWindow, from: nil))
+    return visibleRect.contains(convert(event.locationInWindow, from: nil)) && scroll.open.contains(scroll.convert(event.locationInWindow, from: nil))
   }
   override func mouseDown(with event: NSEvent) {
     guard accepts(event) else { return }

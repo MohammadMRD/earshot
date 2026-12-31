@@ -40,13 +40,15 @@ struct DeleteQuestion: View {
   @FocusState private var remove: Bool?
   @AccessibilityFocusState private var announced: Bool
   private let title = "Delete this transcript?"
+  private var glass = GlassPreference()
+  init(session: Session) { self.session = session }
   private var message: String {
     session.kind == .file ? "The text moves to the Trash. The audio or video file stays where it is." : "The text and its recording move to the Trash."
   }
   private func cancel() { app.deleting = nil }
   var body: some View {
     ZStack {
-      Backdrop(close: cancel).background(Color.black.opacity(0.38)).accessibilityHidden(true)
+      Backdrop(close: cancel).background(Color.black.opacity(glass.enabled ? 0.06 : 0.38)).accessibilityHidden(true)
       VStack(alignment: .leading, spacing: 10) {
         Text(title).font(.ui(19, 600)).accessibilityAddTraits(.isHeader)
         Text(session.name).font(.ui(15, 600)).lineLimit(2).environment(\.layoutDirection, hasArabic(session.name) ? .rightToLeft : .leftToRight)
@@ -60,7 +62,8 @@ struct DeleteQuestion: View {
         .padding(.top, 12)
       }
       .padding(24).frame(maxWidth: 384)
-      .background { RoundedRectangle(cornerRadius: 22).fill(Theme.card.color).shadow(color: Theme.shadow.opacity(0.32), radius: 24, y: 12) }
+      .modifier(Sheet(shape: RoundedRectangle(cornerRadius: 22)))
+      .background { if !glass.enabled { RoundedRectangle(cornerRadius: 22).fill(Theme.card.color).shadow(color: Theme.shadow.opacity(0.32), radius: 24, y: 12) } }
       .contentShape(RoundedRectangle(cornerRadius: 22))
       .accessibilityElement(children: .contain).accessibilityAddTraits(.isModal)
       .accessibilityLabel("Dialog. \(title) \(session.name). \(message)").accessibilityFocused($announced)
@@ -84,9 +87,12 @@ struct Panels: View {
   @State private var out = false
   @State private var renaming: UUID?
   @Environment(\.accessibilityReduceMotion) private var still
+  private var glass = GlassPreference()
+  init(size: CGSize) { self.size = size }
   var body: some View {
+    let far = min(440, size.width - 24) + 80, sheet = RoundedRectangle(cornerRadius: 26)
     ZStack(alignment: .trailing) {
-      Backdrop { app.open(nil) }.background(Color(red: 0.01, green: 0.06, blue: 0.055).opacity(out ? 0.45 : 0)).accessibilityHidden(true)
+      Backdrop { app.open(nil) }.background(Color(red: 0.01, green: 0.06, blue: 0.055).opacity(!out ? 0 : glass.enabled ? 0.04 : 0.45)).accessibilityHidden(true)
       if let p = card {
         let settings = Panel.settings.contains(p)
         VStack(alignment: .leading, spacing: 0) {
@@ -111,10 +117,12 @@ struct Panels: View {
           }
         }
         .frame(width: min(440, size.width - 24)).frame(maxHeight: .infinity, alignment: .top)
-        .background(Theme.card.color, in: RoundedRectangle(cornerRadius: 26)).clipShape(RoundedRectangle(cornerRadius: 26)).contentShape(RoundedRectangle(cornerRadius: 26))
-        .shadow(color: Theme.shadow.opacity(0.4), radius: 32, y: 18)
+        .background(glass.enabled ? .clear : Theme.card.color, in: sheet).clipShape(sheet).contentShape(sheet)
+        .modifier(Sheet(shape: sheet))
+        .shadow(color: glass.enabled ? .clear : Theme.shadow.opacity(0.4), radius: 32, y: 18)
         .padding(12).padding(.top, size.width < 560 ? 40 : 0)  // clear of the window buttons
-        .offset(x: out || still ? 0 : min(440, size.width - 24) + 80).opacity(still && !out ? 0 : 1)
+        .offset(x: out || still || glass.enabled ? 0 : far).opacity(!out && (still || glass.enabled) ? 0 : 1)
+        .scaleEffect(out || still || !glass.enabled ? 1 : 0.3, anchor: UnitPoint(x: 0.75, y: 0.04))  // on glass it grows out of the header buttons
         .accessibilityElement(children: .contain).accessibilityAddTraits(.isModal)
       }
     }
@@ -136,12 +144,13 @@ struct SearchField: View {
   let hint: String
   @Binding var text: String
   @FocusState private var focused: Bool
+  @Environment(\.onGlass) private var onGlass
   var body: some View {
     HStack(spacing: 8) {
       Icon.search.view().foregroundStyle(Theme.muted.color)
       TextField(hint, text: $text, prompt: Text(hint).foregroundStyle(Theme.muted.color)).textFieldStyle(.plain).font(.ui(15)).focused($focused)
     }
-    .padding(.horizontal, 14).frame(height: 40).background(Theme.secondary.color, in: Capsule())
+    .padding(.horizontal, 14).frame(height: 40).background(onGlass ? Theme.ink.color.opacity(0.08) : Theme.secondary.color, in: Capsule())
     .overlay(Capsule().strokeBorder(Theme.string.color, lineWidth: 1.5).opacity(focused ? 1 : 0))
     .padding(.horizontal, 18).padding(.top, 10).padding(.bottom, 8)
     .onAppear { if Launch.shots == nil { focused = true } }
@@ -170,6 +179,7 @@ struct TranscriptTitle: View {
   @EnvironmentObject var app: AppModel
   let session: Session
   @Binding var editing: Bool
+  var hugs = false  // its glass is as wide as the name
   @State private var name = ""
   @FocusState private var typing: Bool
 
@@ -184,7 +194,7 @@ struct TranscriptTitle: View {
     let direction: LayoutDirection = hasArabic(editing ? name : session.name) ? .rightToLeft : .leftToRight
     Text(session.name).lineLimit(1).truncationMode(.middle).environment(\.layoutDirection, direction)
       .opacity(editing ? 0 : 1)
-      .frame(maxWidth: .infinity, alignment: .leading)
+      .frame(maxWidth: hugs && !editing ? nil : .infinity, alignment: .leading)
       .contentShape(Rectangle())
       .onTapGesture { if !editing { editing = true } }
       .accessibilityAction(named: "Rename") { editing = true }
@@ -275,6 +285,7 @@ struct HistoryList: View {
     @State private var over = false
     @FocusState private var here: Bool
     @FocusState private var menu: Bool
+    @Environment(\.onGlass) private var onGlass
     /// In words, so that nobody takes it for a time of day.
     static func length(_ seconds: Double) -> String {
       let t = Int(seconds.rounded()), h = t / 3600, m = t % 3600 / 60
@@ -290,7 +301,7 @@ struct HistoryList: View {
         if s.kind == .call, let icon = s.app.flatMap({ name in AppIcon.named(name, app.apps) }) { Image(nsImage: icon).resizable().frame(width: 32, height: 32) }
         else {
           (s.kind == .call ? Icon.phone : s.kind == .file ? .fileHeadphone : .mic).view(17).foregroundStyle(Theme.string.color)
-            .frame(width: 27, height: 27).background(app.page.session?.id == s.id ? Theme.card.color : Theme.secondary.color, in: RoundedRectangle(cornerRadius: 7))
+            .frame(width: 27, height: 27).background(onGlass ? Theme.string.color.opacity(0.14) : app.page.session?.id == s.id ? Theme.card.color : Theme.secondary.color, in: RoundedRectangle(cornerRadius: 7))
             .frame(width: 32, height: 32)  // an app icon has the same margin
         }
       }
@@ -330,7 +341,7 @@ struct HistoryList: View {
           More(s: s) { renaming = s.id }.focused($menu).padding(.top, 3).padding(.trailing, 8)
         }
       }
-      .background(Theme.accent.color.opacity(open ? 1 : over ? 0.5 : 0), in: RoundedRectangle(cornerRadius: 16))
+      .background((onGlass ? Theme.ink.color.opacity(open ? 0.1 : over ? 0.05 : 0) : Theme.accent.color.opacity(open ? 1 : over ? 0.5 : 0)), in: RoundedRectangle(cornerRadius: 16))
       .overlay(RoundedRectangle(cornerRadius: 16).strokeBorder(Theme.string.color, lineWidth: 2).opacity(here && renaming != s.id ? 1 : 0))
       .contentShape(RoundedRectangle(cornerRadius: 16)).focusEffectDisabled()
       .onHover { over = $0 }.animation(.easeOut(duration: 0.15), value: over)
