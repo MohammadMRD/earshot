@@ -1,3 +1,4 @@
+import AppKit
 import AVFoundation
 import CoreAudio
 import Foundation
@@ -674,11 +675,14 @@ func boundedStop(_ core: LiveCore) async throws {
 
 /// Stands in for one device. Counts how many are open.
 final class Line: Device, @unchecked Sendable {
-    let open: Box<Int>, gate: DispatchSemaphore?
-    init(_ open: Box<Int>, hangs gate: DispatchSemaphore? = nil) { self.open = open; self.gate = gate; open.update { $0 += 1 } }
-    var heard: Double { captureTime() }
+    let open: Box<Int>, gate: DispatchSemaphore?, refuses: Bool, silent: Bool
+    /// `silent`: it delivers nothing, so it is replaced.
+    init(_ open: Box<Int>, hangs gate: DispatchSemaphore? = nil, refuses: Bool = false, silent: Bool = false) {
+        self.open = open; self.gate = gate; self.refuses = refuses; self.silent = silent; open.update { $0 += 1 }
+    }
+    var heard: Double { silent ? 0 : captureTime() }
     func takeLost() -> Int { 0 }
-    func stop() -> Bool { gate?.wait(); open.update { $0 -= 1 }; return true }
+    func stop() -> Bool { gate?.wait(); open.update { $0 -= 1 }; return !refuses }
 }
 /// Devices that hang while they open or close. Real ones are never touched.
 func hanging(_ core: LiveCore) async throws {
@@ -686,17 +690,18 @@ func hanging(_ core: LiveCore) async throws {
     let voice = [Float](repeating: 0.1, count: 1600)
     func sound(_ tracks: [Track]) { for t in tracks { t.writer.sync { t.append(voice, rate: 16000, at: t.origin) } } }
     /// Runs start() of the real device code with these devices. `hang`: the microphone hangs while it opens.
-    func record(_ log: Log, mics: Box<Int>, taps: Box<Int>, hang: DispatchSemaphore? = nil, closing: DispatchSemaphore? = nil, heard: Bool = false, asks: Box<Bool>? = nil, startTime: Double = 10) -> Task<DiskRecording, Error> {
+    func record(_ log: Log, mics: Box<Int>, taps: Box<Int>, hang: DispatchSemaphore? = nil, closing: DispatchSemaphore? = nil, heard: Bool = false, asks: Box<Bool>? = nil, tapHangs: DispatchSemaphore? = nil, refuses: Bool = false, silent: Bool = false, startTime: Double = 10) -> Task<DiskRecording, Error> {
         Task.detached {
             try DiskRecording(pool: core.pool, sides: Speaker.allCases, lang: "en", drainTime: 1, startTime: startTime, wait: 1, emit: { log.emit($0) }) { journal, emit in
                 Hardware(journal, selected: [], allowed: { asks?.get == true ? nil : true }, openMic: { _, _, _, _ in
                     if heard { sound([journal.tracks[.me]!]) }
                     hang?.wait()
                     if !heard { sound([journal.tracks[.me]!]) }
-                    return Line(mics, hangs: closing)
+                    return Line(mics, hangs: closing, refuses: refuses, silent: silent)
                 }, openTap: { _, _, _, _ in
-                    let line = Line(taps)
+                    let line = Line(taps, refuses: refuses, silent: silent)
                     while asks?.get == true { usleep(10000) }
+                    tapHangs?.wait()
                     sound([journal.tracks[.others]!]); return line
                 }, emit: emit)
             }
@@ -741,6 +746,36 @@ func hanging(_ core: LiveCore) async throws {
     asks.update { $0 = false }
     try await until({ taps.get == 0 }, "The tap opened after the answer stayed open")
     try require(mics.get == 0 && log.leftOpen.get.isEmpty && (try folders()) == 0, "After the answer: \(mics.get) open, \(log.leftOpen.get), \(try folders()) folders")
+    // The user has answered, and then the driver hangs: that is no question any more.
+    log = Log(); asks.update { $0 = true }; gate = DispatchSemaphore(value: 0)
+    let answered = record(log, mics: mics, taps: taps, asks: asks, tapHangs: gate, startTime: 0.5), result = Box<Error?>(nil)
+    Task { do { _ = try await answered.value } catch { result.update { $0 = error } } }
+    try await Task.sleep(nanoseconds: 800_000_000)
+    try require(result.get == nil, "The question itself had a limit")
+    asks.update { $0 = false }; t0 = captureTime()
+    try await until({ result.get != nil }, "A driver that hangs after the answer has no limit")
+    try require(captureTime() - t0 < 4 && log.leftOpen.get == [.others] && mics.get == 0, "Hanging after the answer: \(captureTime() - t0) s, \(log.leftOpen.get)")
+    gate.signal(); try await until({ taps.get == 0 }, "The late tap stayed open")
+    // Stopped during the question; the answer then opens a device that hangs. Nobody waits for it any more, but it is said.
+    log = Log(); asks.update { $0 = true }; gate = DispatchSemaphore(value: 0)
+    let left = record(log, mics: mics, taps: taps, asks: asks, tapHangs: gate)
+    try await until({ log.opened.get != nil }, "No handle")
+    _ = try? await log.opened.get!.stop(); _ = try? await left.value
+    try require(log.leftOpen.get.isEmpty, "Said too early: \(log.leftOpen.get)")
+    asks.update { $0 = false }
+    try await until({ log.leftOpen.get == [.others] }, "A tap that hangs after a late answer was not reported: \(log.leftOpen.get)")
+    gate.signal(); try await until({ taps.get == 0 }, "The late tap stayed open")
+    // macOS refuses to close a device that is replaced, and at sleep. The recording goes on, so it has to be said then.
+    log = Log()
+    let replaced = try await record(log, mics: mics, taps: taps, refuses: true, silent: true).value
+    try await until({ Set(log.leftOpen.get) == [.me, .others] }, "Refused when replaced: \(log.leftOpen.get)")
+    try fm.removeItem(at: try await replaced.stop().me.deletingLastPathComponent())
+    log = Log()
+    let asleep = try await record(log, mics: mics, taps: taps, refuses: true).value
+    try require(log.leftOpen.get.isEmpty, "Reported without a reason")
+    NSWorkspace.shared.notificationCenter.post(name: NSWorkspace.willSleepNotification, object: nil)
+    try await until({ Set(log.leftOpen.get) == [.me, .others] }, "Refused at sleep: \(log.leftOpen.get)")
+    try fm.removeItem(at: try await asleep.stop().me.deletingLastPathComponent())
     // The microphone hangs while it closes: the tap closes at once, and stop() says so but keeps the sound.
     log = Log(); gate = DispatchSemaphore(value: 0)
     let rec = try await record(log, mics: mics, taps: taps, closing: gate).value
@@ -752,6 +787,39 @@ func hanging(_ core: LiveCore) async throws {
     gate.signal(); gate.signal()
     try fm.removeItem(at: kept.me.deletingLastPathComponent())
     print("PASS hanging devices: a start ends by itself, mute and stop work before it returns, one device never keeps the other open, and what stays open is said")
+}
+/// macOS refuses to end the callback: it may go on writing for as long as the app lives.
+func refused() throws {
+    final class Mac { var proc: AudioDeviceIOProc?, context: UnsafeMutableRawPointer? }
+    /// Opens and drops a reader. Returns what stop() said, and the ring if it still exists.
+    func run(_ stop: OSStatus, _ destroy: OSStatus, _ alive: Bool?, start: OSStatus = noErr) throws -> (closed: Bool, ring: Ring?) {
+        let mac = Mac(), got = Box(0), queue = DispatchQueue(label: "refused")
+        var calls = DeviceCalls()
+        calls.create = { _, proc, context, id in mac.proc = proc; mac.context = context; id.pointee = proc; return noErr }
+        calls.start = { _, _ in start }; calls.stop = { _, _ in stop }; calls.destroy = { _, _ in destroy }; calls.alive = { _ in alive }
+        weak var ring: Ring?
+        var reader = try? Reader(0, rate: 16000, queue: queue, calls: calls) { x, _, _ in got.update { $0 += x.count } }
+        if reader == nil { return (true, nil) }
+        ring = Unmanaged<Ring>.fromOpaque(mac.context!).takeUnretainedValue()
+        let closed = reader!.stop(); reader = nil
+        queue.sync {}; queue.sync {}
+        if ring != nil {  // the callback goes on
+            var x = [Float](repeating: 1, count: 160), time = AudioTimeStamp()
+            x.withUnsafeMutableBytes { raw in
+                var list = AudioBufferList(mNumberBuffers: 1, mBuffers: AudioBuffer(mNumberChannels: 1, mDataByteSize: 640, mData: raw.baseAddress)), out = AudioBufferList()
+                for _ in 0..<100 { _ = mac.proc!(0, &time, &list, &time, &out, &time, mac.context) }
+            }
+        }
+        return (closed, ring)
+    }
+    let bad = kAudioHardwareUnspecifiedError
+    var r = try run(bad, bad, true); try require(!r.closed && r.ring != nil, "Refused: said closed \(r.closed), memory kept \(r.ring != nil)")
+    r = try run(bad, bad, nil); try require(!r.closed && r.ring != nil, "No answer whether the device is alive counted as gone")
+    r = try run(bad, bad, false); try require(r.closed, "A device that was unplugged counted as open")
+    r = try run(noErr, bad, true); try require(r.closed && r.ring != nil, "Stopped but not destroyed: the callback lost its memory")
+    r = try run(noErr, noErr, true); try require(r.closed && r.ring == nil, "A normal end leaks")
+    try require(DeviceCalls().alive(0x7ffffff0) == false, "A device that does not exist is alive")
+    print("PASS refused: the callback keeps its memory when macOS will not end it, and only a device that is gone counts as closed")
 }
 /// The last frame is read but the last words never come: that is not the whole text.
 func unfinishedText(_ core: LiveCore) async throws {
@@ -1058,6 +1126,7 @@ func benchmark(_ core: LiveCore) async throws {
                 try await fileTest(core, lang: "auto", url: clip)
             case "tapped": try await fileTest(core, lang: "fa", url: URL(fileURLWithPath: args[3]))
             case "boundedStop": try await boundedStop(core)
+            case "refused": try refused()
             case "hanging": try await hanging(core)
             case "unfinished": try await unfinishedText(core)
             case "unequal": try await unequal(core)

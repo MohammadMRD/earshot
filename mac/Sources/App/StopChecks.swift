@@ -41,16 +41,67 @@ extension Director {
     expect(app.mode == .idle && app.notice?.priority == .failure, "a start that fails late does not go on showing a recording")
     FakeCore.late = nil; app.closeNotice(); FakeCore.running = 0; core.latest?.task?.cancel()
 
+    // a cancelled start is still closing its devices while the next recording runs
+    FakeCore.hang = false; FakeCore.mute = true; FakeCore.closing = 1.5; FakeCore.plan = [(0.02, nil), (0.02, nil)]
+    app.press(); await wait(0.15); let first = core.latest!
+    app.press(); await wait(0.02); expect(app.mode == .idle, "Cancel frees the app at once")
+    FakeCore.mute = false; app.press(); await until(1) { app.mode == .live }; let second = core.latest!, secondID = app.page.session!.id
+    first.send(.commit(.others, [word])); first.send(.warning("Microphone access denied.", urgent: true)); second.send(.commit(.others, [word])); await wait(0.05)
+    app.toggleMic(); expect(app.mode == .live && second !== first && second.muted && !first.muted && app.notice == nil, "words, warnings and Mute stay with their own recording")
+    app.press(); await until(1) { app.mode == .stopping }
+    expect(app.mode == .stopping && FakeCore.running == 0, "Stop reaches the second recording while the first is still closing")
+    await app.wrapUp()
+    expect(app.mode == .idle && !files.fileExists(atPath: folder(first).path) && Store.read(app.root).contains { $0.id == secondID && $0.files != nil }, "the first leaves nothing, the second is saved")
+    // the same when a stop took longer than its limit
+    FakeCore.plan = [(0.02, nil), (0.02, nil)]; app.stopLimit = 0.05
+    app.press(); await until(1) { app.mode == .live }; let slow = core.latest!; app.press(); await until(1) { app.mode == .idle }
+    app.press(); await until(1) { app.mode == .live && core.latest !== slow }; let later = app.page.session!.id
+    slow.send(.commit(.others, [word])); await wait(1.7)
+    expect(app.mode == .live && app.page.session?.id == later && FakeCore.running == 1, "a stop past its limit does not touch the next recording")
+    app.stopLimit = 45; await app.stop(); expect(app.mode == .idle && FakeCore.running == 0, "which stops as usual"); app.closeNotice()
+    // press, mute and wait in every order, as fast as fingers and slower
+    FakeCore.closing = 0.12
+    var wrong = [String]()
+    for n in 0..<243 {
+      var rest = n, name = "press"
+      FakeCore.plan = Array(repeating: (0.02, nil), count: 8)
+      app.press()
+      for _ in 0..<5 {
+        switch rest % 3 { case 0: app.press(); name += " press"; await Task.yield(); case 1: app.toggleMic(); name += " mute"; default: name += " wait"; await wait(0.04) }
+        rest /= 3
+      }
+      func settled() -> Bool { app.mode == .idle ? FakeCore.running == 0 : app.mode == .live && FakeCore.running == 1 && core.latest?.muted == app.muted }
+      await wait(0.05)  // the last press has arrived
+      await until(1) { settled() }
+      var ok = settled()
+      if app.mode != .idle { app.press(); await until(1) { app.mode == .idle && FakeCore.running == 0 }; ok = ok && app.mode == .idle && FakeCore.running == 0 }
+      if !ok { wrong.append(name); await app.stop(); FakeCore.running = 0 }
+      app.startMuted = false
+    }
+    await app.wrapUp()
+    expect(wrong.isEmpty, "243 orders of press, mute and wait: what is shown is what runs, and Stop always ends it \(wrong.prefix(4))")
+    let folders = Set((try? files.contentsOfDirectory(atPath: app.root.appending(path: "Recordings").path)) ?? []), named = Set(app.sessions.compactMap { $0.recording?.uuidString })
+    expect(folders == named, "only saved recordings have left sound: \(folders.count) and \(named.count)")
+    FakeCore.plan = []; FakeCore.closing = 0.5; app.dismissNotice()
+    for s in app.sessions { app.delete(s) }; app.dismissToast()
+
     // the disk is full when the transcript is saved
     let transcripts = app.root.appending(path: "Transcripts").path
     func lock(_ on: Bool) { try? files.setAttributes([.posixPermissions: on ? 0o500 : 0o700], ofItemAtPath: transcripts) }
+    await app.record(); await wait(1); await app.stop(); let old = app.page.session!
+    app.delete(old)
     await app.record(); await wait(2.5); let full = core.latest!, id = app.page.session!.id
     lock(true)
     var asked = [String]()
     let stays = await app.mayQuit { asked.append($0); return .stay }
     expect(!stays && asked.count == 1 && app.mode == .idle && app.unsaved == [id], "quitting asks when the transcript cannot be saved, and can be called off")
     expect(marked(full) && app.page.session?.isEmpty == false && !app.done, "its sound stays marked as unfinished, its text on screen")
-    let leaves = await app.mayQuit { _ in .leave }; expect(leaves && marked(full), "Quit Anyway leaves the sound for the next start")
+    expect(files.fileExists(atPath: old.files!.me.path), "a deletion that can be undone has not touched the sound when the user stays")
+    app.toast?.undo?(); expect(app.sessions.contains { $0.id == old.id && files.fileExists(atPath: $0.files!.me.path) }, "and Undo brings back both")
+    app.delete(old)
+    let leaves = await app.mayQuit { _ in lock(false); return .leave }; lock(true)
+    expect(!files.fileExists(atPath: old.files!.me.path) && !Store.read(app.root).contains { $0.id == old.id } && app.toast == nil, "it happens when the user leaves")
+    expect(leaves && marked(full), "Quit Anyway leaves the sound for the next start")
     var tries = 0
     let saved = await app.mayQuit { _ in tries += 1; if tries == 2 { lock(false) }; return .again }
     expect(saved && tries == 2 && app.unsaved.isEmpty && !marked(full) && Store.read(app.root).contains { $0.id == id }, "Try Again goes on until it is saved")

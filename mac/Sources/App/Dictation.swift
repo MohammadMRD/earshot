@@ -46,7 +46,11 @@ import EarshotCore
     var words = [Word](), guess = [Word](), missing = 0.0, warning: String?
     var copyOnly: String?, cancelled = false, seenDown = false
     let released = Gate(), settled = Gate()  // let go or cancelled; its text is placed, or there is none
-    var task: Task<Void, Never>?, opening = true
+    let moved = Gate()  // the start has ended, or the key was let go first
+    var task: Task<Void, Never>?, starting: Task<Void, Never>?, opening = true, startError: Error?
+    var recording: (any Recording)?, stop: Task<Result<RecordingFiles, Error>, Never>?
+    var late = false  // it opened only after the key was let go: nothing of it is wanted
+    var closed = false  // stop() has returned: whatever the core sends now was not said into this dictation
     init(_ k: Kind, after h: Hold?) { kind = k; previous = h.flatMap { $0.settled.isOpen ? nil : $0 } }
   }
   @MainActor private final class Gate {
@@ -162,7 +166,33 @@ import EarshotCore
     if h.kind == .free { h.target = front() }
     watch?.invalidate()
     string.mode = .busy; show(.finishing)
-    h.released.open()
+    letGo(h)
+  }
+  /// The end of listening, whatever ends it: from this moment nothing is heard. An open recording is closed, a start
+  /// that has not come that far is cancelled, and one that opens later all the same is closed as it opens.
+  private func letGo(_ h: Hold) {
+    h.released.open(); h.moved.open()
+    if h.recording != nil { close(h) } else { h.starting?.cancel() }
+  }
+  @discardableResult private func close(_ h: Hold) -> Task<Result<RecordingFiles, Error>, Never>? {
+    if h.stop == nil, let r = h.recording {
+      h.stop = Task { [stopping] in
+        let result: Result<RecordingFiles, Error>
+        do { result = .success(try await stopping(r)) } catch { result = .failure(error) }
+        await withCheckedContinuation { c in DispatchQueue.main.async { c.resume() } }  // events sent before stop() returned
+        h.closed = true
+        return result
+      }
+    }
+    return h.stop
+  }
+  /// The core has a recording, told by its first event or by the start returning, whichever comes first.
+  private func opened(_ h: Hold, _ r: any Recording) {
+    guard h.recording == nil else { return }
+    h.recording = r; ids.append(r.id.uuidString)
+    guard h.released.isOpen else { return }
+    h.late = true
+    Task { _ = await close(h)?.value; open.remove(ObjectIdentifier(h)); erase(r.id.uuidString) }
   }
   /// Close the microphone now. Finish in the same field if possible, otherwise copy.
   func interrupt(_ why: String) {
@@ -174,15 +204,14 @@ import EarshotCore
     h.cancelled = true; watch?.invalidate(); keys.forgetEscape()
     hold = nil; words = []; guess = []
     string.mode = .idle; show(.hidden)
-    if h.opening && !h.released.isOpen { h.task?.cancel() }  // closes a microphone that is still being opened
-    h.released.open()
+    letGo(h)
   }
   /// Before quitting: one still held is dropped; a hands-free one is finished, and one being written is waited for.
   func wrapUp() async {
     let held = speaking.flatMap { $0.kind == .hold ? $0 : nil }, dropped = held != nil
     if let held {
       cancel()
-      if !held.opening { await atMost(3) { await held.settled.wait() } }  // its field gets its text back before anything else
+      await atMost(3) { await held.settled.wait() }  // its field gets its text back before anything else
     } else { interrupt("Earshot was closed.") }
     var all = [Task<Void, Never>](), h = last
     while let x = h { if let t = x.task { all.append(t) }; h = x.previous }
@@ -191,8 +220,10 @@ import EarshotCore
   }
 
   private func on(_ e: CoreEvent, _ h: Hold) {
+    if h.closed { return }
     let shown = hold === h
     switch e {
+    case .opened(let r): opened(h, r)
     case .started: if shown, !h.released.isOpen { since = Date(); string.mode = .live(call: false); show(.listening) }
     case .level(_, let v): if shown { string.level(.me, v); app.bar.mic = v }
     case .partial(_, let open, let tail): h.guess = open + tail
@@ -220,18 +251,23 @@ import EarshotCore
     open.insert(me)
     Task { [spot] in await writer.bind(h.target, find: spot, free: h.kind == .free) }  // now, while the keyboard is where the key was pressed
     if app.mode != .starting, let now = folders() { app.prefs.set(now, forKey: "dictationStarting") }  // see start()
-    let r: any Recording
-    do {
-      defer { app.prefs.removeObject(forKey: "dictationStarting") }
-      r = try await app.core.record(.microphone, lang: lang) { e in DispatchQueue.main.async { MainActor.assumeIsolated { self.on(e, h) } } }
-    } catch {
-      open.remove(me)
-      await h.previous?.settled.wait(); h.previous = nil
-      return done(h, h.cancelled ? nil : AppModel.explain(error), bad: true)
+    h.starting = Task {
+      do { opened(h, try await app.core.record(.microphone, lang: lang) { e in DispatchQueue.main.async { MainActor.assumeIsolated { self.on(e, h) } } }) }
+      catch { h.startError = error }
+      app.prefs.removeObject(forKey: "dictationStarting")
+      h.opening = false
+      if h.recording == nil { open.remove(me) }
+      h.moved.open()
     }
-    h.opening = false
+    await h.moved.wait()
+    // A start that failed, or one the key was let go of before it had a recording (see `opened` for a late one).
+    guard let r = h.recording, !h.late, h.released.isOpen || h.startError == nil else {
+      if h.recording != nil, !h.late { h.late = true; Task { _ = await close(h)?.value; open.remove(me); if let r = h.recording { erase(r.id.uuidString) } } }
+      await h.previous?.settled.wait(); h.previous = nil
+      let quiet = h.cancelled || h.released.isOpen && (h.opening || h.late || h.startError is CancellationError || h.startError as? CoreError == .aborted)
+      return done(h, quiet ? nil : h.startError.map(AppModel.explain), bad: true)
+    }
     let id = r.id.uuidString
-    ids.append(id)
     let ticks = Task {
       while !h.released.isOpen {
         try? await Task.sleep(for: .milliseconds(250))
@@ -243,18 +279,18 @@ import EarshotCore
     await h.released.wait()
     ticks.cancel()
     // The microphone first. Recognition may need half a minute to stop, and what gives a field its text back must not wait for that.
-    let stopped = Task { () -> Result<RecordingFiles, Error> in do { return .success(try await stopping(r)) } catch { return .failure(error) } }
+    let stopped = close(h)!
     await ticks.value
     if h.cancelled {  // Escape, or quitting with the key held
-      done(h, await takeBack(writer, h), bad: true, stays: true)
-      _ = await stopped.value
-      open.remove(me)
-      return erase(id)
+      let lost = await takeBack(writer, h)
+      let closing = Task { _ = await stopped.value; open.remove(me); erase(id) }
+      await h.previous?.settled.wait(); h.previous = nil  // settled only after the one before it, or a later text could overtake that one
+      done(h, lost, bad: true, stays: true)
+      return await closing.value
     }
     var failed: Error?, files: RecordingFiles?
     switch await stopped.value { case .success(let f): files = f; case .failure(let e): failed = e }
     open.remove(me)
-    await withCheckedContinuation { c in DispatchQueue.main.async { c.resume() } }  // events sent before stop() returned
     // Recognition was still behind when the core stopped waiting: read the saved sound again rather than lose words.
     if !h.cancelled, h.missing > 0 || failed != nil, let sound = files?.me {
       let whole = Hold(h.kind, after: nil)

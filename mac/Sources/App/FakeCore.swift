@@ -6,7 +6,7 @@ final class FakeCore: SpeechCore, @unchecked Sendable {
   struct Options { var persian = false, installed = true, speed = 1.0, deny: CoreError?, left = false }
   let options: Options, root: URL
   nonisolated(unsafe) static var plan = [(wait: Double, fail: CoreError?)](), missing: Double?, flood = 0, readFails: CoreError?, readSlowly = false, mute = false, lag = false, running = 0  // for the checks: never send .started; recordings not yet stopped
-  nonisolated(unsafe) static var hang = false, late: CoreError?  // record() does not answer while this is on, then fails with `late`
+  nonisolated(unsafe) static var hang = false, late: CoreError?, closing = 0.5  // `closing`: seconds stop() takes; record() does not answer while this is on, then fails with `late`
   private let lock = NSLock()
   private(set) weak var latest: Fake?
   private var have: Set<String>
@@ -80,7 +80,7 @@ final class FakeCore: SpeechCore, @unchecked Sendable {
     var send: @Sendable (CoreEvent) -> Void = { _ in }
     private(set) var writes = [(Speaker, String)]()
     func write(_ side: Speaker, in lang: String) { writes.append((side, lang)); send(.language(side, lang, nil)) }
-    func stop() async throws -> RecordingFiles { if !over { over = true; FakeCore.running -= 1 }; task?.cancel(); await task?.value; try? await Task.sleep(for: .seconds(0.5)); if let stopError { throw stopError }; let f = end(); try? Data().write(to: f.me.deletingLastPathComponent().appending(path: "open")); return f }
+    func stop() async throws -> RecordingFiles { if !over { over = true; FakeCore.running -= 1 }; task?.cancel(); await task?.value; try? await Task.sleep(for: .seconds(FakeCore.closing)); if let stopError { throw stopError }; let f = end(); try? Data().write(to: f.me.deletingLastPathComponent().appending(path: "open")); return f }
   }
   func record(_ source: Source, lang: String, onEvent: @escaping @Sendable (CoreEvent) -> Void) async throws -> any Recording {
     let step = Self.plan.isEmpty ? (wait: 0.4, fail: nil) : Self.plan.removeFirst()

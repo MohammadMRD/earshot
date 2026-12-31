@@ -43,7 +43,7 @@ struct ProcessList {
 /// Where a recording's sound comes from. The tests have their own.
 protocol SoundSource: AnyObject, Sendable {
     func start() throws
-    /// start() waits for the user to answer macOS. Nothing is open yet.
+    /// start() waits for the user to answer macOS. Nothing can be heard yet.
     var asking: Bool { get }
     /// False: the microphone was not closed.
     @discardableResult func mute(_ on: Bool) -> Bool
@@ -75,7 +75,8 @@ final class Hardware: SoundSource, @unchecked Sendable {
     private let lock = NSLock()
     private var tokens = [NSObjectProtocol](), asleep = false, stopped = false, waiting = false, warned = Set<String>()
     private var resting: Bool { lock.withLock { asleep || stopped } }
-    var asking: Bool { lock.withLock { waiting } }
+    /// The answer ends this, not the return of the call that made macOS ask: the device may hang after it.
+    var asking: Bool { lock.withLock { waiting } && allowed() == nil }
     typealias OpenMic = (AudioObjectID, Double, DispatchQueue, @escaping Receive) throws -> any Device
     typealias OpenTap = ([AudioObjectID], Bool, DispatchQueue, @escaping Receive) throws -> any Device
     private let allowed: () -> Bool?, openMic: OpenMic, openTap: OpenTap
@@ -125,14 +126,17 @@ final class Hardware: SoundSource, @unchecked Sendable {
             let token = nc.addObserver(forName: name, object: nil, queue: nil) { [weak self] _ in
                 guard let self else { return }
                 lock.withLock { self.asleep = down }
-                mics.async { if down { self.closeMic() } else { self.tickMic() } }
-                taps.async { if down { self.closeTap() } else { self.tickTap() } }
+                mics.async { if down { self.releaseMic() } else { self.tickMic() } }
+                taps.async { if down { self.releaseTap() } else { self.tickTap() } }
             }
             if lock.withLock({ if !stopped { tokens.append(token) }; return stopped }) { nc.removeObserver(token) }
         }
     }
-    @discardableResult private func closeMic() -> Bool { defer { mic = nil }; return mic?.stop() ?? true }
-    @discardableResult private func closeTap() -> Bool { defer { tap = nil }; return tap?.stop() ?? true }
+    private func closeMic() -> Bool { defer { mic = nil }; return mic?.stop() ?? true }
+    private func closeTap() -> Bool { defer { tap = nil }; return tap?.stop() ?? true }
+    /// While the recording goes on nobody else would say it.
+    private func releaseMic() { if !closeMic() { emit(.leftOpen(.me)) } }
+    private func releaseTap() { if !closeTap() { emit(.leftOpen(.others)) } }
     func mute(_ on: Bool) -> Bool {
         guard others != nil else { return true }
         return mics.sync {
@@ -180,7 +184,7 @@ final class Hardware: SoundSource, @unchecked Sendable {
         let rate = property(device, kAudioDevicePropertyNominalSampleRate, 0.0)
         if let mic, device == input, rate == inputRate, captureTime() - mic.heard < 3 { return }
         let before = input
-        closeMic()
+        releaseMic()
         guard device != 0, rate > 0 else { throw CoreError.micMissing }
         guard !me.muted else { return }
         mic = try openMic(device, rate, me.writer) { [me] in me.append($0, rate: $1, at: $2) }
@@ -206,7 +210,7 @@ final class Hardware: SoundSource, @unchecked Sendable {
             // If macOS refuses to change the running tap, a new one is made below.
             if let tap = tap as? Tap, (try? tap.update(ids: ids)) != nil { tapped = ids; return }
         }
-        closeTap()
+        releaseTap()
         tap = try openTap(ids, global, others.writer) { others.append($0, rate: $1, at: $2) }
         output = device; outputRate = rate; tapped = ids
     }

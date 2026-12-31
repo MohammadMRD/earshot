@@ -193,7 +193,7 @@ final class DiskRecording: Recording, @unchecked Sendable {
         }
         var limit = DispatchTime.now() + seconds
         while answer.wait(timeout: .now() + 0.01) == .timedOut {
-            if source.asking { limit = .now() + seconds }
+            if source.asking { limit = .now() + seconds; usleep(50000) }
             if Task.isCancelled || ended { return }
             if .now() > limit {
                 if meters.begun { return }
@@ -203,8 +203,8 @@ final class DiskRecording: Recording, @unchecked Sendable {
         if let failure { throw failure }
     }
     /// Closes each device on its own, so that one that hangs cannot keep the other open. Returns those that are not closed by then.
-    private func close(by limit: DispatchTime) -> [Speaker] { Self.close(source, journal.tracks.keys.sorted { $0 == .me && $1 != .me }, by: limit) }
-    private static func close(_ source: (any SoundSource)?, _ sides: [Speaker], by limit: DispatchTime) -> [Speaker] {
+    private func close(by limit: DispatchTime) -> [Speaker] { Self.close(source, journal.tracks.keys.sorted { $0 == .me && $1 != .me }, by: limit, late: emit) }
+    private static func close(_ source: (any SoundSource)?, _ sides: [Speaker], by limit: DispatchTime, late: Emit? = nil) -> [Speaker] {
         guard let source else { return [] }
         let all = DispatchGroup(), lock = NSLock()
         nonisolated(unsafe) var left = sides
@@ -214,8 +214,14 @@ final class DiskRecording: Recording, @unchecked Sendable {
             }
         }
         _ = all.wait(timeout: limit)
-        // While macOS asks the user, no device is open; the answer finds the recording ended.
-        return source.asking ? [] : lock.withLock { left }
+        guard source.asking else { return lock.withLock { left } }
+        // While macOS asks the user nothing can be heard. What the answer opens is closed at once; if that fails, it is said then.
+        DispatchQueue.global().async {
+            while source.asking, all.wait(timeout: .now() + 0.2) == .timedOut {}
+            _ = all.wait(timeout: .now() + 4)
+            for side in lock.withLock({ left }) { late?(.leftOpen(side)) }
+        }
+        return []
     }
     // Never wait for the device or a permission dialog on the caller's thread.
     // Every close drains in order. Only the latest request may reopen the input.

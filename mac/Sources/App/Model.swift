@@ -90,6 +90,7 @@ enum Panel: Hashable {
   private var offered: RecordingFiles?, declined = Set<String>()
   private var recording: (any Recording)?, fileTask: Task<Void, Never>?, saveTask: Task<Void, Never>?, toastTask: Task<Void, Never>?
   private var toastGone: (() -> Void)?
+  private var discarding = 0  // cancelled starts whose devices are still closing
 
   init(core: any SpeechCore, root: URL, prefs: UserDefaults, isFake: Bool) {
     self.core = core; self.root = root; self.prefs = prefs; self.isFake = isFake
@@ -323,7 +324,7 @@ enum Panel: Hashable {
   func press() {
     switch mode {
     case .idle: Task { await record() }
-    case .live, .starting: Task { await stop() }
+    case .live, .starting: let mine = run; Task { if run == mine { await stop() } }
     case .file: fileTask?.cancel()
     default: break
     }
@@ -364,6 +365,7 @@ enum Panel: Hashable {
     if canMute { r.mute(muted) }
   }
   private func discard(_ r: any Recording) async {
+    discarding += 1; defer { discarding -= 1 }
     _ = try? await r.stop()
     try? FileManager.default.removeItem(at: root.appending(path: "Recordings/\(r.id.uuidString)"))
   }
@@ -373,19 +375,20 @@ enum Panel: Hashable {
     Task { await record() }
   }
   func stop() async {
-    let task = stopTask ?? Task { await end() }
-    stopTask = task
-    await task.value
-    if stopTask == task { stopTask = nil }
-  }
-  private func end() async {
     // Still starting: nothing was shown as recorded, so this cancels. It must work even if the call's sound never comes.
+    // The next recording may begin while this one is still closing.
     if mode == .starting {
       let r = recording
       recordTask?.cancel(); recording = nil; drop()
       if let r { await discard(r) }
       return
     }
+    let task = stopTask ?? Task { await end() }
+    stopTask = task
+    await task.value
+  }
+  private func end() async {
+    defer { stopTask = nil }  // together with the mode: a later recording must never find this one's stop
     guard mode == .live, let recording else { return }
     withAnimation(Theme.key) { mode = .stopping }
     pending = [:]; withdraw { $0.priority != .failure && $0.priority != .quiet }
@@ -631,24 +634,26 @@ enum Panel: Hashable {
   func reveal(_ s: Session) { NSWorkspace.shared.activateFileViewerSelecting([s.files?.me, s.files?.others].compactMap { $0 }) }
 
   enum Unsaved { case again, stay, leave }
-  /// Before quitting. False: the user stays, because a transcript could not be saved.
+  /// Before quitting. False: the user stays, because a transcript could not be saved. A pending deletion happens only when
+  /// they leave: until then its Undo must bring back everything.
   func mayQuit(_ ask: (String) -> Unsaved) async -> Bool {
     await wrapUp()
     if !unsaved.isEmpty { retrySaving() }
-    while let s = sessions.first(where: { unsaved.contains($0.id) }) {
-      switch ask(s.name) { case .again: retrySaving(); case .stay: return false; case .leave: return true }
+    asking: while let s = sessions.first(where: { unsaved.contains($0.id) }) {
+      switch ask(s.name) { case .again: retrySaving(); case .stay: return false; case .leave: break asking }
     }
+    dismissToast()
     return true
   }
-  /// Before quitting: finish the recording, and let a pending deletion happen.
+  /// Before quitting: finish the recording.
   func wrapUp() async {
     async let spoken: Void = dictation.wrapUp()
     if recordingNow { await stop() }
     if mode == .file { fileTask?.cancel(); await fileTask?.value }
     // a start that was cancelled removes its folder; macOS may still be asking, so not for long
     await atMost(3) { [recordTask] in await recordTask?.value }
+    await atMost(6) { while self.discarding > 0 { try? await Task.sleep(for: .milliseconds(20)) } }
     await spoken
-    toastGone?(); toastGone = nil
   }
 }
 

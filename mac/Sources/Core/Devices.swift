@@ -113,27 +113,44 @@ final class Ring: @unchecked Sendable {
     }
 }
 
+/// The calls that run one device. The tests have their own.
+struct DeviceCalls {
+    var create = AudioDeviceCreateIOProcID, start = AudioDeviceStart, stop = AudioDeviceStop, destroy = AudioDeviceDestroyIOProcID
+    /// nil: macOS did not say.
+    var alive: (AudioObjectID) -> Bool? = { device in
+        var a = addr(kAudioDevicePropertyDeviceIsAlive), size: UInt32 = 4, yes: UInt32 = 0
+        switch AudioObjectGetPropertyData(device, &a, 0, nil, &size, &yes) {
+        case noErr: return yes != 0
+        case kAudioHardwareBadObjectError, kAudioHardwareBadDeviceError: return false  // there is no such device any more
+        default: return nil
+        }
+    }
+}
+
 /// Reads one device's input. `receive` runs on `queue`, about 20 ms behind the device.
 final class Reader: @unchecked Sendable {
     private let device: AudioObjectID, queue: DispatchQueue, ring = Ring(), receive: Receive, timer: DispatchSourceTimer
     private var proc: AudioDeviceIOProcID?, rate: Double
+    private let calls: DeviceCalls
     var heard: Double { captureTime(ring.heard) }
     func takeLost() -> Int { ring.takeLost() }
-    init(_ device: AudioObjectID, rate: Double, queue: DispatchQueue, _ receive: @escaping Receive) throws {
-        self.device = device; self.rate = rate; self.queue = queue; self.receive = receive
+    init(_ device: AudioObjectID, rate: Double, queue: DispatchQueue, calls: DeviceCalls = DeviceCalls(), _ receive: @escaping Receive) throws {
+        self.calls = calls; self.device = device; self.rate = rate; self.queue = queue; self.receive = receive
         timer = DispatchSource.makeTimerSource(queue: queue)
         timer.schedule(deadline: .now() + 0.02, repeating: 0.02, leeway: .milliseconds(5))
         timer.setEventHandler { [weak self] in self?.drain() }
         timer.resume()
+        // Core Audio's own hold on the ring, given back only once it promises not to call any more.
+        let held = Unmanaged.passRetained(ring)
         do {
             // Not the variant with a queue: Core Audio waits for that queue.
-            try DeviceError.check(AudioDeviceCreateIOProcID(device, { _, _, input, time, _, _, context in
+            try DeviceError.check(calls.create(device, { _, _, input, time, _, _, context in
                 let t = time.pointee
                 Unmanaged<Ring>.fromOpaque(context!).takeUnretainedValue().push(input, at: t.mFlags.contains(.hostTimeValid) ? t.mHostTime : mach_absolute_time())
                 return noErr
-            }, Unmanaged.passUnretained(ring).toOpaque(), &proc), "open the audio device")
-            try DeviceError.check(AudioDeviceStart(device, proc), "start the audio device")
-        } catch { close(); throw error }
+            }, held.toOpaque(), &proc), "open the audio device")
+            try DeviceError.check(calls.start(device, proc), "start the audio device")
+        } catch { if proc == nil { held.release() }; close(); throw error }
     }
     private func drain() {
         // The rate may change while the device runs. Asked here, it is wrong for 20 ms at most.
@@ -144,8 +161,11 @@ final class Reader: @unchecked Sendable {
     @discardableResult private func close() -> Bool {
         timer.cancel()
         guard let proc else { return true }
-        let ends = [AudioDeviceStop(device, proc), AudioDeviceDestroyIOProcID(device, proc)]; self.proc = nil
-        return ends.contains(noErr) || property(device, kAudioDevicePropertyDeviceIsAlive, UInt32(0)) == 0
+        let stopped = calls.stop(device, proc) == noErr, destroyed = calls.destroy(device, proc) == noErr
+        self.proc = nil
+        // Otherwise it may go on writing to the ring, which then has to stay for ever.
+        if destroyed { Unmanaged.passUnretained(ring).release() }
+        return stopped || destroyed || calls.alive(device) == false
     }
     /// The last sound arrives on `queue`. This does not wait for it: a slow disk must not keep a device open. False: macOS refused.
     @discardableResult func stop() -> Bool {
@@ -188,7 +208,10 @@ final class Tap {
                 kAudioAggregateDeviceTapListKey: [[kAudioSubTapUIDKey: description.uuid.uuidString, kAudioSubTapDriftCompensationKey: true]]]
             try DeviceError.check(AudioHardwareCreateAggregateDevice(config as CFDictionary, &aggregate), "create the capture device")
             reader = try Reader(aggregate, rate: f.mSampleRate, queue: queue, receive)
-        } catch { stop(); throw error }
+        } catch {
+            guard stop() else { throw DeviceError(status: kAudioHardwareUnspecifiedError, step: "close the call's sound") }
+            throw error
+        }
     }
     /// Follows helper processes that come and go, without interrupting the capture.
     func update(ids: [AudioObjectID]) throws {

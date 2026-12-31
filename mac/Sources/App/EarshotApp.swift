@@ -508,7 +508,40 @@ struct BarMenu: View {
     let arriving = Field(), there = Flag(); ahead = front; d.spot = { _ in there.on ? arriving : nil }
     d.press(); await wait(0.15); there.on = true; ahead = 43; await wait(1.8); d.release(); await d.wrapUp()
     expect(arriving.text.hasSuffix(" ") && typed.isEmpty, "no field at the press: the first one without a selection takes the words")
-    d.close(); typed = []; d.front = { front }; d.spot = { $0 == front ? held : otherField }
+    d.close(); typed = []; d.spot = { _ in nil }; d.front = { front }
+    // the key is let go while the start is still slow: that ends it, and nothing heard afterwards is used
+    var stops = 0; d.stopping = { r in stops += 1; return try await r.stop() }
+    FakeCore.plan = [(0.1, nil)]; FakeCore.hang = true; d.press(); await wait(0.7); d.release(); await wait(0.3)
+    expect(FakeCore.running == 0 && stops == 1, "letting go closes a recording whose start has not returned yet")
+    await wait(1.2); expect(!d.busy, "and ends the dictation without waiting for that start")
+    FakeCore.hang = false; await wait(1.5); expect(typed.isEmpty && stops == 1 && left() == 0, "nothing of it arrives later")
+    d.close(); stops = 0; FakeCore.plan = [(2, nil)]; d.press(); await wait(0.7); d.release(); await wait(0.4)
+    expect(!d.busy, "letting go during the question of macOS ends the dictation")
+    await wait(2.2); expect(stops == 0 && FakeCore.running == 0 && typed.isEmpty && left() == 0, "and the microphone is not opened afterwards")
+    d.close(); FakeCore.plan = [(2, nil)]; d.press(); await wait(0.1); d.release(); await wait(2.6)
+    expect(stops == 0 && FakeCore.running == 0 && typed.isEmpty && d.phase == .hidden, "nor after a short press during that question")
+    // one text is still being placed, the next dictation is cancelled, a third one speaks: the first text comes first
+    var placing = 0, together = false, order = [Int]()
+    d.insert = { t, _, _ in let n = order.count; order.append(n); placing += 1; if placing > 1 { together = true }; await wait(n == 0 ? 3 : 0.1); placing -= 1; typed.append(t); return .inserted }
+    d.press(); await wait(1.5); d.release(); await wait(0.9)
+    d.press(); await wait(0.2); d.cancel(); await wait(0.1)
+    d.press(); await wait(1.5); d.release(); await d.wrapUp()
+    expect(typed.count == 2 && !together, "a cancelled dictation between two others does not let the later text overtake the earlier one")
+    // quick presses in every order, with a slow start, a slow stop and a slow field
+    let slowField = Field(); slowField.onRead = { Thread.sleep(forTimeInterval: 0.12) }
+    typed = []; placing = 0; together = false; d.spot = { _ in slowField }
+    d.stopping = { r in try? await Task.sleep(for: .seconds(0.8)); return try await r.stop() }
+    let acts: [() -> Void] = [{ d.press() }, { d.release() }, { d.toggle() }, { d.cancel() }]
+    for round in 0..<16 {
+      if round % 2 == 0 { FakeCore.plan = [(0.9, nil)] }
+      for step in 0..<4 { acts[(round / 4 + round * step + step) % 4](); await wait([0.05, 0.3, 0.6, 0.15][(round + step) % 4]) }
+    }
+    down = false; d.release(); d.cancel(); await d.wrapUp()
+    for _ in 0..<100 where d.busy || FakeCore.running > 0 || placing > 0 { await wait(0.1) }
+    await wait(1.2); FakeCore.plan = []; down = true
+    expect(!d.busy && FakeCore.running == 0 && left() == 0 && !together, "quick presses in every order leave no microphone open, no audio and no two texts at once")
+    d.close(); typed = []; d.stopping = { try await $0.stop() }; d.insert = { t, to, why in goal = to; only = why; typed.append(t); return why.map { .copied($0) } ?? .inserted }
+    d.front = { front }; d.spot = { $0 == front ? held : otherField }
     d.toggle(); await wait(1.6); expect(!held.text.isEmpty && held.text != "replace", "hands-free writes while listening")
     d.front = { 43 }; d.toggle(); await d.wrapUp()
     expect(held.text.hasSuffix(" ") && otherField.text.isEmpty && typed.isEmpty, "finishes in the original field after switching apps")
