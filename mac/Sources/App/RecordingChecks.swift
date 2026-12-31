@@ -119,6 +119,7 @@ extension Director {
     await checkNext(expect)
     await checkScroll(expect)
     await checkFollowing(expect)
+    await checkResizing(expect)
     await checkPanels(expect)
   }
 
@@ -160,6 +161,29 @@ extension Director {
     expect(!scroll.following && scroll.offersJump && most < 1, "reading back, no line moves while words, a message, a panel and a name come and go")
     FakeCore.mute = false; await app.stop(); w.setFrame(old, display: false)
     for s in app.sessions { app.delete(s) }; app.dismissToast(); app.show(nil); app.prefs.removeObject(forKey: "primedMic"); await wait(0.4)
+  }
+
+  /// AppKit ends the app here if SwiftUI still sets the frame of the window from inside its layout.
+  private func checkResizing(_ expect: (Bool, String) -> Void) async {
+    func wait(_ s: Double) async { try? await Task.sleep(for: .seconds(s)) }
+    guard let w = window else { return expect(false, "main window for resizing") }
+    let old = w.frame
+    app.adopt(Session(kind: .dictation, me: [Word(text: "one", start: 0, end: 1)]))
+    for step in 0..<4 {
+      w.setContentSize(NSSize(width: 960, height: 740)); await wait(0.5)
+      switch step {
+      case 0: app.say("Leaving.", priority: .quiet); await wait(0.6); app.dismissNotice()
+      case 1: app.show(nil)
+      case 2: app.open(.history)
+      default: app.open(nil)
+      }
+      if step < 2 { w.setContentSize(NSSize(width: 700, height: 640)) }
+      else { for k in 1...20 { w.setContentSize(NSSize(width: 960 - CGFloat(k) * 13, height: 740 - CGFloat(k) * 5)); await wait(0.01) } }
+      await wait(0.6)
+    }
+    expect(w.frame.width == 700, "the window shrinks while a message leaves, the page changes and a panel opens or closes")
+    w.setFrame(old, display: false)
+    for s in app.sessions { app.delete(s) }; app.dismissToast(); app.show(nil); await wait(0.4)
   }
 
   /// After a meeting, one press of the record key begins another transcript from nothing.

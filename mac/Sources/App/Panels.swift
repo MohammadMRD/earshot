@@ -261,7 +261,7 @@ struct HistoryList: View {
           ForEach(day.sessions) { s in Row(s: s, renaming: $renaming).transition(.opacity.combined(with: .scale(scale: 0.97))) }
         }
         if shown.isEmpty {
-          Text(q.isEmpty ? "Your calls, dictations and files will be kept here, on this Mac." : "Nothing matches.").font(.ui(15)).foregroundStyle(Theme.muted.color).multilineTextAlignment(.center).frame(maxWidth: 260).frame(maxWidth: .infinity).padding(.top, 60)
+          Text(q.isEmpty ? "Your calls, dictations and files will be listed here." : "Nothing matches.").font(.ui(15)).foregroundStyle(Theme.muted.color).multilineTextAlignment(.center).frame(maxWidth: 260).frame(maxWidth: .infinity).padding(.top, 60)
         }
       }
       .padding(.horizontal, 10).padding(.bottom, 16)
@@ -419,7 +419,6 @@ struct Primer: View {
         point(.users, "Ask everyone first", "Tell the people on the call that you are recording, and get their consent.")
         point(.headphones, "Headphones help", "Through speakers, the microphone also hears the others, and their words can appear twice.")
       }
-      point(.lock, "It stays on this Mac", "Sound is saved and turned into text here. Nothing is uploaded.")
       Button { app.primed(call: call) } label: { Text("Continue").font(.ui(16, 600)).frame(maxWidth: .infinity).frame(height: 44) }
         .buttonStyle(Pill(kind: .filled)).keyboardShortcut(.defaultAction).padding(.top, 6)
     }

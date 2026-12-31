@@ -243,15 +243,15 @@ enum Panel: Hashable {
       guard let undo else { return say(text) }
       let end = toastGone
       toastGone = { end?(); gone?() }
-      withAnimation(Theme.key) { toast = Toast(text: "Transcripts deleted.", undo: { first(); undo() }) }
+      withAnimation(Theme.row) { toast = Toast(text: "Transcripts deleted.", undo: { first(); undo() }) }
       return announce(text)
     }
     toastTask?.cancel(); toastGone?(); toastGone = gone
     announce(text)
-    withAnimation(Theme.key) { toast = Toast(text: text, undo: undo.map { f in { [weak self] in self?.toastGone = nil; self?.dismissToast(); f() } }) }
+    withAnimation(Theme.row) { toast = Toast(text: text, undo: undo.map { f in { [weak self] in self?.toastGone = nil; self?.dismissToast(); f() } }) }
     if undo == nil { toastTask = Task { try? await Task.sleep(for: .seconds(4)); if !Task.isCancelled { dismissToast() } } }
   }
-  func dismissToast() { toastGone?(); toastGone = nil; withAnimation(Theme.key) { toast = nil } }
+  func dismissToast() { toastGone?(); toastGone = nil; withAnimation(Theme.row) { toast = nil } }
   func open(_ p: Panel?) { guard deleting == nil else { return }; panel = p; if let p, Panel.settings.contains(p) { settingsPage = p } }
   /// Settings, at the page seen last.
   func openSettings() { open(settingsPage) }
@@ -275,7 +275,7 @@ enum Panel: Hashable {
         withAnimation(Theme.key) { installs[file] = nil; packs = list }
         if first { lang = pack.langs.count == 1 ? pack.langs[0] : "auto"; string.pluck() }
         switchLanguage(file)
-        toast("\(pack.name) is ready for offline use.")
+        toast("\(pack.name) is ready.")
       } catch {
         if pending.values.contains(where: { $0.file == file }) {
           pending = pending.filter { $0.value.file != file }
@@ -497,7 +497,7 @@ enum Panel: Hashable {
           try Task.checkCancellation()
         }
         await events()
-        if let was = old, page.session?.isEmpty == true, !was.isEmpty { page.session = was; say("Nothing was recognized this time. The earlier text is kept.") } else { toast(ended) }
+        if let was = old, page.session?.isEmpty == true, !was.isEmpty { page.session = was; say("Nothing was recognized this time. The earlier text is kept.") } else if old != nil { toast(ended) } else { announce(ended) }  // a file shows its text and the tick
         old = nil; finish()
       } catch {
         let again = old != nil
@@ -592,6 +592,7 @@ enum Panel: Hashable {
     if deleting?.id == s.id { deleting = nil }
     guard sessions.contains(where: { $0.id == s.id }), !(page.live && page.session?.id == s.id) else { return }
     let open = page.session?.id == s.id
+    if let f = s.files { declined.insert(f.me.path) }  // its sound goes to the Trash with it: never offer that as a recording cut short
     if open { player.open(nil); withAnimation(Theme.sink) { page.session = nil; page.guess.partial = [:] } }
     withAnimation(Theme.row) { sessions.removeAll { $0.id == s.id } }
     toast("“\(s.name)” deleted.", undo: { [weak self] in

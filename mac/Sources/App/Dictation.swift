@@ -67,8 +67,8 @@ import EarshotCore
   func start() {
     // Dictations cut short by a crash leave audio behind: it was never meant to stay.
     for id in ids { erase(id) }
-    if let before = app.prefs.stringArray(forKey: "dictationStarting") {  // the crash came before the folder had told its name
-      let new = folders().filter { !before.contains($0) }.map { recordings.appending(path: $0) }
+    if let before = app.prefs.stringArray(forKey: "dictationStarting"), let now = folders() {  // the crash came before the folder had told its name
+      let new = now.filter { !before.contains($0) }.map { recordings.appending(path: $0) }
         .filter { FileManager.default.fileExists(atPath: $0.appending(path: "open").path) && !FileManager.default.fileExists(atPath: $0.appending(path: "others.caf").path) }
       if new.count == 1 { try? FileManager.default.removeItem(at: new[0]) }
       app.prefs.removeObject(forKey: "dictationStarting")
@@ -85,7 +85,8 @@ import EarshotCore
     if t != trusted { trusted = t }; if m != mic { mic = m }
   }
   private var recordings: URL { app.root.appending(path: "Recordings") }
-  private func folders() -> [String] { (try? FileManager.default.contentsOfDirectory(atPath: recordings.path)) ?? [] }
+  /// nil when the folder cannot be read: that must never look like an empty one.
+  private func folders() -> [String]? { try? FileManager.default.contentsOfDirectory(atPath: recordings.path) }
   private var ids: [String] { get { app.prefs.stringArray(forKey: "dictationAudio") ?? [] } set { app.prefs.set(newValue, forKey: "dictationAudio") } }
   func owns(_ audio: URL) -> Bool { ids.contains(audio.deletingLastPathComponent().lastPathComponent) }
 
@@ -212,7 +213,7 @@ import EarshotCore
   private func run(_ h: Hold) async {
     let me = ObjectIdentifier(h)
     open.insert(me)
-    if app.mode != .starting { app.prefs.set(folders(), forKey: "dictationStarting") }  // see start()
+    if app.mode != .starting, let now = folders() { app.prefs.set(now, forKey: "dictationStarting") }  // see start()
     let r: any Recording
     do {
       defer { app.prefs.removeObject(forKey: "dictationStarting") }
@@ -251,14 +252,17 @@ import EarshotCore
     await h.previous?.settled.wait(); h.previous = nil  // texts arrive in the order they were spoken
     await ticks.value
     defer { erase(id) }
-    if h.cancelled { await writer.undo(); return done(h, nil, bad: false) }
+    if h.cancelled { return done(h, await takeBack(writer, h), bad: true, stays: true) }
     let incomplete = h.missing > 0 || failed != nil || h.warning != nil
     let final = Self.finalWords(h.words, guess: h.guess, incomplete: incomplete)
     let text = Insertion.oneLine(final)
-    if text.isEmpty { await writer.undo(); return done(h, failed.map(AppModel.explain) ?? h.warning ?? "No speech recognized.", bad: failed != nil) }
+    if text.isEmpty {
+      let lost = await takeBack(writer, h)
+      return done(h, [failed.map(AppModel.explain) ?? h.warning ?? "No speech recognized.", lost].compactMap { $0 }.joined(separator: " "), bad: failed != nil || lost != nil, stays: lost != nil)
+    }
     let shown = await writer.show(final, in: h.copyOnly == nil && h.target == front() ? h.target : nil, find: spot, last: true)
     let placement = await writer.settle(shown)
-    if h.cancelled { await writer.undo(); return done(h, nil, bad: false) }
+    if h.cancelled { return done(h, await takeBack(writer, h), bad: true, stays: true) }
     if hold === h { keys.forgetEscape() }
     let short = incomplete ? "The text may be incomplete." : nil
     let result: Insertion.Result
@@ -272,10 +276,18 @@ import EarshotCore
     case .copied(let why): done(h, [why, "The text is copied: press ⌘V to paste it.", short].compactMap { $0 }.joined(separator: " "), bad: false, stays: h.copyOnly != nil)
     }
   }
+  /// Takes the live words out of the field. A selection they replaced that cannot be put back for certain is copied instead.
+  private func takeBack(_ writer: LiveWriter, _ h: Hold) async -> String? {
+    guard let lost = await writer.undo(), case .copied(let why) = await insert(lost, h.target, "The text you had selected could not be put back.") else { return nil }
+    return why + " It is copied: press ⌘V to paste it."
+  }
   /// The end of a hold. Only the one being shown may change the panel; the message of an earlier one waits its turn.
   private func done(_ h: Hold, _ message: String?, bad: Bool, stays: Bool = false) {
     h.settled.open()
-    guard !h.cancelled else { return }
+    if h.cancelled {  // its panel is gone; only a loss is worth coming back for
+      if let message { if hold == nil { say(message, bad: bad, stays: stays) } else { later = message } }
+      return
+    }
     guard hold === h else { if let message { later = message }; return }
     hold = nil; watch?.invalidate(); keys.forgetEscape(); words = []; guess = []
     let all = [later, message].compactMap { $0 }.joined(separator: "\n")
@@ -554,9 +566,9 @@ struct DictationView: View {
       SoundString(motion: d.string, rings: false, clearing: 0).frame(height: 52)
         .overlay(alignment: .bottom) {
           Group { switch d.phase {
-            case .starting: Shiny(text: "Starting")
+            case .starting: Text("Starting").foregroundStyle(Theme.muted.color)
             case .listening: if (text + guess).isEmpty { Text("Listening").foregroundStyle(Theme.muted.color) }
-            case .finishing: Shiny(text: "Finishing")
+            case .finishing: Text("Finishing").foregroundStyle(Theme.muted.color)
             default: EmptyView()
           } }.font(.ui(12.5, 500)).offset(y: 6).transition(.opacity)
         }
@@ -612,7 +624,7 @@ struct DictationSettings: View {
     return VStack(alignment: .leading, spacing: 22) {
         Text("Speak in any app, and your words appear at the cursor. They are not kept, and nothing presses Return for you.")
           .font(.ui(15)).lineSpacing(4).foregroundStyle(Theme.muted.color).fixedSize(horizontal: false, vertical: true)
-        row("Dictate into any app", d.on ? "On" : "Off") {
+        row("Dictate into any app", "", show: false) {
           Toggle("Dictate into any app", isOn: Binding(get: { d.on }, set: { d.turn($0) })).labelsHidden().toggleStyle(Lever())
         }
         if d.on {

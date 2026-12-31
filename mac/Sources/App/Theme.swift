@@ -61,10 +61,9 @@ extension EnvironmentValues { var onGlass: Bool { get { self[OnGlass.self] } set
 /// A sheet of glass on macOS 26, nothing otherwise. The wash keeps the words on it readable, the rim keeps its edge in sight.
 struct Sheet<S: InsettableShape>: ViewModifier {
   let shape: S
-  var wash = Glass.wash, interactive = false
+  var wash = Glass.wash
   private var glass = GlassPreference()
   @Environment(\.colorScheme) private var scheme
-  @Environment(\.accessibilityReduceMotion) private var still
 
   func body(content: Content) -> some View {
     if #available(macOS 26, *), glass.enabled {
@@ -72,7 +71,7 @@ struct Sheet<S: InsettableShape>: ViewModifier {
       content.environment(\.onGlass, true)
         .background(wash.color, in: shape)
         .overlay(shape.strokeBorder(LinearGradient(colors: [.white.opacity(dark ? 0.34 : 0.9), .white.opacity(dark ? 0.08 : 0.35)], startPoint: .topLeading, endPoint: .bottomTrailing), lineWidth: 1).allowsHitTesting(false))
-        .glassEffect(.regular.interactive(interactive && !still), in: shape)
+        .glassEffect(.regular, in: shape)
     } else { content }
   }
 }
@@ -82,27 +81,16 @@ enum Glass {
   static let haze: CGFloat = 3.5
 }
 
-/// What the glass has to play with: a still field of light. It moves nothing and costs nothing.
+/// What the glass has to play with: a still field of light, faint by day. It moves nothing and costs nothing.
 struct Depth: View {
-  let blank: Bool, height: CGFloat
   @Environment(\.colorScheme) private var scheme
   var body: some View {
     let dark = scheme == .dark
     ZStack {
       Theme.background.color
-      light(Theme.sea, dark ? 0.36 : 0.85, x: 0.05, y: 0.95, 640)
-      light(Theme.ember, dark ? 0.26 : 0.8, x: 0.95, y: 0.9, 540)
-      light(Theme.sea, dark ? 0.32 : 0.75, x: 0.9, y: 0.05, 540)
-      if blank {  // before there is text: sound, spreading from the key
-        Canvas { g, s in
-          for i in 1..<7 {
-            let r = 40 + Double(i * i) * 24 + Double(i) * 40, box = CGRect(x: s.width / 2 - r, y: height * 0.89 - 126 - r, width: 2 * r, height: 2 * r)
-            g.fill(Path(ellipseIn: box), with: .color(.white.opacity(dark ? 0.012 : 0.07)))
-            g.stroke(Path(ellipseIn: box), with: .color(.white.opacity(dark ? 0.09 : 0.6)), lineWidth: 1)
-          }
-        }
-        .transition(.opacity)
-      }
+      light(Theme.sea, dark ? 0.36 : 0.5, x: 0.05, y: 0.95, 640)
+      light(Theme.ember, dark ? 0.26 : 0.4, x: 0.95, y: 0.9, 540)
+      light(Theme.sea, dark ? 0.32 : 0.45, x: 0.9, y: 0.05, 540)
     }
   }
   private func light(_ tone: Tone, _ strength: Double, x: Double, y: Double, _ reach: CGFloat) -> some View {
@@ -194,50 +182,11 @@ struct TightLabel: LabelStyle {
 }
 extension LabelStyle where Self == TightLabel { static var tight: TightLabel { TightLabel() } }
 
-/// Letters swap one after another when a short label changes.
-struct Swap: View {
-  let text: String
-  @Environment(\.accessibilityReduceMotion) private var still
-  var body: some View {
-    ZStack {
-      HStack(spacing: 0) {
-        ForEach(Array(text.enumerated()), id: \.offset) { i, c in
-          Text(String(c)).transition(.identity).modifier(Rise(delay: still ? 0 : Double(i) * 0.018, still: still))
-        }
-      }
-      .id(text).transition(.asymmetric(insertion: .identity, removal: .opacity.animation(.easeOut(duration: 0.1))))
-    }
-    .accessibilityElement().accessibilityLabel(text)
-  }
-}
-struct Rise: ViewModifier {
-  var delay = 0.0, still = false, by = 8.0
-  @State private var up = Launch.shots != nil && Launch.has("--check")
-  func body(content: Content) -> some View {
-    content.opacity(up ? 1 : 0).offset(y: up || still ? 0 : by)
-      .onAppear { withAnimation(.spring(response: 0.3, dampingFraction: 0.75).delay(delay)) { up = true } }
-  }
-}
-/// Headlines come into focus from slightly below.
+/// Headlines fade in.
 struct FocusIn: ViewModifier {
   @State private var here = Launch.shots != nil && Launch.has("--check")
-  @Environment(\.accessibilityReduceMotion) private var still
   func body(content: Content) -> some View {
-    content.opacity(here ? 1 : 0).blur(radius: here || still ? 0 : 6).offset(y: here || still ? 0 : 16)
-      .onAppear { withAnimation(.easeOut(duration: 0.55)) { here = true } }
-  }
-}
-struct Shiny: View {
-  let text: String
-  @Environment(\.accessibilityReduceMotion) private var still
-  @State private var on = false
-  var body: some View {
-    Text(text).foregroundStyle(Theme.muted.color)
-      .overlay { if !still {
-        LinearGradient(colors: [.clear, Theme.ink.color, .clear], startPoint: .leading, endPoint: .trailing).frame(width: 60)
-          .offset(x: on ? 90 : -90).animation(.linear(duration: 1.6).repeatForever(autoreverses: false), value: on).mask(Text(text))
-      } }
-      .onAppear { on = true }
+    content.opacity(here ? 1 : 0).onAppear { withAnimation(.easeOut(duration: 0.3)) { here = true } }
   }
 }
 

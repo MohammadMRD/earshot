@@ -267,6 +267,11 @@ struct BarMenu: View {
     l.undo(); expect(f.text == "Hi !", "undo leaves surrounding text alone")
     f = Field("one two three", 4, 7); l = live(f); l.show(w("2")); expect(f.text == "one 2 three", "replaces a selection")
     l.undo(); expect(f.text == "one two three", "undo restores it")
+    f = Field("keep this", 0, 4); l = live(f); l.show(w("one")); f.readable = false
+    expect(l.undo() == "keep" && f.text == "one this", "a selection that cannot be put back is handed over instead")
+    f = Field("keep this", 0, 4); l = live(f); l.show(w("one")); f.write(0, "x"); time += 2; l.show(w("one two")); time += 2; l.show(w("one two"))
+    expect(l.undo() == "keep", "also when typing has moved the words on")
+    f = Field("keep this", 0, 4); l = live(f); l.show(w("one")); expect(l.undo() == nil && f.text == "keep this", "and nothing is handed over when it is back")
     f = Field(); l = live(f); l.show(w("a😀")); l.show(w("a😁")); expect(f.text == "a😁" && f.deleted == 2, "keeps surrogate pairs together")
     l.show(w("👩‍💻")); f.deleted = 0; l.show(w("👩‍🔬")); expect(f.deleted == 5, "keeps joined emoji together")
     l.show(w("كَ")); f.deleted = 0; l.show(w("كُ")); expect(f.text == "كُ" && f.deleted == 2, "keeps accents with letters")
@@ -455,6 +460,10 @@ struct BarMenu: View {
     d.spot = { $0 == front ? held : otherField }
     d.press(); await wait(1.6); expect(held.text != "replace" && !d.guess.isEmpty, "hold writes the guess before release")
     d.cancel(); await d.wrapUp(); expect(held.text == "replace" && typed.isEmpty, "Escape restores the selection without pasting")
+    let gone = Field("replace", 0, 7); d.spot = { _ in gone }
+    d.press(); await wait(1.6); gone.readable = false; d.cancel(); await d.wrapUp()
+    if case .said(let m, _) = d.phase { expect(typed == ["replace"] && m.contains("copied"), "a selection Escape cannot put back is copied, and the panel says so") } else { expect(false, "a selection Escape cannot put back is copied, and the panel says so") }
+    d.close(); typed = []; d.spot = { $0 == front ? held : otherField }
     d.toggle(); await wait(1.6); expect(!held.text.isEmpty && held.text != "replace", "hands-free writes while listening")
     d.front = { 43 }; d.toggle(); await d.wrapUp()
     expect(held.text.hasSuffix(" ") && otherField.text.isEmpty && typed.isEmpty, "finishes in the original field after switching apps")

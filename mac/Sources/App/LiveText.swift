@@ -20,6 +20,7 @@ protocol Spot: AnyObject {
 final class LiveText {
   private let spot: Spot, now: () -> Double
   private var written = "", lead = "", original = ""
+  private var taken = ""  // the selection the first words replaced
   private var start = 0, changed = 0, end = 0.0, left = 0.0
   private var sure = false, lost = false, slow = false
   private var begun: Int?, seen: Int?, since = 0.0
@@ -95,9 +96,12 @@ final class LiveText {
     return true
   }
 
-  func undo() {
+  /// Takes the words out again. Returns the selection they replaced if it cannot be put back for certain:
+  /// the field is slow or gone, or somebody typed there since.
+  @discardableResult func undo() -> String? {
     let n = written.utf16.count
-    if n > 0, let a = read(n), holds(a, n) { _ = replace(original, a) }
+    if n > 0, let a = read(n), holds(a, n), replace(original, a), !spot.timedOut, original == taken { return nil }
+    return n == 0 && original == taken || taken.isEmpty ? nil : taken
   }
   // Compare whole letters, including combining marks and joiners. AX counts UTF-16 units.
   private func common(_ next: String) -> Int {
@@ -111,6 +115,7 @@ final class LiveText {
   private func replace(_ next: String, _ a: Around) -> Bool {
     let same = common(next)
     if same == written.utf16.count && same == next.utf16.count { return true }
+    if !active { taken = original }
     active = true
     let asked = now()
     guard spot.write(written.utf16.count - same, String(decoding: next.utf16.dropFirst(same), as: UTF16.self), seen: a) else { lost = true; return false }
@@ -152,7 +157,7 @@ actor LiveWriter {
       try? await Task.sleep(for: .milliseconds(50))
     }
   }
-  func undo() async { await waitForWrite(); live?.undo(); live = nil }
+  func undo() async -> String? { await waitForWrite(); defer { live = nil }; return live?.undo() }
   enum Result { case placed, copy, paste }
   func settle(_ shown: Bool) async -> Result {
     guard let live else { return .paste }

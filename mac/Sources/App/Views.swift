@@ -7,7 +7,6 @@ struct RootView: View {
   @Environment(\.accessibilityReduceMotion) private var still
   @State private var dropping = false
   @State private var toast = CGRect.zero
-  @State private var height = CGFloat(740)
   @State private var clear = EdgeInsets()  // what floats over the transcript above and below
   private var glass = GlassPreference()
   init(page: Page) { self.page = page }
@@ -30,12 +29,14 @@ struct RootView: View {
           if blank { Color.clear.frame(height: box.size.height * 0.11) }  // the dock sinks to the edge when text arrives
         }
         .background { if glass.enabled, !blank {
-          // Under everything that floats, and fading a little there so that the glass and what is between stay readable.
+          // Under everything that floats, so that the glass has words to bend below and none to fight with above.
           TranscriptText(page: page, guess: page.guess, player: app.player, still: still, toast: toast, clear: clear)
             .mask { VStack(spacing: 0) {
-              LinearGradient(stops: [.init(color: .clear, location: 0.52), .init(color: .black.opacity(0.16), location: 0.9), .init(color: .black, location: 1)], startPoint: .top, endPoint: .bottom).frame(height: clear.top)
+              // lines dissolve right under what floats above; behind it, half a line would only be noise
+              Color.clear.frame(height: max(0, clear.top - 6))
+              LinearGradient(colors: [.clear, .black], startPoint: .top, endPoint: .bottom).frame(height: 20)
               Color.black
-              LinearGradient(stops: [.init(color: .black, location: 0), .init(color: .black.opacity(0.6), location: 0.5), .init(color: .clear, location: 0.88)], startPoint: .top, endPoint: .bottom).frame(height: clear.bottom)
+              LinearGradient(stops: [.init(color: .black, location: 0), .init(color: .black.opacity(0.35), location: 0.3), .init(color: .clear, location: 0.6)], startPoint: .top, endPoint: .bottom).frame(height: clear.bottom)
             } }
             .transition(.opacity)
         } }
@@ -57,8 +58,7 @@ struct RootView: View {
       .coordinateSpace(name: "window")
       .animation(still ? .easeOut(duration: 0.15) : Theme.panel, value: app.deleting?.id)
     }
-    .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { height = $0 }
-    .background { if glass.enabled { Depth(blank: page.session == nil, height: height) } else { Theme.background.color } }
+    .background { if glass.enabled { Depth() } else { Theme.background.color } }
     .foregroundStyle(Theme.ink.color).font(.ui(14)).tint(Theme.string.color)
     .ignoresSafeArea()
     .frame(minWidth: 480, minHeight: 560)
@@ -95,6 +95,10 @@ struct WindowWatch: NSViewRepresentable {
       guard let w = window else { change(false); return }
       if Launch.has("--check") { w.alphaValue = 0; w.ignoresMouseEvents = true }
       if w.toolbar == nil { w.toolbar = NSToolbar(); w.toolbarStyle = .unified; w.titlebarSeparatorStyle = .none }  // centres the window buttons on the header
+      // With any toolbar, SwiftUI answers a window layout during an animation by setting the frame again, larger every
+      // time, until AppKit ends the app. It happens when the window shrinks in one step: tiling, a window manager.
+      // That answer only serves a minimum size that animates, and this one never changes.
+      if let host = w.contentView { NotificationCenter.default.removeObserver(host, name: NSNotification.Name("NSWindowDidLayoutNotification"), object: w) }
       change(w.occlusionState.contains(.visible) || Launch.shots != nil)
       token = NotificationCenter.default.addObserver(forName: NSWindow.didChangeOcclusionStateNotification, object: w, queue: .main) { [weak self] _ in
         MainActor.assumeIsolated { self?.change(w.occlusionState.contains(.visible) || Launch.shots != nil) }
@@ -134,7 +138,7 @@ struct Header: View {
     case .live: app.page.session?.kind == .call ? !wide ? "Recording a call" : "Recording you and \(app.page.session?.app ?? "the call")" : "Recording your microphone"
     case .stopping: "Finishing the text"
     case .file: "Transcribing"
-    case .idle: !app.loaded ? "Starting" : app.ready ? "Ready for offline use" : "Needs a language pack"
+    case .idle: !app.loaded ? "Starting" : app.ready ? "Ready" : "Needs a language pack"
     }
   }
   var body: some View {
@@ -149,7 +153,7 @@ struct Header: View {
       .padding(.leading, glass.enabled ? 10 : 0).padding(.trailing, glass.enabled ? 16 : 0).frame(height: 42).modifier(Sheet(shape: Capsule()))
       .padding(.leading, 88)  // clear of the window buttons
       Spacer(minLength: 8)
-      HStack(spacing: 2) { actions }.padding(glass.enabled ? 4 : 0).modifier(Sheet(shape: Capsule(), interactive: true))
+      HStack(spacing: 2) { actions }.padding(glass.enabled ? 4 : 0).modifier(Sheet(shape: Capsule()))
         .opacity(glass.enabled && app.panel != nil ? 0 : 1).animation(Theme.panel, value: app.panel == nil)  // the panel grows out of it
     }
     .padding(.trailing, glass.enabled ? 10 : 14).frame(height: glass.enabled ? 62 : 54)
@@ -262,8 +266,8 @@ struct SessionView: View {
     if #available(macOS 26, *), glass.enabled {
       GlassEffectContainer(spacing: 12) {
         HStack(spacing: 8) {
-          if !page.live { new.buttonStyle(Pill(icon: !wide)).fixedSize().padding(4).modifier(Sheet(shape: Capsule(), interactive: true)).glassEffectID("new", in: bar) }
-          HStack(spacing: 0) { tools(s) }.fixedSize().padding(4).modifier(Sheet(shape: Capsule(), interactive: true)).glassEffectID("tools", in: bar)
+          if !page.live { new.buttonStyle(Pill(icon: !wide)).fixedSize().padding(4).modifier(Sheet(shape: Capsule())).glassEffectID("new", in: bar) }
+          HStack(spacing: 0) { tools(s) }.fixedSize().padding(4).modifier(Sheet(shape: Capsule())).glassEffectID("tools", in: bar)
         }
       }
       .animation(still ? nil : Theme.sink, value: page.live)
@@ -299,6 +303,7 @@ struct PlayButton: View {
     Button { player.toggle() } label: {
       (on ? Icon.pause : .play).label(on ? "Pause" : "Play", wide: wide)
     }
+    .help(on ? "Pause" : "Play")
   }
 }
 
@@ -357,7 +362,7 @@ struct Key: View {
       if let offer { loading ? app.cancelInstall(offer.file) : app.install(offer.file) } else { app.press() }
     } label: {
       ZStack {
-        if pill { HStack(spacing: 7) { if !loading && !failed { Icon.arrowDownToLine.view(20) }; Swap(text: name) }.font(.ui(17, 600)).foregroundStyle(loading ? Theme.ink.color : Theme.onPrimary.color).transition(.opacity) }
+        if pill { HStack(spacing: 7) { if !loading && !failed { Icon.arrowDownToLine.view(20) }; Text(name) }.font(.ui(17, 600)).foregroundStyle(loading ? Theme.ink.color : Theme.onPrimary.color).transition(.opacity) }
         else { Lamp(mode: app.mode, done: app.done).transition(.opacity) }
       }
       .frame(width: pill ? (loading ? 130 : failed ? 150 : 220) : 84, height: pill ? 62 : 84)
@@ -418,11 +423,11 @@ struct Controls: View {
       }.frame(maxWidth: .infinity, alignment: .leading).opacity(idle ? 1 : 0).disabled(!idle)
       HStack(spacing: 8) {
         switch app.mode {
-        case .starting: Swap(text: "Cancel")
-        case .stopping: Shiny(text: "Finishing")
-        case .live: Swap(text: "Stop"); Elapsed(from: app.startedAt)
-        case .file: Swap(text: "Cancel"); Text("\(Int(app.progress * 100))%").fontWeight(.regular).foregroundStyle(Theme.muted.color).contentTransition(.numericText(value: app.progress)).animation(Theme.key, value: app.progress)
-        case .idle: Swap(text: app.page.session == nil ? "Record" : "New recording")
+        case .starting: Text("Cancel")
+        case .stopping: Text("Finishing").foregroundStyle(Theme.muted.color)
+        case .live: Text("Stop"); Elapsed(from: app.startedAt)
+        case .file: Text("Cancel"); Text("\(Int(app.progress * 100))%").fontWeight(.regular).foregroundStyle(Theme.muted.color)
+        case .idle: Text(app.page.session == nil ? "Record" : "New recording")
         }
       }
       .font(.ui(17, 600, tabular: true)).fixedSize().accessibilityHidden(true)
@@ -441,9 +446,13 @@ struct Elapsed: View {
 struct MenuFace: View {
   let title: String; var symbol: Icon? = nil; var image: NSImage? = nil
   var body: some View {
+    // in a narrow window the picture alone says it better than three letters and an ellipsis
+    ViewThatFits(in: .horizontal) { face(named: true); face(named: false) }
+  }
+  private func face(named: Bool) -> some View {
     HStack(spacing: 7) {
       if let image { Image(nsImage: image).resizable().frame(width: 18, height: 18) } else if let symbol { symbol.view() }
-      Text(title).lineLimit(1).truncationMode(.tail)
+      if named || image == nil && symbol == nil { Text(title).lineLimit(1) }
       Icon.chevronDown.view(14).foregroundStyle(Theme.muted.color)
     }
   }
@@ -491,10 +500,10 @@ struct DownloadInfo: View {
     VStack(spacing: 4) {
       if let load, load.task != nil {
         Group {
-          if load.done == 0 { Shiny(text: "Connecting") } else if load.done >= load.total { Shiny(text: "Checking the download") }
+          if load.done == 0 { Text("Connecting").foregroundStyle(Theme.muted.color) } else if load.done >= load.total { Text("Checking the download").foregroundStyle(Theme.muted.color) }
           else {
             HStack(spacing: 4) {
-              Text(String(format: "%.1f", Double(load.done) / 1e6)).font(.ui(17, 600, tabular: true)).contentTransition(.numericText(value: Double(load.done))).animation(.easeOut(duration: 0.15), value: load.done)
+              Text(String(format: "%.1f", Double(load.done) / 1e6)).font(.ui(17, 600, tabular: true))
               Text("of \(megabytes(load.total))").foregroundStyle(Theme.muted.color)
             }
           }
@@ -521,7 +530,7 @@ struct Notices: View {
       }
       if let n = app.notice {
         row(n.text, bad: n.bad, n.actions, close: { app.closeNotice() })
-          .id(n.id).transition(.opacity.combined(with: .offset(y: -12)).combined(with: .scale(scale: 0.98)))
+          .id(n.id).transition(.opacity.combined(with: .offset(y: -12)))
       }
     }
     .frame(maxWidth: glass.enabled ? 744 : 712).padding(.horizontal, glass.enabled ? 12 : 18).padding(.bottom, glass.enabled && (app.notice != nil || !app.unsaved.isEmpty) ? 6 : 0)
@@ -557,7 +566,7 @@ struct Toasts: View {
         }
         .foregroundStyle(Theme.background.color).padding(.leading, 18).padding(.trailing, 4).frame(minHeight: 42)
         .background(Theme.ink.color, in: Capsule()).shadow(color: Theme.shadow.opacity(0.35), radius: 14, y: 9)
-        .id(t.id).transition(.opacity.combined(with: .offset(y: 18)).combined(with: .scale(scale: 0.94)))
+        .id(t.id).transition(.opacity.combined(with: .offset(y: 18)))
       }
     }
   }
