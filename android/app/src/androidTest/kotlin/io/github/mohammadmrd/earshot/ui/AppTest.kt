@@ -78,7 +78,8 @@ class AppTest {
         val missing: Double? = if (json.has("missing")) json.getDouble("missing") else null
         val cut = json.getBoolean("cut")
     }
-    private fun disk() = File(root, "Transcripts").listFiles().orEmpty().filter { it.extension == "json" }.map { Saved(JSONObject(it.readText())) }
+    private fun disk() = File(root, "Transcripts").listFiles().orEmpty().filter { it.extension == "json" }
+        .mapNotNull { try { Saved(JSONObject(it.readText())) } catch (_: java.io.FileNotFoundException) { null } } // Deleted since it was listed.
     private fun lent(kind: String, name: String = "voice.ogg") = Uri.parse("content://io.github.mohammadmrd.earshot.lender/$kind/${UUID.randomUUID()}/$name")
     private fun act(f: AppModel.() -> Unit) = test.runOnMainSync { model.f() }
     /** As after the process has ended. */

@@ -286,7 +286,10 @@ class FloatingButton : AccessibilityService() {
                 return fresh()?.takeIf { !slow() && around(it, seen.before.length) == seen }?.let { replaceText(it, text, delete) } == true
             }
             override fun insert(text: String): Boolean {
-                val node = (if (legacy) fresh() else here()) ?: return false
+                val node = (if (legacy) fresh() else here()?.takeIf { it.refresh() }) ?: return false
+                // What is selected would be replaced, and nobody could tell what it was.
+                if (!node.isShowingHintText && node.text?.isEmpty() != true &&
+                    (node.textSelectionStart < 0 || node.textSelectionStart != node.textSelectionEnd)) return false
                 val next = if (node.isShowingHintText) null
                     else node.text?.getOrNull(maxOf(node.textSelectionStart, node.textSelectionEnd))
                 return when {

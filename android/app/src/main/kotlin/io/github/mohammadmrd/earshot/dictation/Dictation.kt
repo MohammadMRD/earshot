@@ -94,6 +94,19 @@ internal class Dictation(private val context: Context) {
 
     fun cancel() { task?.cancel() }
 
+    private fun copy(text: String) = runCatching { context.getSystemService(ClipboardManager::class.java).setPrimaryClip(clip(text)) }.isSuccess
+    /** When nothing comes of a dictation. Returns what there is to say about the text it had replaced. */
+    private suspend fun takeBack(live: LiveText): String? {
+        fun open() = !copyOnly && context.unlocked()
+        val undone = open() && runCatching { live.undo() }.getOrDefault(false)
+        if (live.replaced.isEmpty()) return null
+        if (undone) {
+            delay(150)
+            if (open() && runCatching { live.restored() }.getOrDefault(false)) return null
+        }
+        return if (copy(live.replaced)) "Your selected text was copied." else "Your selected text could not be put back."
+    }
+
     fun begin(multiline: Boolean, floating: Boolean = false, spot: Spot) {
         if (active || !context.unlocked()) return
         Feedback.message = null
@@ -182,8 +195,8 @@ internal class Dictation(private val context: Context) {
                 val text = live.format(all)
                 val open = !copyOnly && context.unlocked()
                 if (text.isBlank()) {
-                    if (open) runCatching { live.undo() }
-                    tell(if (warning) "Could not transcribe speech." else "No speech recognized.")
+                    val result = if (warning) "Could not transcribe speech." else "No speech recognized."
+                    tell(listOfNotNull(result, withContext(NonCancellable) { takeBack(live) }).joinToString(" "))
                 } else {
                     val shown = open && runCatching { live.show(all, final = true) }.getOrDefault(false)
                     val placed = if (live.readable) {
@@ -193,7 +206,7 @@ internal class Dictation(private val context: Context) {
                     if (placed) spot.done()
                     val notice = when {
                         placed -> ""
-                        runCatching { context.getSystemService(ClipboardManager::class.java).setPrimaryClip(clip(text)) }.isSuccess ->
+                        copy(text) ->
                             if (live.active) "Dictation stopped. The whole text is also copied." else "Text copied. Paste it where you want it."
                         else -> "Could not insert or copy text."
                     }
@@ -202,7 +215,7 @@ internal class Dictation(private val context: Context) {
                 }
                 if (needsPack && !copyOnly && context.unlocked()) context.settings()
             } catch (e: CancellationException) {
-                if (!copyOnly && context.unlocked()) runCatching { live.undo() }
+                withContext(NonCancellable) { takeBack(live)?.let(::tell) }
                 throw e
             } catch (e: Exception) {
                 when ((e as? SpeechException)?.problem) {

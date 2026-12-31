@@ -114,8 +114,13 @@ class VoiceKeyboard : InputMethodService() {
                     return c.commitText(text, 1)
                 } finally { c.endBatchEdit() }
             }
-            override fun insert(text: String) =
-                connection?.let { it.commitText(text.atCursor(it.getTextAfterCursor(1, 0)?.firstOrNull()), 1) } == true
+            override fun insert(text: String): Boolean {
+                val c = connection ?: return false
+                // What is selected would be replaced, and nobody could tell what it was.
+                val all = c.getExtractedText(ExtractedTextRequest().apply { hintMaxChars = 1 }, 0)
+                if (all == null || all.selectionStart < 0 || all.selectionStart != all.selectionEnd) return false
+                return c.commitText(text.atCursor(c.getTextAfterCursor(1, 0)?.firstOrNull()), 1)
+            }
             override fun done() { if (options.getBoolean("return", false)) previous() }
         })
     }

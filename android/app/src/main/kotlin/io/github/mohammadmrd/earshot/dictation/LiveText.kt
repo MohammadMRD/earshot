@@ -33,7 +33,10 @@ internal class LiveText(private val spot: Spot, private val now: () -> Long, val
     private var sure = false           // and found in the field since
     private var end = 0.0              // of its last word, in seconds
     private var left = 0.0             // words spoken before this stay at earlier places
-    private var original = ""          // the selection it replaced
+    private var original = ""          // the selection it replaced, while that can be put back
+    /** The same, but never forgotten. */
+    var replaced = ""; private set
+    private var place = ""             // what stood before it
     private var lost = false           // the field took only a part, or changed it
     private var slow = false
     private var seen: Around? = null
@@ -73,7 +76,7 @@ internal class LiveText(private val spot: Spot, private val now: () -> Long, val
         if (!tried) {
             // Replaces what was selected when the dictation began, never something selected since.
             if (a.selected.isNotEmpty() && (a.selected != begun!!.selected || a.at != begun!!.at)) return false
-            original = a.selected; start = a.at
+            original = a.selected; replaced = original; place = a.before.takeLast(CHECK); start = a.at
         } else if (written.isNotEmpty() && holds(a, need)) { sure = true; seen = null }
         else {
             if (a != seen) { seen = a; since = now() }
@@ -94,11 +97,18 @@ internal class LiveText(private val spot: Spot, private val now: () -> Long, val
         return true
     }
 
-    /** Takes back what it wrote and restores the selection. */
-    fun undo() {
-        if (written.isEmpty()) return
-        val a = read(written.length) ?: return
-        if (holds(a, written.length)) replace(original, a)
+    /** Takes back what it wrote and restores the selection. False: it could not. */
+    fun undo(): Boolean {
+        if (written.isEmpty()) return true
+        val a = read(written.length) ?: return false
+        return holds(a, written.length) && replace(original, a)
+    }
+    /** What was replaced is seen to stand at its old place again. */
+    fun restored(): Boolean {
+        if (replaced.isEmpty()) return true
+        val n = CHECK + replaced.length
+        val a = spot.around(n) ?: return false
+        return (a.before + a.selected).takeLast(n) == place + replaced && (a.at < 0 || start < 0 || a.at + a.selected.length == start + replaced.length)
     }
 
     private fun replace(next: String, a: Around): Boolean {

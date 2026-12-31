@@ -42,7 +42,21 @@ class LiveTextTest {
     @Test fun restoresSelection() {
         val f = Field("one two three", 4, 7); val l = live(f)
         l.show(w("2")); assertEquals("one 2 three", f.text)
-        l.undo(); assertEquals("one two three", f.text)
+        assertTrue(l.undo()); assertEquals("one two three", f.text); assertTrue(l.restored())
+    }
+    @Test fun knowsWhenTheSelectionIsNotBack() {
+        fun after(knows: Boolean = true, change: (Field, LiveText) -> Unit) {
+            val f = Field("one two three", 4, 7); f.knows = knows; val l = live(f)
+            l.show(w("2")); change(f, l); assertEquals("two", l.replaced)
+        }
+        after { f, l -> f.late = { time += 600 }; assertFalse(l.undo()); assertEquals("one 2 three", f.text); assertFalse(l.restored()) }
+        after { f, l -> f.readable = false; assertFalse(l.undo()); assertFalse(l.restored()) }
+        after { f, l -> f.takes = false; assertTrue(l.undo()); assertFalse(l.restored()) }
+        after { f, l -> f.type("x"); l.show(w("2 3")); time += 2000; l.show(w("2 3")); l.undo(); assertEquals("one 2x three", f.text); assertFalse(l.restored()) }
+        after(knows = false) { f, l -> assertFalse(l.restored()); l.undo(); assertTrue(l.restored()) }
+        // Not even written: the selection is still there.
+        val f = Field("one two three", 4, 7); val l = LiveText(object : Spot by f { override fun write(delete: Int, text: String, seen: Around) = false }, { time }, ::plain)
+        l.begin(); l.show(w("2")); assertTrue(l.undo()); assertTrue(l.restored())
     }
     @Test fun neverSplitsLetters() {
         val f = Field(""); val l = live(f)

@@ -56,6 +56,8 @@ class DictationTest {
         @Volatile var stops = 0
         @Volatile var cancelled = 0
         @Volatile var busy = false
+        /** In the end there were no words. */
+        @Volatile var nothing = false
         @Volatile var say: (SpeechEvent) -> Unit = {}
         override suspend fun dictate(lang: String): Recording {
             language = lang
@@ -73,6 +75,7 @@ class DictationTest {
                 }
                 override suspend fun stop(): File {
                     stops++
+                    if (nothing) { queue.trySend(SpeechEvent.Reset); queue.close(); return root }
                     queue.trySend(SpeechEvent.Commit(listOf(Word("Meet me", 0.0, 1.0))))
                     queue.trySend(SpeechEvent.Replace(listOf(Word("Meet me", 0.0, 1.0),
                         Word("\n", 1.0, 1.0, true), Word("by the lake", 1.0, 2.0))))
@@ -84,6 +87,22 @@ class DictationTest {
         }
     }
 
+    /** An app that answers questions about its text late, or not at all. */
+    private class Odd(context: android.content.Context) : EditText(context) {
+        @Volatile var wait = 0L
+        @Volatile var mute = false
+        override fun onCreateInputConnection(info: android.view.inputmethod.EditorInfo) = super.onCreateInputConnection(info)?.let {
+            object : android.view.inputmethod.InputConnectionWrapper(it, false) {
+                override fun getSurroundingText(before: Int, after: Int, flags: Int): android.view.inputmethod.SurroundingText? {
+                    Thread.sleep(wait)
+                    return if (mute) null else super.getSurroundingText(before, after, flags)
+                }
+                override fun getTextBeforeCursor(n: Int, flags: Int) = if (mute) null else super.getTextBeforeCursor(n, flags)
+                override fun getSelectedText(flags: Int) = if (mute) null else super.getSelectedText(flags)
+            }
+        }
+        override fun onInitializeAccessibilityNodeInfo(info: AccessibilityNodeInfo) { Thread.sleep(wait); super.onInitializeAccessibilityNodeInfo(info) }
+    }
     private fun shell(command: String) = ParcelFileDescriptor.AutoCloseInputStream(ui.executeShellCommand(command))
         .bufferedReader().use { it.readText().trim() }
 
@@ -233,6 +252,18 @@ class DictationTest {
                         app.getSystemService(ClipboardManager::class.java).primaryClip?.getItemAt(0)?.text?.toString() == expected
                     }
                 }
+                fun odd(text: String, start: Int, end: Int): Odd {
+                    lateinit var field: Odd
+                    scene.onActivity { activity ->
+                        field = Odd(activity).apply { setText(text); setPadding(48, 300, 48, 48) }
+                        activity.setContentView(field)
+                        field.requestFocus(); field.setSelection(start, end)
+                        field.post { activity.getSystemService(InputMethodManager::class.java).showSoftInput(field, 0) }
+                    }
+                    Thread.sleep(1000)
+                    return field
+                }
+                fun Odd.now(): String { var t = ""; scene.onActivity { t = this.text.toString() }; return t }
                 if (live) {
                     fun words(vararg w: String) = w.mapIndexed { i, it -> Word(it, i.toDouble(), i + 1.0) }
                     focus(0, "Hi there!", 3, 8)
@@ -281,6 +312,24 @@ class DictationTest {
                     focus(0)
                     start(); finish()
                     copied()
+
+                    // What was selected is not lost when it cannot be put back.
+                    scene.onActivity { fields[0].filters = arrayOf() }
+                    focus(0, "Hi there!", 3, 8)
+                    script.nothing = true
+                    start()
+                    waitFor("words over the selection") { value(0) == "Hi Meet me by the lake!" }
+                    focus(2)
+                    copied("there")
+                    script.nothing = false
+                    val slow = odd("Hi there!", 3, 8)
+                    app.getSystemService(ClipboardManager::class.java).setPrimaryClip(clip("before the slow field"))
+                    start()
+                    waitFor("words in the slow field") { slow.now() == "Hi Meet me by the lake!" }
+                    slow.wait = 700
+                    press("Cancel dictation")
+                    copied("there")
+                    slow.wait = 0
                     return@use
                 }
                 if (gestures) {
@@ -490,6 +539,20 @@ class DictationTest {
                     app.getSystemService(android.app.ActivityManager::class.java).appTasks.first().moveToFront()
                     copied()
                     assertEquals("Meet me by the lake Meet me by the lake", compose.value)
+
+                    // Nobody can tell what is selected here, so nothing may be written over it.
+                    val mute = odd("one two", 7, 7)
+                    mute.mute = true
+                    scene.onActivity { it.getSystemService(InputMethodManager::class.java).restartInput(mute) }
+                    app.getSystemService(ClipboardManager::class.java).setPrimaryClip(clip("before the mute field"))
+                    start()
+                    scene.onActivity { mute.setSelection(4, 7) }
+                    finish()
+                    copied()
+                    assertEquals("one two", mute.now())
+                    scene.onActivity { mute.setSelection(7) }
+                    start(); finish()
+                    waitFor("text at a bare cursor") { mute.now() == "one twoMeet me by the lake " }
                     return@use
                 }
                 focus(0, "Hi, !", 4)
