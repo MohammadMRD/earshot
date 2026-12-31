@@ -51,7 +51,7 @@ extension Director {
   func checkMCP(_ expect: (Bool, String) -> Void) async {
     func wait(_ s: Double = 0.1) async { try? await Task.sleep(for: .seconds(s)) }
     func until(_ s: Double, _ done: () -> Bool) async { let end = Date(timeIntervalSinceNow: s); while !done(), Date() < end { await wait(0.02) } }
-    let files = FileManager.default, core = app.core as! FakeCore, own = "local.earshot.check\(getpid())"
+    let files = FileManager.default, core = app.core as! FakeCore, own = "\(Bundle.main.bundleIdentifier ?? "local.earshot").check"
     let home = URL.temporaryDirectory.appending(path: "earshot-fake-\(getpid())-home"), bundle = home.appending(path: "It's a copy.app/Contents"), program = bundle.appending(path: "MacOS/Earshot")
     let support = home.appending(path: "Library/Application Support")
     try? files.createDirectory(at: program.deletingLastPathComponent(), withIntermediateDirectories: true); try? files.createDirectory(at: support, withIntermediateDirectories: true)
@@ -59,7 +59,6 @@ extension Director {
     try? files.createSymbolicLink(at: support.appending(path: "Earshot"), withDestinationURL: app.root)
     try? PropertyListSerialization.data(fromPropertyList: ["CFBundleIdentifier": own, "CFBundleExecutable": "Earshot", "CFBundlePackageType": "APPL", "CFBundleShortVersionString": "0.0"], format: .xml, options: 0).write(to: bundle.appending(path: "Info.plist"))
     func allow(_ on: Bool?) { CFPreferencesSetAppValue(MCP.switchKey as CFString, on as CFPropertyList?, own as CFString); CFPreferencesAppSynchronize(own as CFString) }
-    defer { allow(nil); UserDefaults().removePersistentDomain(forName: own); try? files.removeItem(at: URL.libraryDirectory.appending(path: "Preferences/\(own).plist")); try? files.removeItem(at: home) }
     func w(_ t: String, _ a: Double) -> Word { Word(text: t, start: a, end: a + 0.4) }
     func words(_ t: String, _ a: Double = 0) -> [Word] { t.split(separator: " ").enumerated().map { w(String($1), a + Double($0) * 0.5) } }
     /// Nothing but what stands between the two lines with the code, and that no line of it is one of those.
@@ -201,6 +200,7 @@ extension Director {
     expect(!Setup.fleeting(home) && Setup.fleeting(URL(filePath: "/private/var/folders/x/AppTranslocation/1/d/Earshot.app")) && Setup.fleeting(URL(filePath: "/System")), "an app on a disk image or moved aside by macOS is told to move")
     app.shared = true; expect(app.prefs.bool(forKey: MCP.switchKey), "the switch is remembered"); app.shared = false
 
+    allow(nil); UserDefaults().removePersistentDomain(forName: own); try? files.removeItem(at: home)
     try? files.removeItem(at: broken); app.dismissNotice()
     for s in app.sessions { app.delete(s) }; app.dismissToast(); app.show(nil); app.callApp = nil
     for k in ["primedMic", "primedCall", MCP.switchKey] { app.prefs.removeObject(forKey: k) }
