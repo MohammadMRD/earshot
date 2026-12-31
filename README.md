@@ -12,25 +12,23 @@
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-GPL--3.0-0d5a53" alt="License: GPL-3.0"></a>
 </p>
 
-Earshot turns speech into text on your own device. Download a language once, 30 to 40 MB, and it works without a connection. There is no account and no server, and your audio is never uploaded.
+Earshot turns speech into text on your own device. Download a language once, 30 to 40 MB, and it works without a connection. There is no account, and your audio is never uploaded.
 
-**Built on [TinyASR](https://huggingface.co/TelegramMessenger/TinyASR), Telegram's open speech recognition models** for 75 languages, small enough to run on a phone.
+It is built on [TinyASR](https://huggingface.co/TelegramMessenger/TinyASR), Telegram's open speech recognition models for 75 languages.
 
 | | Web | Mac | Android |
 | --- | --- | --- | --- |
-| Live dictation | ✓ | ✓ | ✓ |
-| Audio and video files | ✓ | ✓ | ✓ |
-| Dictate into other apps, with live words in the text field | | ✓ | ✓ |
-| Calls in Teams, Mattermost, a browser or any other app | | ✓ | |
+| Live dictation and audio or video files | ✓ | ✓ | ✓ |
+| Dictation into other apps | | ✓ | ✓ |
+| Calls, with you and the others apart | | ✓ | |
 | Keeps recording in the background | | ✓ | ✓ |
-| Works offline | ✓ | ✓ | ✓ |
 | Runs on | Browsers with WebAssembly SIMD, tested in Chrome | Apple silicon, macOS 15 or later | Android 8 or later |
 
-## Earshot for the web
+## Web
 
 **[Open demo →](https://mohammadmrd.github.io/earshot/)**
 
-Open it, download a language, and install it from the browser menu if you like. From then on it starts and works offline.
+Open it, download a language, and install it from the browser menu if you like. After that it starts and works offline.
 
 <p align="center">
   <picture>
@@ -44,16 +42,13 @@ Open it, download a language, and install it from the browser menu if you like. 
   <img src="docs/images/phone-languages-dark.png" width="220" alt="The list of languages with native names and sizes">
 </p>
 
-- Live text that settles as you speak, with punctuation and paragraphs
-- Tap a word to hear it; copy, share, save the text or the recording
-- Transcripts by day, with search and names
-- Right-to-left scripts, light and dark, keyboard use, reduced motion
+Transcripts are listed by day and can be searched and renamed. Tap a word to hear it; copy, share or save the text or the recording.
 
-On iPhone and iPad, add it to the Home Screen before downloading a language, because the browser may otherwise clear its storage. A recording stops after 30 minutes or when the page is hidden.
+A recording stops after 30 minutes or when the page is hidden, and its audio is gone when you close the page unless you saved it. On iPhone and iPad, add Earshot to the Home Screen before downloading a language, or the browser may clear its storage.
 
-## Earshot for Mac
+## Mac
 
-A native SwiftUI app. It records your microphone as **Me** and the sound of the app you choose as **Others**, and writes the conversation as it happens. No bot joins the call.
+Earshot records your microphone as **Me** and the sound of the app you choose (Teams, Mattermost, a browser or any other) as **Others**, and writes the conversation as it happens. No bot joins the call.
 
 <p align="center">
   <picture>
@@ -62,21 +57,19 @@ A native SwiftUI app. It records your microphone as **Me** and the sound of the 
   </picture>
 </p>
 
-**See that it works.** A red badge in the menu bar moves with the sound, and so does the Dock icon. If somebody speaks another language, a side goes silent or nobody has spoken for five minutes, Earshot tells you on top of any app and lets you switch the language or stop.
+While it records, the menu bar item and the Dock icon move with the sound. Earshot tells you, on top of other apps, if somebody speaks another language, a side gives no sound or nobody has spoken for five minutes. <kbd>⌘</kbd><kbd>⇧</kbd><kbd>M</kbd> mutes your microphone for Earshot only; the people in the call still hear you.
 
-**Stay in control.** Mute your own microphone for Earshot with <kbd>⌘</kbd><kbd>⇧</kbd><kbd>M</kbd>, name a meeting while it runs, scroll back to read earlier words, and start the next recording with one press.
-
-**Dictate anywhere.** Hold <kbd>⌃</kbd><kbd>⌥</kbd><kbd>Space</kbd> and speak, or press <kbd>⌃</kbd><kbd>⌥</kbd><kbd>D</kbd> to start and again to finish. Your words appear at the cursor while you speak, and Earshot corrects them there as it understands more. In apps that do not allow this, the text arrives when you finish. Cancel takes it back. Earshot never presses Return for you.
+**Dictation.** Turn it on under Settings. Hold <kbd>⌃</kbd><kbd>⌥</kbd><kbd>Space</kbd> and speak, or press <kbd>⌃</kbd><kbd>⌥</kbd><kbd>D</kbd> to start and again to finish. Words appear at the cursor while you speak and are corrected there; in apps that do not allow this, they arrive when you finish. Cancel takes them back. If Earshot is not sure where the text belongs, it copies it instead. It never presses Return.
 
 <p align="center"><img src="docs/images/mac-dictation.png" width="420" alt="The floating dictation panel with live words, the time, Cancel and Finish"></p>
 
 ### Install
 
-1. Download the disk image from the [latest release](https://github.com/MohammadMRD/earshot/releases), open it and drag Earshot to Applications.
-2. Open Earshot. macOS will say that it cannot check the app, because it is not notarized by Apple.
-3. Go to **System Settings → Privacy & Security**, scroll down and click **Open Anyway**. You only do this once per version.
+1. Download the disk image from [releases](https://github.com/MohammadMRD/earshot/releases), open it and drag Earshot to Applications.
+2. Open Earshot. macOS says it cannot check the app, because it is not notarized by Apple.
+3. Go to **System Settings → Privacy & Security** and click **Open Anyway**.
 
-The Mac app is young, so please [report](https://github.com/MohammadMRD/earshot/issues) what goes wrong. If you would rather build it yourself:
+After an update macOS asks for the permissions again. To build it yourself you need the Xcode Command Line Tools, Node.js and Rust:
 
 ```sh
 git clone https://github.com/MohammadMRD/earshot.git
@@ -85,11 +78,11 @@ cd earshot/mac
 open build/Earshot.app
 ```
 
-For that you need the Xcode Command Line Tools, Node.js and Rust. [mac/README.md](mac/README.md) has the details, the permissions macOS asks for, and the limits.
+[mac/README.md](mac/README.md) lists the permissions and the limits.
 
-## Earshot for Android
+## Android
 
-A native app in Kotlin and Jetpack Compose. It records with the screen off, reads audio and video files that you open or share with it, and keeps a history you can search, play and export.
+Earshot records with the screen off, reads audio and video files that you open or share with it, and keeps your transcripts by day, to search, play and export.
 
 <p align="center">
   <img src="docs/images/android-recording-light.png" width="220" alt="The Android app while recording, with words that are not final yet in grey">
@@ -97,40 +90,32 @@ A native app in Kotlin and Jetpack Compose. It records with the screen off, read
   <img src="docs/images/android-persian-dark.png" width="220" alt="A finished Persian transcript in the dark theme, set right to left">
 </p>
 
-**Dictate into other apps.** There are two ways, both off until you turn them on in Settings, under Dictation:
+**Dictation** into other apps works in two ways, both off until you turn them on under Settings → Dictation:
 
-- **Voice keyboard.** Switch to it like to any other keyboard, tap or hold the key, and speak.
-- **Floating button.** It appears beside your own keyboard when a text field is active, so you can go on typing by hand. It uses Android's accessibility service. Drag it anywhere, tap the microphone or hold it to talk, and tap the dots for the language and settings.
+- **Voice keyboard.** Switch to it like any other keyboard, then tap or hold the key and speak.
+- **Floating button.** It appears beside your own keyboard when a text field is active. It uses Android's accessibility service. Tap or hold the microphone, drag it anywhere, or tap the dots for the language and settings.
 
-Your words appear in the field while you speak and are corrected in place. If you type in between, Earshot leaves your text alone and continues at the cursor. Password fields are skipped, and Earshot never sends a message for you.
+Words appear in the field while you speak. If you type in between, Earshot leaves your text alone and continues at the cursor. If it cannot write safely, it copies the text. Password fields are skipped.
 
-### Install the app
+### Install
 
-Needs Android 8 or later. Download the APK from the [latest release](https://github.com/MohammadMRD/earshot/releases) on your phone, open it, and allow your browser to install apps when Android asks.
+Download the APK from [releases](https://github.com/MohammadMRD/earshot/releases) on your phone, open it, and allow your browser to install apps when Android asks. If Android refuses the floating button, open **App info**, tap **⋮** and choose **Allow restricted settings**.
 
-To build it yourself with Java 17, Node.js, Rust and an accepted Android SDK licence, this script fetches the rest of the tools and builds the app:
+To build it yourself you need Java 17, Node.js, Rust and an accepted Android SDK licence. `android/setup.sh` fetches the other tools and builds the app.
 
-```sh
-git clone https://github.com/MohammadMRD/earshot.git
-cd earshot
-android/setup.sh
-```
+## What to expect
 
-The app is new and has been tested mostly on an Android 15 emulator, so please [report](https://github.com/MohammadMRD/earshot/issues) what goes wrong on your phone. If Android refuses the floating button, open **App info**, tap **⋮** and choose **Allow restricted settings**.
+The apps are young and the Android one has been tested mostly on an Android 15 emulator, so please [report](https://github.com/MohammadMRD/earshot/issues) what goes wrong. The models are very small: quick, but they make mistakes and sometimes skip a phrase, so check important text against the audio. One recording has one main language. Many models, Persian among them, also understand English said in between.
 
 > [!IMPORTANT]
 > Ask everyone in a call before you record it. In many places the law requires it.
 
-## What to expect
-
-Telegram's TinyASR models are very small. They are quick and good for their size, but they make mistakes and now and then skip a phrase, so check important text against the audio. One recording has one main language. Many models, Persian among them, also understand English said in between.
-
 ## Build and contribute
 
 ```
-web/      the web app: React, Tailwind, shadcn/ui, WebAssembly in workers
-mac/      the Mac app: SwiftUI, Core Audio, the same engine compiled natively
-android/  the Android app: Kotlin, Jetpack Compose, the same engine through JNI
+web/      React, Tailwind, shadcn/ui, WebAssembly in workers
+mac/      SwiftUI, Core Audio, the same engine compiled natively
+android/  Kotlin, Jetpack Compose, the same engine through JNI
 docs/     how it works, privacy, languages
 ```
 
@@ -141,7 +126,7 @@ npm run build
 npm start        # http://127.0.0.1:8080
 ```
 
-See [CONTRIBUTING.md](CONTRIBUTING.md), [how it works](docs/architecture.md) and [privacy](docs/privacy.md). The pictures here show the real interface with sample text.
+See [CONTRIBUTING.md](CONTRIBUTING.md), [how it works](docs/architecture.md) and [privacy](docs/privacy.md). The pictures show the real interface with made-up text.
 
 ## Credits and license
 

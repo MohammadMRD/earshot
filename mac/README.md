@@ -1,6 +1,6 @@
 # Earshot for Mac
 
-Transcribes calls in any app, dictation and files, entirely on this Mac. Your microphone is **Me**, the call's sound is **Others**.
+Transcribes calls in any app, dictation and files on this Mac. Your microphone is **Me**, the call's sound is **Others**.
 
 ## While recording
 
@@ -9,8 +9,8 @@ In the Dock, the orange key inside the ear grows as the sound gets louder. With 
 
 Choose a call app and use the microphone button beside it to decide whether Earshot records your side. Earshot remembers this
 choice. Starting with your microphone off skips microphone access. During a call, use the button beside Stop, the menu bar
-or Command-Shift-M to change it for this recording only. This affects Earshot alone. People in the call can still hear you.
-Dictation in another app works independently.
+or Command-Shift-M to change it for this recording only. This affects Earshot alone: people in the call still hear you, and
+dictation in another app works as usual.
 
 Click the transcript title to rename it, even while recording. Return saves and Escape cancels. Clear the name to restore
 the automatic title. After a recording, choose New or press Command-N to return to the start screen. You can also press the
@@ -21,10 +21,22 @@ scroll to the end to follow again. This also works while a file is being transcr
 
 When Earshot needs you, look for an amber exclamation mark. The window and menu have the same choices as the card that appears
 when you work in another app. After five minutes without words, Earshot asks whether to keep recording. Keep Recording gives you
-another fifteen quiet minutes. Earshot never stops on its own because of silence.
+another fifteen quiet minutes. Silence alone never stops a recording.
 
 If the spoken language changes, you can switch just that side of the call, downloading the pack first if needed. This leaves your
 language setting for future recordings alone.
+
+## Dictation
+
+Off until you turn it on under Settings, Dictation, where the shortcuts can also be changed. Hold to talk (Control-Option-Space)
+writes into the field that has the keyboard when you press. Hands-free (Control-Option-D, again to finish) writes into the field
+that has the keyboard when the first word comes, so you can press first and click afterwards. After the first word the field
+stays. Where Earshot cannot write safely, it copies the text and says why.
+
+## Look
+
+Settings has System, Light and Dark. Glass needs macOS 26; older systems, Reduce Transparency and Increase Contrast get a solid
+window.
 
 ## Build
 
@@ -49,6 +61,7 @@ folder to save pictures of the recording indicators, messages and transcript. Us
 ## Permissions
 
 - **Microphone**, asked for at the first recording.
+- **Accessibility**, only for dictation: to write at the cursor. Without it the text is copied.
 - **System Audio Recording**, asked for at the first call recording. Capture waits until you answer.
 
 macOS ties both to this exact build, because an ad-hoc signature has no identity behind it. After a rebuild it asks again. If a

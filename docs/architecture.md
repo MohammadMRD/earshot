@@ -21,17 +21,18 @@ flowchart LR
 
 ## Mac
 
-- **Capture.** `Devices.swift` reads the microphone and a Core Audio process tap on the chosen app and its helper processes. The audio callback only copies into a ring buffer. The call itself is not changed.
+- **Capture.** `Devices.swift` and `Capture.swift` read the microphone and a Core Audio process tap on the chosen app and its helper processes. The audio callback only copies into a ring buffer. The call itself is not changed.
 - **Tracks.** `Tracks.swift` puts both sides on one clock and writes them to disk as they arrive, so a crash leaves playable files.
-- **Recognition.** `Engine.swift` reads behind the writer. If it falls behind, text comes later, but no audio is lost.
+- **Recognition.** `Engine.swift` reads behind the writer. If it falls behind, text comes later, but no audio is lost. `LanguageWatch.swift` notices when a side speaks another language.
 - **Interface.** `API.swift` is the line between the core and the SwiftUI app. `--fake` starts the app with a scripted core for development.
 - **Recording status.** `Bar.swift` samples sound levels for both the menu bar and the Dock. `Model.swift` chooses one notice and its actions for the window, menu and non-activating card. `Transcript.swift` follows incoming words or holds the reader’s place by speaker and time.
 - **Dictation.** `Dictation.swift` handles shortcuts and the floating panel. `LiveText.swift` updates the same field through Accessibility as you speak. If live editing is unavailable, `Dictation.swift` pastes the finished text or copies it for you.
+- **Look.** On macOS 26 the header and controls are glass over the transcript; older systems, and Reduce Transparency or Increase Contrast, get a solid look (`Theme.swift`).
 
 ## Android
 
 - **Engine.** `core/Native.kt` and `jni.c` call the same C interface as the Mac app, built for arm64, 32-bit ARM and x86-64.
 - **Recording.** `Record.kt` writes to disk first and `Decoder.kt` reads behind it, so a slow phone delays text but loses no sound. A foreground service keeps it going with the screen off.
-- **Dictation.** `VoiceKeyboard.kt` is an input method, `FloatingButton.kt` an accessibility service. `LiveText.kt` writes the words at the cursor and corrects them there; before it removes anything, it checks that its own text is still in place. Android 13 and later offer the service an input connection; before that it sets the text of the field.
+- **Dictation.** `VoiceKeyboard.kt` is an input method, `FloatingButton.kt` an accessibility service. `LiveText.kt` writes the words at the cursor and corrects them there; before it removes anything, it checks that its own text is still in place, and it does not write into a field that does not tell what is selected. Android 13 and later offer the service an input connection; before that it sets the text of the field.
 
 More detail and the known limits are in [web/README.md](../web/README.md) and [mac/README.md](../mac/README.md).

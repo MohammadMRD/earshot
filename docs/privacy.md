@@ -1,6 +1,6 @@
 # Privacy
 
-- **Audio and text stay on your device.** Recognition runs there. Earshot has no server, no account, no analytics and no crash reporting.
+- **Audio and text stay on your device.** Recognition runs there. Earshot has no server, account, analytics or crash reporting.
 - **The only downloads** are the app itself and the language packs you choose, which come from [huggingface.co](https://huggingface.co/TelegramMessenger/TinyASR). Like any web server, the hosts of these files see your IP address. Every pack is checked against a SHA-256 hash stored in the app.
 - **Updates.** Once a day, the Mac and Android apps ask GitHub for the list of Earshot versions. The request holds nothing about you or your recordings, but like any web server, GitHub sees your IP address. You can turn this off in Settings. Nothing is downloaded or installed until you choose it.
 
@@ -14,11 +14,13 @@ Everything lies in `~/Library/Application Support/Earshot`: language packs, tran
 
 | Permission | What for |
 | --- | --- |
-| Microphone | Your side of a recording, and dictation |
+| Microphone | Your side of a recording, and dictation. A call recorded with your microphone off does not use it |
 | System Audio Recording | The sound of the app you choose. If you choose all sound, everything the Mac plays except Earshot |
 | Accessibility | To check text at the cursor and update your words as you speak, or press ⌘V when you finish. Without it, the text is copied for you to paste |
 
-Dictated text is not kept in the history, and its audio is deleted once the text is placed. Live dictation leaves the clipboard alone. Earshot holds the replaced selection until you finish so Cancel can restore it. If live editing is unavailable, Earshot lends the clipboard to a paste for about a second and restores it after the paste. If the field disappears, your words are copied for you to paste. Nothing is inserted while a password field is active.
+Dictated text is not kept in the history, and its audio is deleted once the text is placed. Live dictation leaves the clipboard alone. If live editing is unavailable, Earshot lends the clipboard to a paste for about a second and then restores it. Nothing is inserted while a password field is active.
+
+Dictation replaces selected text. Earshot holds that text until you finish, so Cancel can put it back; if it cannot see it back in place, it copies it. Your words are copied for you to paste if the field disappears, another app came to the front, or text is selected where they would go.
 
 ## Android
 
@@ -31,4 +33,4 @@ Language packs, transcripts and recordings lie in the app's private storage. Del
 | Voice keyboard, if you enable it | To write your words into the field you are in. It reads the text around the cursor to place and correct them |
 | Accessibility, if you enable the floating button | To find the active text field and write into it. It reads that field, and on Android 8 to 12 sets its whole text again |
 
-Dictated text is not kept in the history, and its audio is deleted after use. Password fields are skipped. If the field changes or the screen locks, your words are copied to the clipboard instead.
+Dictated text is not kept in the history, and its audio is deleted after use. Password fields are skipped. If the field changes, does not tell what is selected, or the screen locks, your words are copied to the clipboard instead. If Cancel cannot put replaced text back, that text is copied.
