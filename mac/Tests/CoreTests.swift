@@ -1350,6 +1350,11 @@ func calls() throws {
         return on ? (["test"], ["test"]) : ([], [])
     }) { e in events.update { $0.append((e, captureTime())) } }
     try await Task.sleep(nanoseconds: 1_000_000_000)
+    // Changes that keep coming must not put the look off.
+    let first = looks.get
+    for _ in 0..<100 { watch!.queue.sync { watch!.soon() }; try await Task.sleep(nanoseconds: 20_000_000) }
+    let busy = looks.get - first
+    try require(5...25 ~= busy, "\(busy) looks during two seconds of constant changes")
     let before = looks.get, p = Process()
     p.executableURL = URL(fileURLWithPath: "/usr/bin/afplay"); p.arguments = ["-v", "0", "-t", "7", "-r", "0.5", english.path]
     try p.run(); pid.update { $0 = p.processIdentifier }

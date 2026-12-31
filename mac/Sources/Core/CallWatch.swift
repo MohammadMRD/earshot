@@ -78,11 +78,12 @@ public final class CallWatch: @unchecked Sendable {
         }
         deinit { AudioObjectRemovePropertyListenerBlock(id, &any, queue, block) }
     }
-    private let queue = DispatchQueue(label: "Earshot.calls", qos: .utility), timer: DispatchSourceTimer
+    let queue = DispatchQueue(label: "Earshot.calls", qos: .utility)
+    private let timer: DispatchSourceTimer
     private let use: (ProcessList) -> Use, event: @MainActor @Sendable (Event) -> Void
     private var system = [Watch]()
     // On `queue`.
-    private var listeners = [AudioObjectID: Listener](), rule = CallRule(), names = [faceTime: "FaceTime"]
+    private var listeners = [AudioObjectID: Listener](), rule = CallRule(), names = [faceTime: "FaceTime"], asked = false
 
     public convenience init(_ event: @escaping @MainActor @Sendable (Event) -> Void) { self.init(use: Self.use, event) }
     /// The tests say themselves who uses what.
@@ -97,9 +98,10 @@ public final class CallWatch: @unchecked Sendable {
                   Watch(kAudioHardwarePropertyServiceRestarted, on: queue) { [weak self] in self?.listeners = [:]; self?.soon() }]
     }
     deinit { timer.cancel() }
-    /// Changes come several at a time.
-    private func soon() { timer.schedule(deadline: .now() + 0.1) }
+    /// Changes come several at a time. The first one sets the time, or changes that keep coming would put the look off for ever.
+    func soon() { if !asked { asked = true; timer.schedule(deadline: .now() + 0.1) } }
     private func look() {
+        asked = false
         let list = ProcessList(), ids = Set(list.entries.map(\.id))
         listeners = listeners.filter { ids.contains($0.key) }
         for id in ids where listeners[id] == nil { listeners[id] = Listener(id, on: queue) { [weak self] in self?.soon() } }

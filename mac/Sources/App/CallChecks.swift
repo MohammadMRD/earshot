@@ -63,7 +63,7 @@ extension Director {
     app.say("Sound lost.", priority: .urgent); await begin(zoom); await wait(0.5); expect(app.notice?.text == "Sound lost.", "a warning is never replaced")
     app.closeNotice(); await wait(0.5); expect(asked == zoom, "after it the question comes")
     app.say("A download failed.", bad: true); expect(app.notice?.bad == true && asked == nil, "a new warning goes first"); app.dismissNotice(); await wait(0.5); expect(asked == zoom, "and the question comes back")
-    app.say("Just so you know."); expect(asked == zoom, "a plain message waits"); act("Not Now"); expect(app.notice?.text == "Just so you know.", "and is not lost"); await end(zoom)
+    app.say("Just so you know."); app.say("Just so you know."); expect(asked == zoom, "a plain message waits"); act("Not Now"); expect(app.notice?.text == "Just so you know.", "and is not lost"); app.dismissNotice(); expect(app.notice == nil, "nor shown twice when it was said twice"); app.say("Just so you know."); await end(zoom)
     await begin(zoom); expect(asked == zoom, "a plain message already there makes room"); await end(zoom); expect(app.notice?.text == "Just so you know.", "and comes back"); app.dismissNotice()
     // two calls
     await begin(zoom); await begin(chrome); await wait(0.4); expect(asked == chrome && app.calls == [zoom, chrome], "two calls: the newer one is asked about, both are in the menu")
@@ -72,7 +72,10 @@ extension Director {
     // something else is going on
     let old = (d.keyIsDown, d.front, d.spot, d.insert); d.keyIsDown = { _ in true }; d.front = { 42 }; d.spot = { _ in nil }; d.insert = { _, _, _ in .inserted }
     d.turn(true); d.press(); await wait(1); await begin(zoom); await wait(0.4); expect(app.notice == nil && d.busy, "no question during a dictation"); d.release(); await d.wrapUp(); await wait(0.5); expect(asked == zoom, "but after it, if the call goes on")
-    act("Not Now"); await end(zoom); d.close(); d.turn(false); (d.keyIsDown, d.front, d.spot, d.insert) = old
+    app.say("Once."); d.press(); await wait(1); expect(d.busy && asked == nil && app.notice?.text == "Once." && app.calls == [zoom], "a question already up makes room for a dictation")
+    d.release(); await d.wrapUp(); await wait(0.5); expect(asked == zoom, "and is back after it")
+    d.press(); await wait(0.6); await end(zoom); d.release(); await d.wrapUp(); await wait(0.5); expect(asked == nil && app.notice?.text == "Once.", "unless the call has ended"); app.dismissNotice()
+    d.close(); d.turn(false); (d.keyIsDown, d.front, d.spot, d.insert) = old
     app.transcribe(URL(fileURLWithPath: "/tmp/example.wav")); await wait(0.2); await begin(zoom); expect(app.mode == .file && app.notice == nil, "nor while a file is read"); await end(zoom); app.press(); await until(3) { app.mode == .idle }; await wait(0.4); expect(asked == nil, "nor after it when the call is over"); app.dismissToast()
     await begin(zoom); app.callApp = chrome.bundleID; await app.record(); expect(asked == nil && app.mode != .idle, "a recording started otherwise takes the question away"); await app.stop(); await wait(0.5); expect(app.notice == nil, "for good"); await end(zoom)
     for p in app.installed { app.remove(p.file) }; await until(3) { !app.ready }; await begin(zoom); await wait(0.4); expect(!app.ready && app.notice == nil, "no question without a language to write in"); await end(zoom)

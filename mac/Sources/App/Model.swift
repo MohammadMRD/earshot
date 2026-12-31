@@ -187,6 +187,7 @@ enum Panel: Hashable {
     var left = offerTime
     while !Task.isCancelled, let a = ringing {
       if notice?.call?.bundleID == a.bundleID {
+        if dictation.busy { withdraw { $0.call != nil }; continue }  // back after it, if the call goes on
         if menus == 0, !(cardUp && card?.frame.contains(pointer()) == true) { left -= 0.25 }
         if left <= 0 { return closeNotice() }
       } else if mode == .idle, ready, !dictation.busy, notice.map({ $0.call != nil || $0.priority == .quiet && !$0.bad }) != false {
@@ -268,7 +269,7 @@ enum Panel: Hashable {
       self.dismissNotice(); act()
     }) }
     if let current = notice, current.call != nil {  // it comes back once the warning is gone
-      if priority == .quiet, !bad { waiting.append(n); return }
+      if priority == .quiet, !bad { if !waiting.contains(where: { $0.text == text }) { waiting.append(n) }; return }
     } else if let current = notice {
       guard current.text != text, !waiting.contains(where: { $0.text == text }) else { return }
       if priority.rawValue <= current.priority.rawValue, current.priority != .quiet {
